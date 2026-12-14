@@ -84,6 +84,31 @@ to get the defaults again.
 | + / - | Start / Back | Esc / Tab |
 | D-pad | D-pad | I J K L |
 
+### Mouse aim
+
+For keyboard and mouse, add this to `user/Config/config.ini`:
+
+```ini
+[Input]
+scheme=mouse
+```
+
+Player 1 then becomes a Wii Remote + Nunchuk, the game's pointer
+controls. The next run replaces the old profile on its own. To go back,
+remove the line (or set `scheme=twinstick`).
+
+| | Keyboard and mouse | Gamepad |
+|-|-|-|
+| Move | W A S D | Left stick |
+| Aim | Mouse | |
+| Fire (B) | Left click | Right trigger |
+| Bomb (Nunchuk Z) | Right click / Space | Left trigger |
+| A | Return | |
+| + / - | Esc / Tab | |
+| D-pad | Arrow keys | |
+
+The game pauses when the controller type changes; choose Resume.
+
 ## Lambda without a DS
 
 Lambda opens when you sync with the DS game. `make run` (and

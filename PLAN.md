@@ -79,11 +79,14 @@ Engine notes to verify:
    is Classic A). Player 1 also has the keyboard: WASD moves, arrows aim
    and fire, Space bombs (Classic L, which the game bombs with; found
    2026-12-14), Return/Backspace A/B, Shift R, Q/E ZL/ZR, Esc +, Tab -,
-   IJKL D-pad. To do: confirm the bindings
-   on Windows (DInput key names) and with a real pad; mouse aim (the
-   right stick pointed from the ship to the cursor, which needs the ship's
-   screen position from the game); a real Wii Remote's pointer; a
-   remapping screen.
+   IJKL D-pad. Mouse aim (`[Input] scheme=mouse` in config.ini, done
+   2026-12-14): player 1 becomes a Wii Remote + Nunchuk, the game's own
+   pointer mode, so the mouse is the IR pointer and the game draws its aim
+   line to it; left click fires (B), right click/Space bombs (Z), WASD is
+   the Nunchuk stick. Tested in a level on Linux. To do: confirm the
+   bindings on Windows (DInput key and click names) and with a real pad;
+   a real Wii Remote's pointer; a scheme choice in our menus; a remapping
+   screen.
 4. **Port features**: our launcher and menus (ROM picker, settings),
    widescreen, resolution, bloom intensity/modern bloom option, screen
    filters, portable mode, command line, Add to Steam, Steam Deck profile.

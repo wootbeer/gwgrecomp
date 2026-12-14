@@ -34,10 +34,10 @@ index 1cbef59..cebc9e2 100644
          target_compile_definitions(moderngekko-launcher PRIVATE
              MODERNGEKKO_USER_DIRECTORY_IN_DOCUMENTS=1)
 diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
-index 03740d4..1149c29 100644
+index 03740d4..23e17e5 100644
 --- a/tools/frontend_config.cpp
 +++ b/tools/frontend_config.cpp
-@@ -10,6 +10,74 @@ namespace fs = std::filesystem;
+@@ -10,6 +10,116 @@ namespace fs = std::filesystem;
  
  namespace moderngekko::frontend {
  namespace {
@@ -107,12 +107,75 @@ index 03740d4..1149c29 100644
 +         << "Classic/D-Pad/Left = " << both("`Pad W`", MG_KEY("J", "j", "J")) << '\n'
 +         << "Classic/D-Pad/Right = " << both("`Pad E`", MG_KEY("L", "l", "L")) << '\n';
 +}
++
++// Player 1 on keyboard and mouse: a Wii Remote with a Nunchuk, the game's
++// pointer controls. WASD moves (Nunchuk stick), the mouse aims (pointer),
++// left click fires (B), right click or Space bombs (Z). A gamepad, if one
++// is chosen, also moves (left stick), fires (right trigger) and bombs (left
++// trigger).
++void WriteMouseController(std::ostream &output, std::string_view pad) {
++  const std::string pad_device = pad == kKeyboardDevice ? std::string() : std::string(pad);
++  const auto with_pad = [&](std::string_view keyboard, std::string_view pad_control) {
++    std::string value(keyboard);
++    if (!pad_device.empty() && !pad_control.empty())
++      value += " | `" + pad_device + ":" + std::string(pad_control) + "`";
++    return value;
++  };
++  output << "Device = " << kKeyboardDevice << '\n'
++         << "Extension = Nunchuk\n"
++         << "Buttons/A = " << with_pad("`" MG_KEY("RETURN", "Return", "Return") "`", "Button S") << '\n'
++         << "Buttons/B = " << with_pad("`" MG_KEY("Click 0", "Click 1", "Left Click") "`", "Trigger R") << '\n'
++         << "Buttons/1 = `" MG_KEY("1", "1", "1") "`\n"
++         << "Buttons/2 = `" MG_KEY("2", "2", "2") "`\n"
++         << "Buttons/- = " << with_pad("`" MG_KEY("TAB", "Tab", "Tab") "`", "Back") << '\n'
++         << "Buttons/+ = " << with_pad("`" MG_KEY("ESCAPE", "Escape", "Escape") "`", "Start") << '\n'
++         << "Buttons/Home = " << with_pad("`" MG_KEY("HOME", "Home", "Home") "`", "Guide") << '\n'
++         << "D-Pad/Up = " << with_pad("`" MG_KEY("UP", "Up", "Up Arrow") "`", "Pad N") << '\n'
++         << "D-Pad/Down = " << with_pad("`" MG_KEY("DOWN", "Down", "Down Arrow") "`", "Pad S") << '\n'
++         << "D-Pad/Left = " << with_pad("`" MG_KEY("LEFT", "Left", "Left Arrow") "`", "Pad W") << '\n'
++         << "D-Pad/Right = " << with_pad("`" MG_KEY("RIGHT", "Right", "Right Arrow") "`", "Pad E") << '\n'
++         << "IR/Up = `Cursor Y-`\n"
++            "IR/Down = `Cursor Y+`\n"
++            "IR/Left = `Cursor X-`\n"
++            "IR/Right = `Cursor X+`\n"
++         << "Nunchuk/Buttons/Z = " << with_pad("`" MG_KEY("Click 1", "Click 3", "Right Click") "` | `" MG_KEY("SPACE", "space", "Space") "`", "Trigger L") << '\n'
++         << "Nunchuk/Buttons/C = " << with_pad("`" MG_KEY("LSHIFT", "Shift_L", "Left Shift") "`", "Shoulder L") << '\n'
++         << "Nunchuk/Stick/Up = " << with_pad("`" MG_KEY("W", "w", "W") "`", "Left Y+") << '\n'
++         << "Nunchuk/Stick/Down = " << with_pad("`" MG_KEY("S", "s", "S") "`", "Left Y-") << '\n'
++         << "Nunchuk/Stick/Left = " << with_pad("`" MG_KEY("A", "a", "A") "`", "Left X-") << '\n'
++         << "Nunchuk/Stick/Right = " << with_pad("`" MG_KEY("D", "d", "D") "`", "Left X+") << '\n'
++         << "Nunchuk/Stick/Calibration = 100.00\n"
++         << "Rumble/Motor = " << with_pad("", "Motor") << '\n';
++}
++
++std::string g_control_scheme = "twinstick";
 +#undef MG_KEY
 +#endif
  std::string Trim(std::string value) {
    const auto not_space = [](unsigned char c) { return !std::isspace(c); };
    value.erase(value.begin(),
-@@ -398,6 +466,12 @@ bool GenerateControllerConfig(const fs::path &user_directory,
+@@ -128,6 +238,11 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+     }
+     else if (key == "controller")
+       config.controller = raw_value;
++    else if (key == "scheme") {
++      if (value != "twinstick" && value != "mouse")
++        return {.error = "scheme must be twinstick or mouse"};
++      config.control_scheme = value;
++    }
+     else if (key.starts_with("controller") && key.size() == 11 &&
+              key.back() >= '1' && key.back() <= '4') {
+       const std::size_t index = static_cast<std::size_t>(key.back() - '1');
+@@ -266,6 +381,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+     }
+     file << "controller" << i + 1 << '=' << config.controllers[i] << '\n';
+   }
++  if (config.control_scheme != "twinstick")
++    file << "scheme=" << config.control_scheme << '\n';
+   file << "[Netplay]\n"
+        << "nickname=" << config.netplay_nickname << '\n'
+        << "address=" << config.netplay_address << '\n'
+@@ -398,6 +515,15 @@ bool GenerateControllerConfig(const fs::path &user_directory,
                "D-Pad/Left = `Pad W`\n"
                "D-Pad/Right = `Pad E`\n"
                "Rumble/Motor = `Motor L` | `Motor R`\n";
@@ -121,11 +184,14 @@ index 03740d4..1149c29 100644
 +    if (i >= controllers.size())
 +      continue;
 +    output << "Source = 1\n";
-+    WriteClassicController(output, controllers[i], i == 0);
++    if (i == 0 && g_control_scheme == "mouse")
++      WriteMouseController(output, controllers[i]);
++    else
++      WriteClassicController(output, controllers[i], i == 0);
  #else
      output << "[Wiimote" << i + 1 << "]\n";
      if (i >= controllers.size())
-@@ -460,8 +534,10 @@ bool GenerateControllerConfig(const fs::path &user_directory,
+@@ -460,8 +586,10 @@ bool GenerateControllerConfig(const fs::path &user_directory,
    }
    if (message)
      *message = std::to_string(controllers.size()) +
@@ -137,11 +203,45 @@ index 03740d4..1149c29 100644
  #else
                 " sideways Wii Remote" +
  #endif
-@@ -469,6 +545,20 @@ bool GenerateControllerConfig(const fs::path &user_directory,
+@@ -469,6 +597,54 @@ bool GenerateControllerConfig(const fs::path &user_directory,
    return true;
  }
  
 +#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++void SetControlScheme(std::string_view scheme) {
++  g_control_scheme = scheme == "mouse" ? "mouse" : "twinstick";
++}
++
++void DiscardProfileForOtherScheme(const fs::path &user_directory) {
++  const fs::path path = ControllerConfigPath(user_directory);
++  std::ifstream input(path);
++  if (!input)
++    return;
++  const std::string wanted = g_control_scheme == "mouse" ? "nunchuk" : "classic";
++  std::string line;
++  bool in_player1 = false;
++  while (std::getline(input, line)) {
++    const std::string trimmed = Trim(line);
++    if (!trimmed.empty() && trimmed[0] == '[') {
++      if (in_player1)
++        break;
++      in_player1 = trimmed == "[Wiimote1]";
++      continue;
++    }
++    if (!in_player1 || !Lower(trimmed).starts_with("extension"))
++      continue;
++    const std::size_t separator = trimmed.find('=');
++    const std::string extension =
++        separator == std::string::npos ? std::string() : Lower(Trim(trimmed.substr(separator + 1)));
++    if (extension == wanted)
++      return;
++    break;
++  }
++  input.close();
++  std::error_code ec;
++  fs::remove(path, ec);
++}
++
 +bool EnsureKeyboardControllerConfig(const fs::path &user_directory,
 +                                    std::string *message) {
 +  if (ControllerConfigExists(user_directory)) {
@@ -159,10 +259,21 @@ index 03740d4..1149c29 100644
                                std::string_view controller,
                                std::string *message) {
 diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
-index 3b18d05..afc0e61 100644
+index 3b18d05..92a6853 100644
 --- a/tools/frontend_config.hpp
 +++ b/tools/frontend_config.hpp
-@@ -60,4 +60,9 @@ bool EnsureControllerConfig(const std::filesystem::path &user_directory,
+@@ -24,6 +24,10 @@ struct ConfigResult {
+   std::string graphics_backend = "Vulkan";
+   std::string controller;
+   std::vector<std::string> controllers;
++  // Player 1's controls: "twinstick" (Classic Controller) or "mouse"
++  // (Wii Remote pointer and Nunchuk), for builds with
++  // MODERNGEKKO_WII_CLASSIC_CONTROLLERS.
++  std::string control_scheme = "twinstick";
+   bool show_fps_in_title = true;
+   bool fullscreen = false;
+   std::string netplay_nickname = "Player";
+@@ -60,4 +64,14 @@ bool EnsureControllerConfig(const std::filesystem::path &user_directory,
                              std::string *message);
  bool EnsureControllerConfig(const std::filesystem::path &user_directory,
                              std::string_view controller, std::string *message);
@@ -170,13 +281,30 @@ index 3b18d05..afc0e61 100644
 +// No gamepad chosen: a profile for the keyboard alone, if there is none.
 +bool EnsureKeyboardControllerConfig(const std::filesystem::path &user_directory,
 +                                    std::string *message);
++// The scheme the next generated profile uses ("twinstick" or "mouse").
++void SetControlScheme(std::string_view scheme);
++// The existing profile was made for another scheme (player 1's extension
++// differs): it is removed, so the Ensure functions write a new one.
++void DiscardProfileForOtherScheme(const std::filesystem::path &user_directory);
 +#endif
  } // namespace moderngekko::frontend
 diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
-index 722bd6d..0cbf134 100644
+index 722bd6d..41e03f9 100644
 --- a/tools/moderngekko_run.cpp
 +++ b/tools/moderngekko_run.cpp
-@@ -272,6 +272,14 @@ int RunMain(int argc, char **argv) {
+@@ -262,6 +262,11 @@ int RunMain(int argc, char **argv) {
+     config.mod_directories.push_back(config.user_directory / "Mods");
+   }
+ 
++#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++  moderngekko::frontend::SetControlScheme(frontend_config.control_scheme);
++  if (!netplay_role)
++    moderngekko::frontend::DiscardProfileForOtherScheme(config.user_directory);
++#endif
+   if (!netplay_role && !frontend_config.controller.empty()) {
+     std::string controller_message;
+     if (!moderngekko::frontend::EnsureControllerConfig(
+@@ -272,6 +277,14 @@ int RunMain(int argc, char **argv) {
      }
      std::cout << "controller configuration: " << controller_message << '\n';
    }
