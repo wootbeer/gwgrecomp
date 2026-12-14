@@ -1,0 +1,78 @@
+# Geometry Wars: Galaxies (Wii) recomp: plan
+
+Written 2026-12-14 so any session can pick up without re-deciding anything.
+
+## Decisions (agreed with the project owner)
+
+- **Toolchain**: [ModernGekko](https://github.com/ExpansionPak/ModernGekko)
+  (GPL-3.0-or-later) as a submodule in `lib/ModernGekko`. It is Dolphin
+  (the RecompCore fork in `vendor/dolphin`) with the JIT replaced by the
+  statically recompiled game, and it pins its own
+  [DolRecomp](https://github.com/ExpansionPak/DolRecomp) at
+  `vendor/dolphin/DolRecomp`, so we do **not** add DolRecomp separately
+  (two copies would drift). Our changes to either go in `lib-patches/`,
+  applied at configure time, the same as btgarecomp.
+- **License**: GPL-3.0, like btgarecomp.
+- **No game data in the repo or the release.** The user supplies their own
+  disc image (ISO, RVZ, WBFS); we check it is RGLE7D and that `main.dol`
+  matches the hash below.
+- **darkuni/geometry-wars-wii-recomp is not credited and no code is taken
+  from it.** Its notes may be read only to learn where things are in the
+  game; we verify every address ourselves. Its build is known (by the
+  owner) to have broken bloom and off anti-aliasing: our GX is Dolphin's,
+  so the EFB-copy glow passes and AA should be correct by construction.
+- **Platforms**: Windows, Linux, Steam Deck first; Android later.
+- **Netplay**: lifted from btgarecomp `src/netplay/` (lockstep UDP through
+  the host, join codes and public games via the Cloudflare matchmaker
+  worker, UPnP, chat). Dolphin's own netplay is not used.
+- **Controls**: gamepad (twin stick), WASD + mouse aim, real Wii Remote
+  pointer optional; DesCore-style touch overlay on Android.
+- **Android**: DesCore launcher and asset picker (ROM picker) and touch
+  controls from the owner's Android projects (wootbeer/gsrandroid), as in
+  btgarecomp `android/PLAN.md`.
+- **Online leaderboards**: the Nintendo WFC servers are gone. Replace them
+  with our own Cloudflare Worker + D1 (free tier) by hooking the game's
+  leaderboard submit/fetch at a high level, if that proves practical;
+  otherwise drop them for now.
+- **DS link (Lambda galaxy)**: no DS emulation. Provide an option that
+  marks the DS connection as done so Lambda unlocks, by finding the
+  unlock flag in the save or the check in the code. DS download play
+  (`files/*/main.srl`) is dropped.
+
+## The game
+
+| | |
+|-|-|
+| Game ID | RGLE7D (title 00010000-52474C45), revision 0 |
+| `main.dol` SHA-1 | `a09042346f63a1569fe51b5a6da8b65e2c4f31db` |
+| Entry | 0x8000403C |
+| Text | T0 0x80004000 (0x24E0), T1 0x8000BA00 (0x1DE960) |
+| BSS | 0x802396C0 (0x191B48) |
+| SDK | RVL SDK 2006-11 / 2007-05 (OS, DVD, GX, AX, WPAD, KPAD, NAND, SO, NWC24, MP/MPDL), NW4R sound, HBM, DWC (GameSpy gamestats) |
+| Symbols | none shipped (no MAP) |
+
+Engine notes to verify:
+- Game sources are named `cGameWii.cpp`, `cGraphicsWii.cpp`,
+  `AudioManagerWii.cpp`, `NetworkWii.cpp`.
+- Frames are pipelined with GX draw-sync tokens and breakpoints; the
+  emulated GP must really stop at the breakpoint (Dolphin does).
+- Glow is built from EFB copies each frame.
+- Classic Controller and Nunchuk are read with raw `WPADRead`, which is
+  where input (and netplay's per-frame input exchange) should hook in.
+- Leaderboards: DWC GameSpy `gamestats` / `gamestats2` hosts.
+
+## Phases
+
+1. **Boot** (in progress): build ModernGekko, recompile `main.dol`, reach
+   the title screen on Linux, then Windows (MinGW/clang).
+2. **Correctness**: steady 60 fps, glow/bloom and AA match the console,
+   audio, saves (NAND in the user folder).
+3. **Input**: gamepad twin stick, WASD + mouse aim, Wii Remote pointer,
+   remapping.
+4. **Port features**: our launcher and menus (ROM picker, settings),
+   widescreen, resolution, bloom intensity/modern bloom option, screen
+   filters, portable mode, command line, Add to Steam, Steam Deck profile.
+5. **Lambda unlock option** and **leaderboards** (Cloudflare).
+6. **Netplay**: btgarecomp's session layer; inputs exchanged at
+   `WPADRead`; deterministic seeds (RNG/time) across PCs.
+7. **Android**: arm64 ModernGekko, DesCore launcher and touch controls.

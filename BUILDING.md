@@ -1,0 +1,61 @@
+# Building
+
+You need your own disc image of Geometry Wars: Galaxies (USA), RGLE7D, as
+ISO, RVZ, WBFS or any format Dolphin reads. Nothing from the game is in
+this repository.
+
+## Linux (Ubuntu/Debian)
+
+```bash
+sudo apt-get install -y git ninja-build build-essential pkg-config cmake \
+  libevdev-dev libudev-dev libsystemd-dev libbluetooth-dev libasound2-dev \
+  libpulse-dev libgl1-mesa-dev libxrandr-dev libxi-dev libx11-dev libxext-dev \
+  libxcursor-dev libxss-dev libxtst-dev libdbus-1-dev libgtk-3-dev \
+  wayland-protocols libwayland-dev libxkbcommon-dev libdecor-0-dev libvulkan-dev
+```
+
+```bash
+git clone https://github.com/wootbeer/gwgrecomp
+```
+
+```bash
+cd gwgrecomp && make submodules && make tools
+```
+
+```bash
+make extract ROM="/path/to/Geometry Wars - Galaxies (USA).rvz"
+```
+
+```bash
+make run
+```
+
+- `make tools` builds ModernGekko (the runtime), DolRecomp (the
+  recompiler) and `dolphin-tool` (to read your disc). The first build
+  takes a while: it is most of Dolphin.
+- `make extract` copies the game partition into `game/RGLE7D` and checks
+  `main.dol`'s SHA-1.
+- `make recompile` turns `main.dol` into a native module in `modules/`;
+  `make run` does it too if needed, then starts the game. Settings and
+  saves go in `user/`.
+- Options: `BACKEND=llvm` (needs LLVM 19/20), `TOOLCHAIN=gcc|clang`,
+  `RUN_ARGS="--graphics OGL"`.
+
+## Windows
+
+Not yet: ModernGekko builds with MinGW/clang, and a Windows build script
+is part of phase 1 in [PLAN.md](PLAN.md).
+
+## Automated testing
+
+`moderngekko-run --automation-dir <dir>` takes input, screenshot and
+memory commands from files; `tools/automate.sh` writes them. For example,
+with the game started that way:
+
+```bash
+tools/automate.sh <dir> press 6 wii_a=1
+```
+
+```bash
+tools/automate.sh <dir> shot /tmp/shot.png
+```

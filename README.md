@@ -1,2 +1,29 @@
-# gwgrecomp
-Geometry Wars Galaxies Recomp and Port
+# Geometry Wars: Galaxies (Wii) Recompiled and Port
+
+A native PC port of Geometry Wars: Galaxies (Wii), made by statically
+recompiling the game with [DolRecomp](https://github.com/ExpansionPak/DolRecomp)
+and running it on [ModernGekko](https://github.com/ExpansionPak/ModernGekko),
+a runtime built on [Dolphin](https://dolphin-emu.org/).
+
+Unofficial, and not affiliated with the rights holders. **No game data is
+included.** You need your own dump of the game to build or play this.
+
+Status: early work, not playable yet. See [PLAN.md](PLAN.md).
+
+## Planned features
+- Windows, Linux and Steam Deck, Android later
+- Bloom/glow and anti-aliasing matching the console, plus higher resolutions and widescreen
+- Gamepad twin-stick, keyboard and mouse, Wii Remote pointer, touch controls on Android
+- Netplay co-op
+- Lambda galaxy unlock without a DS
+
+## Game files
+You need your own disc image of Geometry Wars: Galaxies (USA), RGLE7D
+(ISO, RVZ or WBFS). Its `main.dol` has SHA-1
+`a09042346f63a1569fe51b5a6da8b65e2c4f31db`.
+
+## Building
+See [BUILDING.md](BUILDING.md).
+
+## License
+GPL-3.0. See [COPYING](COPYING).

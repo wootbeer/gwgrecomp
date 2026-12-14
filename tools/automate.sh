@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Drive a running moderngekko-run started with --automation-dir <dir>.
+#   tools/automate.sh <dir> press <frames> key=value...   e.g. press 10 wii_a=1
+#   tools/automate.sh <dir> shot <file.png>
+#   tools/automate.sh <dir> read <address> <size> <file>
+#   tools/automate.sh <dir> stop
+#   tools/automate.sh <dir> status
+set -euo pipefail
+dir=$1; shift
+cmd=$1; shift
+mkdir -p "$dir/commands"
+seq_file="$dir/.seq"
+n=$(( $(cat "$seq_file" 2>/dev/null || echo 0) + 1 )); echo $n > "$seq_file"
+out="$dir/commands/$(printf '%06d' $n).txt"
+tmp="$dir/.pending"
+case "$cmd" in
+  press)
+    frames=$1; shift
+    { echo "command=pad_frames"; echo "port=0"; echo "frames=$frames"; for kv in "$@"; do echo "$kv"; done; } > "$tmp" ;;
+  shot)
+    printf 'command=screenshot\npath=%s\n' "$(realpath -m "$1")" > "$tmp" ;;
+  read)
+    printf 'command=read_memory\naddress=%s\nsize=%s\npath=%s\n' "$1" "$2" "$(realpath -m "$3")" > "$tmp" ;;
+  stop)
+    printf 'command=stop\n' > "$tmp" ;;
+  status)
+    cat "$dir/status.txt"; exit 0 ;;
+  *) echo "unknown command $cmd" >&2; exit 1 ;;
+esac
+mv "$tmp" "$out"

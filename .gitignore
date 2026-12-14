@@ -1,0 +1,38 @@
+# Game data: never commit. Users supply their own dump.
+*.iso
+*.rvz
+*.wbfs
+*.wia
+*.gcz
+*.ciso
+*.nkit.*
+*.dol
+*.rel
+*.srl
+*.tpl
+*.brsar
+*.kRAW
+extracted/
+game/
+
+# Recompiler output (generated from the user's DOL)
+generated/
+modules/
+
+# Build output
+build/
+build-*/
+out/
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+
+# Editors
+.vscode/settings.json
+.vscode/launch.json
+.idea/
+user/
