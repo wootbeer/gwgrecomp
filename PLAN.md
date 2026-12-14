@@ -88,6 +88,21 @@ Engine notes to verify:
    widescreen, resolution, bloom intensity/modern bloom option, screen
    filters, portable mode, command line, Add to Steam, Steam Deck profile.
 5. **Lambda unlock option** and **leaderboards** (Cloudflare).
+   - Lambda is a *system* on the galaxy map, locked with "To unlock
+     connect to DS Game"; syncing a DS ("Sync your DS and Wii to Unlock
+     %SOLAR%") leads to "Do you wish to unlock the %SOLAR% system?". So
+     the game keeps an unlock state for it, in the profile save
+     (`gwgsave.dat` in the title's NAND data, 5568 bytes) and in memory.
+   - Text is in `files/Lang*.bin`: a 16-byte header (count at +8), then
+     16-byte entries (32-bit ID, two 16-bit fields, absolute offset of a
+     UTF-16BE string), then the strings. The DS lock message's ID is
+     0xBFE93AC1. IDs are not literals in the DOL (hashed from names at
+     run time), so find the state dynamically: read memory with the
+     automation commands while the map shows Lambda locked, and compare
+     with other systems' states.
+   - Leaderboards go through DWC GameSpy (`gamestats`/`gamestats2` at
+     `*.gs.nintendowifi.net`); hook the game's submit/fetch, not the
+     protocol.
 6. **Netplay**: btgarecomp's session layer; inputs exchanged at
    `WPADRead`; deterministic seeds (RNG/time) across PCs.
 7. **Android**: arm64 ModernGekko, DesCore launcher and touch controls.
