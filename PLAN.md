@@ -71,8 +71,18 @@ Engine notes to verify:
    `tools/build-windows.ps1`; CI builds the tools on Windows and Linux).
 2. **Correctness**: steady 60 fps, glow/bloom and AA match the console,
    audio, saves (NAND in the user folder).
-3. **Input**: gamepad twin stick, WASD + mouse aim, Wii Remote pointer,
-   remapping.
+3. **Input**: the game reads a Classic Controller as twin stick (left
+   stick moves, right stick aims and fires; confirmed 2026-12-14), so
+   every player is a Wii Remote + Classic Controller
+   (`lib-patches/ModernGekko/0002`, built with
+   `MODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON`). Gamepads map by label (Xbox A
+   is Classic A). Player 1 also has the keyboard: WASD moves, arrows aim
+   and fire, Return/Backspace A/B, Space R, Shift L, Q/E ZL/ZR, Esc +, Tab
+   -, IJKL D-pad. To do: find which button bombs and confirm the bindings
+   on Windows (DInput key names) and with a real pad; mouse aim (the
+   right stick pointed from the ship to the cursor, which needs the ship's
+   screen position from the game); a real Wii Remote's pointer; a
+   remapping screen.
 4. **Port features**: our launcher and menus (ROM picker, settings),
    widescreen, resolution, bloom intensity/modern bloom option, screen
    filters, portable mode, command line, Add to Steam, Steam Deck profile.

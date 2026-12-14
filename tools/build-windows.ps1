@@ -10,7 +10,7 @@
 # -Backend c|llvm (default c), -RunArgs "--graphics D3D12"
 param(
     [Parameter(Position = 0, Mandatory = $true)]
-    [ValidateSet('submodules', 'tools', 'extract', 'verify', 'recompile', 'run')]
+    [ValidateSet('submodules', 'patches', 'tools', 'extract', 'verify', 'recompile', 'run')]
     [string]$Step,
     [string]$Rom = '',
     [string]$Backend = 'c',
@@ -33,6 +33,17 @@ function Invoke-Checked([string]$exe, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$exe failed ($LASTEXITCODE)" }
 }
 
+# Our changes to the submodules: lib-patches/<submodule>/*.patch, applied in
+# order; one that is already applied is skipped.
+function Install-Patches {
+    foreach ($p in (Get-ChildItem lib-patches/ModernGekko/*.patch -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        git -C $MgDir apply --reverse --check $p.FullName 2>$null
+        if ($LASTEXITCODE -eq 0) { Write-Host "applied: $($p.Name)"; continue }
+        Invoke-Checked git @('-C', $MgDir, 'apply', $p.FullName)
+        Write-Host "applying: $($p.Name)"
+    }
+}
+
 function Test-Game {
     $dol = "$GameDir/sys/main.dol"
     if (-not (Test-Path $dol)) { throw "No game at $GameDir; run: tools\build-windows.ps1 extract -Rom <disc>" }
@@ -50,10 +61,12 @@ switch ($Step) {
             ForEach-Object { ($_ -split ' ', 2)[1] } |
             Where-Object { $_ -notmatch '^Externals/(Qt|FFmpeg-bin|mGBA/mgba|libadrenotools)$' }
         Invoke-Checked git (@('-C', $dolphin, 'submodule', 'update', '--init', '--depth', '1', '--jobs', '4') + $paths)
+        Install-Patches
     }
     'tools' {
+        Install-Patches
         Invoke-Checked cmake @('-S', $MgDir, '-B', $MgBuild, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-            '-DBUILD_TESTING=OFF', '-DMODERNGEKKO_ENABLE_DISC_TOOL=ON')
+            '-DBUILD_TESTING=OFF', '-DMODERNGEKKO_ENABLE_DISC_TOOL=ON', '-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON')
         Invoke-Checked cmake @('--build', $MgBuild, '--target', 'moderngekko-port', 'moderngekko-run', 'dolphin-tool')
     }
     'extract' {
@@ -68,6 +81,7 @@ switch ($Step) {
         else { Move-Item $tmp $GameDir }
         Test-Game
     }
+    'patches' { Install-Patches }
     'verify' { Test-Game }
     'recompile' {
         Test-Game

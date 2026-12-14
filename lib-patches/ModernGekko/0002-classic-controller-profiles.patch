@@ -1,0 +1,193 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1cbef59..cebc9e2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -44,6 +44,8 @@ set(MODERNGEKKO_DEFAULT_WINDOW_TITLE "" CACHE STRING
+     "Fixed game window title for branded builds")
+ option(MODERNGEKKO_PORTABLE_DEFAULT_GAME
+        "Read and write default-game.txt beside branded executables" OFF)
++option(MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++       "Generate Wii Remote + Classic Controller profiles (twin stick) with keyboard bindings" OFF)
+ option(MODERNGEKKO_GAMECUBE_CONTROLLERS
+        "Generate GameCube controller profiles instead of Wii Remote profiles" OFF)
+ set(MODERNGEKKO_LOG_FILENAME "ModernGekko.log" CACHE STRING
+@@ -482,6 +484,10 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         target_compile_definitions(moderngekko-run PRIVATE
+             MODERNGEKKO_GAMECUBE_CONTROLLERS=1)
+     endif()
++    if(MODERNGEKKO_WII_CLASSIC_CONTROLLERS)
++        target_compile_definitions(moderngekko-run PRIVATE
++            MODERNGEKKO_WII_CLASSIC_CONTROLLERS=1)
++    endif()
+     if(MODERNGEKKO_USER_DIRECTORY_IN_DOCUMENTS)
+         target_compile_definitions(moderngekko-run PRIVATE
+             MODERNGEKKO_USER_DIRECTORY_IN_DOCUMENTS=1)
+@@ -570,6 +576,10 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         target_compile_definitions(moderngekko-launcher PRIVATE
+             MODERNGEKKO_GAMECUBE_CONTROLLERS=1)
+     endif()
++    if(MODERNGEKKO_WII_CLASSIC_CONTROLLERS)
++        target_compile_definitions(moderngekko-launcher PRIVATE
++            MODERNGEKKO_WII_CLASSIC_CONTROLLERS=1)
++    endif()
+     if(MODERNGEKKO_USER_DIRECTORY_IN_DOCUMENTS)
+         target_compile_definitions(moderngekko-launcher PRIVATE
+             MODERNGEKKO_USER_DIRECTORY_IN_DOCUMENTS=1)
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 03740d4..7fdeec9 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -10,6 +10,74 @@ namespace fs = std::filesystem;
+ 
+ namespace moderngekko::frontend {
+ namespace {
++
++#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++// The keyboard and mouse as Dolphin names them on each platform, and its
++// key names there, for the keyboard bindings next to a gamepad's.
++#if defined(_WIN32)
++constexpr std::string_view kKeyboardDevice = "DInput/0/Keyboard Mouse";
++#define MG_KEY(win, x11, mac) win
++#elif defined(__APPLE__)
++constexpr std::string_view kKeyboardDevice = "Quartz/0/Keyboard & Mouse";
++#define MG_KEY(win, x11, mac) mac
++#else
++constexpr std::string_view kKeyboardDevice = "XInput2/0/Virtual core pointer";
++#define MG_KEY(win, x11, mac) x11
++#endif
++
++std::string Key(std::string_view name) {
++  return "`" + std::string(kKeyboardDevice) + ":" + std::string(name) + "`";
++}
++
++// One Wii Remote with a Classic Controller: the game's twin-stick controls
++// (left stick moves, right stick aims and fires). Player 1 also gets the
++// keyboard: WASD moves, the arrow keys aim and fire.
++void WriteClassicController(std::ostream &output, std::string_view device,
++                            bool keyboard) {
++  const auto both = [&](std::string_view pad, std::string_view key) {
++    std::string value(pad);
++    if (keyboard && !key.empty())
++      value = value.empty() ? Key(key) : value + " | " + Key(key);
++    return value;
++  };
++  output << "Device = " << device << '\n'
++         << "Extension = Classic\n"
++         << "Buttons/A = " << both("`Button S`", MG_KEY("RETURN", "Return", "Return")) << '\n'
++         << "Buttons/B = " << both("`Button E`", MG_KEY("BACK", "BackSpace", "Backspace")) << '\n'
++         << "Buttons/- = " << both("Back", MG_KEY("TAB", "Tab", "Tab")) << '\n'
++         << "Buttons/+ = " << both("Start", MG_KEY("ESCAPE", "Escape", "Escape")) << '\n'
++         << "Buttons/Home = Guide\n"
++         << "Rumble/Motor = Motor\n"
++         << "Classic/Buttons/A = " << both("`Button S`", MG_KEY("RETURN", "Return", "Return")) << '\n'
++         << "Classic/Buttons/B = " << both("`Button E`", MG_KEY("BACK", "BackSpace", "Backspace")) << '\n'
++         << "Classic/Buttons/X = " << both("`Button W`", MG_KEY("X", "x", "X")) << '\n'
++         << "Classic/Buttons/Y = " << both("`Button N`", MG_KEY("Y", "y", "Y")) << '\n'
++         << "Classic/Buttons/ZL = " << both("`Shoulder L`", MG_KEY("Q", "q", "Q")) << '\n'
++         << "Classic/Buttons/ZR = " << both("`Shoulder R`", MG_KEY("E", "e", "E")) << '\n'
++         << "Classic/Buttons/- = " << both("Back", MG_KEY("TAB", "Tab", "Tab")) << '\n'
++         << "Classic/Buttons/+ = " << both("Start", MG_KEY("ESCAPE", "Escape", "Escape")) << '\n'
++         << "Classic/Buttons/Home = Guide\n"
++         << "Classic/Left Stick/Up = " << both("`Left Y+`", MG_KEY("W", "w", "W")) << '\n'
++         << "Classic/Left Stick/Down = " << both("`Left Y-`", MG_KEY("S", "s", "S")) << '\n'
++         << "Classic/Left Stick/Left = " << both("`Left X-`", MG_KEY("A", "a", "A")) << '\n'
++         << "Classic/Left Stick/Right = " << both("`Left X+`", MG_KEY("D", "d", "D")) << '\n'
++         << "Classic/Left Stick/Calibration = 100.00\n"
++         << "Classic/Right Stick/Up = " << both("`Right Y+`", MG_KEY("UP", "Up", "Up Arrow")) << '\n'
++         << "Classic/Right Stick/Down = " << both("`Right Y-`", MG_KEY("DOWN", "Down", "Down Arrow")) << '\n'
++         << "Classic/Right Stick/Left = " << both("`Right X-`", MG_KEY("LEFT", "Left", "Left Arrow")) << '\n'
++         << "Classic/Right Stick/Right = " << both("`Right X+`", MG_KEY("RIGHT", "Right", "Right Arrow")) << '\n'
++         << "Classic/Right Stick/Calibration = 100.00\n"
++         << "Classic/Triggers/L = " << both("`Trigger L`", MG_KEY("LSHIFT", "Shift_L", "Left Shift")) << '\n'
++         << "Classic/Triggers/R = " << both("`Trigger R`", MG_KEY("SPACE", "space", "Space")) << '\n'
++         << "Classic/Triggers/L-Analog = " << both("`Trigger L`", MG_KEY("LSHIFT", "Shift_L", "Left Shift")) << '\n'
++         << "Classic/Triggers/R-Analog = " << both("`Trigger R`", MG_KEY("SPACE", "space", "Space")) << '\n'
++         << "Classic/D-Pad/Up = " << both("`Pad N`", MG_KEY("I", "i", "I")) << '\n'
++         << "Classic/D-Pad/Down = " << both("`Pad S`", MG_KEY("K", "k", "K")) << '\n'
++         << "Classic/D-Pad/Left = " << both("`Pad W`", MG_KEY("J", "j", "J")) << '\n'
++         << "Classic/D-Pad/Right = " << both("`Pad E`", MG_KEY("L", "l", "L")) << '\n';
++}
++#undef MG_KEY
++#endif
+ std::string Trim(std::string value) {
+   const auto not_space = [](unsigned char c) { return !std::isspace(c); };
+   value.erase(value.begin(),
+@@ -398,6 +466,12 @@ bool GenerateControllerConfig(const fs::path &user_directory,
+               "D-Pad/Left = `Pad W`\n"
+               "D-Pad/Right = `Pad E`\n"
+               "Rumble/Motor = `Motor L` | `Motor R`\n";
++#elif defined(MODERNGEKKO_WII_CLASSIC_CONTROLLERS)
++    output << "[Wiimote" << i + 1 << "]\n";
++    if (i >= controllers.size())
++      continue;
++    output << "Source = 1\n";
++    WriteClassicController(output, controllers[i], i == 0);
+ #else
+     output << "[Wiimote" << i + 1 << "]\n";
+     if (i >= controllers.size())
+@@ -460,8 +534,10 @@ bool GenerateControllerConfig(const fs::path &user_directory,
+   }
+   if (message)
+     *message = std::to_string(controllers.size()) +
+-#ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
++#if defined(MODERNGEKKO_GAMECUBE_CONTROLLERS)
+                " GameCube controller" +
++#elif defined(MODERNGEKKO_WII_CLASSIC_CONTROLLERS)
++               " Classic Controller" +
+ #else
+                " sideways Wii Remote" +
+ #endif
+@@ -469,6 +545,20 @@ bool GenerateControllerConfig(const fs::path &user_directory,
+   return true;
+ }
+ 
++#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++bool EnsureKeyboardControllerConfig(const fs::path &user_directory,
++                                    std::string *message) {
++  if (ControllerConfigExists(user_directory)) {
++    if (message)
++      *message = "using existing controller profile";
++    return true;
++  }
++  const std::string keyboard(kKeyboardDevice);
++  return GenerateControllerConfig(
++      user_directory, std::span<const std::string>(&keyboard, 1), message);
++}
++#endif
++
+ bool GenerateControllerConfig(const fs::path &user_directory,
+                               std::string_view controller,
+                               std::string *message) {
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index 3b18d05..afc0e61 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -60,4 +60,9 @@ bool EnsureControllerConfig(const std::filesystem::path &user_directory,
+                             std::string *message);
+ bool EnsureControllerConfig(const std::filesystem::path &user_directory,
+                             std::string_view controller, std::string *message);
++#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++// No gamepad chosen: a profile for the keyboard alone, if there is none.
++bool EnsureKeyboardControllerConfig(const std::filesystem::path &user_directory,
++                                    std::string *message);
++#endif
+ } // namespace moderngekko::frontend
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 722bd6d..0cbf134 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -272,6 +272,14 @@ int RunMain(int argc, char **argv) {
+     }
+     std::cout << "controller configuration: " << controller_message << '\n';
+   }
++#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++  else if (!netplay_role) {
++    std::string controller_message;
++    if (moderngekko::frontend::EnsureKeyboardControllerConfig(
++            config.user_directory, &controller_message))
++      std::cout << "controller configuration: " << controller_message << '\n';
++  }
++#endif
+ 
+ #ifdef MODERNGEKKO_DOL_PATCH_MANIFEST
+   bool dol_changed = false;

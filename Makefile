@@ -24,7 +24,7 @@ GAME_DIR     := game/$(GAME_ID)
 MODULES_DIR  := modules
 USER_DIR     ?= user
 
-.PHONY: help submodules tools extract verify recompile run clean-modules clean
+.PHONY: help submodules patches tools extract verify recompile run clean-modules clean
 
 help:
 	@sed -n '2,9p' Makefile | sed 's/^# \{0,1\}//'
@@ -35,10 +35,21 @@ submodules:
 	cd $(MG_DIR)/vendor/dolphin && git submodule update --init --depth 1 --jobs 4 \
 		$$(git config -f .gitmodules --get-regexp 'submodule\..*\.path' | awk '{print $$2}' \
 		   | grep -vE '^Externals/(Qt|FFmpeg-bin|mGBA/mgba|libadrenotools)$$')
+	@$(MAKE) --no-print-directory patches
 
-tools:
+# Our changes to the submodules: lib-patches/<submodule>/*.patch, applied in
+# order; one that is already applied is skipped.
+patches:
+	@for p in lib-patches/ModernGekko/*.patch; do \
+	  [ -f "$$p" ] || continue; \
+	  if git -C $(MG_DIR) apply --reverse --check "$(CURDIR)/$$p" 2>/dev/null; then echo "applied: $$p"; \
+	  else git -C $(MG_DIR) apply "$(CURDIR)/$$p" && echo "applying: $$p"; fi; \
+	done
+
+tools: patches
 	cmake -S $(MG_DIR) -B $(MG_BUILD) -G Ninja -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
-		-DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON
+		-DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON \
+		-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON
 	cmake --build $(MG_BUILD) --target moderngekko-port moderngekko-run dolphin-tool -j$(JOBS)
 
 extract: | $(DISC_TOOL)

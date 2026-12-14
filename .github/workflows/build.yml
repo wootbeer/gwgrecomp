@@ -49,7 +49,7 @@ jobs:
         run: |
           make submodules
           cmake -S lib/ModernGekko -B build/moderngekko -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON \
+            -DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON -DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build build/moderngekko --target moderngekko-port moderngekko-run dolphin-tool
 
@@ -59,6 +59,6 @@ jobs:
         run: |
           tools\build-windows.ps1 submodules
           cmake -S lib/ModernGekko -B build/moderngekko -G Ninja -DCMAKE_BUILD_TYPE=Release `
-            -DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON `
+            -DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON -DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build build/moderngekko --target moderngekko-port moderngekko-run dolphin-tool

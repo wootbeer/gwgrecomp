@@ -66,6 +66,23 @@ tools\build-windows.ps1 run
 The steps are the same as the Makefile's; `-RunArgs "--graphics D3D12"`
 picks another renderer.
 
+## Controls
+
+The first run writes `user/Config/WiimoteNew.ini` (a Wii Remote with a
+Classic Controller per player, the game's twin-stick controls). Delete it
+to get the defaults again.
+
+| | Gamepad | Keyboard (player 1) |
+|-|-|-|
+| Move | Left stick | W A S D |
+| Aim and fire | Right stick | Arrow keys |
+| A / B | A / B | Return / Backspace |
+| X / Y | X / Y | X / Y |
+| L / R | Triggers | Left Shift / Space |
+| ZL / ZR | Shoulders | Q / E |
+| + / - | Start / Back | Esc / Tab |
+| D-pad | D-pad | I J K L |
+
 ## Automated testing
 
 `moderngekko-run --automation-dir <dir>` takes input, screenshot and
@@ -73,7 +90,7 @@ memory commands from files; `tools/automate.sh` writes them. For example,
 with the game started that way:
 
 ```bash
-tools/automate.sh <dir> press 6 wii_a=1
+tools/automate.sh <dir> press 6 classic_a=1
 ```
 
 ```bash

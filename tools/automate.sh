@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Drive a running moderngekko-run started with --automation-dir <dir>.
-#   tools/automate.sh <dir> press <frames> key=value...   e.g. press 10 wii_a=1
+#   tools/automate.sh <dir> press <frames> key=value...   e.g. press 10 classic_a=1 classic_lx=1.0
+#     (wii_*, nunchuk_*, classic_*: a, b, x, y, zl, zr, l, r, plus, minus, home,
+#      dpad_up..., lx, ly, rx, ry from -1 to 1)
 #   tools/automate.sh <dir> shot <file.png>
 #   tools/automate.sh <dir> read <address> <size> <file>
 #   tools/automate.sh <dir> stop
