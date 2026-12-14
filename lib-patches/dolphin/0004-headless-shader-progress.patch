@@ -1,0 +1,14 @@
+diff --git a/Source/Core/VideoCommon/ShaderCache.cpp b/Source/Core/VideoCommon/ShaderCache.cpp
+index 565e4f4..b0448ee 100644
+--- a/Source/Core/VideoCommon/ShaderCache.cpp
++++ b/Source/Core/VideoCommon/ShaderCache.cpp
+@@ -171,6 +171,9 @@ void ShaderCache::WaitForAsyncCompiler()
+   bool running = true;
+ 
+   constexpr auto update_ui_progress = [](size_t completed, size_t total) {
++    // Headless runs have no ImGui context and nothing to draw on.
++    if (!ImGui::GetCurrentContext())
++      return;
+     const float center_x = ImGui::GetIO().DisplaySize.x * 0.5f;
+     const float center_y = ImGui::GetIO().DisplaySize.y * 0.5f;
+     const float scale = ImGui::GetIO().DisplayFramebufferScale.x;

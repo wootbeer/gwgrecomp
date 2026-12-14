@@ -86,7 +86,7 @@ to get the defaults again.
 
 ### Mouse aim
 
-For keyboard and mouse, add this to `user/Config/config.ini`:
+For keyboard and mouse, add this to `user/config.ini`:
 
 ```ini
 [Input]
@@ -111,7 +111,7 @@ The game pauses when the controller type changes; choose Resume.
 
 ## Graphics
 
-Settings go in `user/Config/config.ini`. The renderer is Vulkan by default;
+Settings go in `user/config.ini`. The renderer is Vulkan by default;
 if the game crashes or shows nothing, try another:
 
 ```ini
@@ -157,6 +157,27 @@ sound=surround
 Compiled shaders are kept in `user/Cache/Shaders`, so the stutter while new
 effects first show up only happens once. Delete that folder if a graphics
 driver update makes things look wrong.
+
+## Intro screens
+
+The Wii Remote safety screens and the logos are skipped when you press any
+button (`skip_intro=press`, the default). `skip_intro=auto` skips them
+without a press; `skip_intro=off` shows them all as on the Wii. It goes in
+`config.ini`, or use `--skip-intro` for one run.
+
+## Where settings and saves go
+
+Everything lives next to the program by default (portable mode): the first
+run writes `portable.txt` beside the executable and keeps settings, saves,
+controller profiles and the shader cache in the `user/` folder beside it.
+Delete `portable.txt` to use the profile folder instead
+(`~/.local/share/gwgrecomp` on Linux, `%LOCALAPPDATA%\gwgrecomp` on Windows). If the program's folder can't be written
+to, the profile folder is used. `--portable` and `--user-dir <path>` choose
+for one run. `make run` and `build-windows.ps1 run` use the repository's
+`user/` folder.
+
+Every setting can also be given on the command line for one run, without
+changing `config.ini`; see [COMMAND_LINE.md](COMMAND_LINE.md).
 
 ## Lambda without a DS
 

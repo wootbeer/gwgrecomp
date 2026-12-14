@@ -128,6 +128,36 @@ To do (Android unless noted):
   II decoder (normally LLE only) is allowed with HLE (`dolphin/0002`).
   `sound=stereo|surround|prologic`. To do: listen on real 5.1 and headphones.
 
+## Intro skip, portable mode, command line, icon (2026-12-14)
+
+- **Intro skip** (`skip_intro=press|auto|off`, `ModernGekko/0007`). The
+  intro is a static cSplashPage at 0x80272820: 0x80272828 is non-zero while
+  it runs, 0x80273464 is the page (0-1 the Wii Remote safety screens,
+  2-4 the logos) and 0x80273454 the page's timer in seconds. A per-frame hook
+  in Dolphin's patch engine (`dolphin/0003`) taps Wii Remote A on the safety
+  screens (they only end on A) and pushes the timer to 100 s on the logo
+  pages, until the title screen. `press` waits for any new button press
+  first. Measured: about 12 s from boot to the title with `auto`.
+- **Portable by default**, like btgarecomp: `portable.txt` beside the
+  program means `user/` beside it; the first run writes it. The profile
+  folder is named `gwgrecomp`. Android will use the app's own storage.
+- **Command line**: each setting has an option, plus `--set key=value`,
+  applied after `config.ini` and not saved (COMMAND_LINE.md).
+- **Icon** (original art, `tools/make-icon.py`): `icons/app.res` is linked
+  into the Windows exe (`ModernGekko/0008`) and loaded as the window icon
+  (`dolphin/0005`, which also sets the X11 icon from `icon.png` beside the
+  program and the window class for `icons/gwgrecomp.desktop`).
+- **Headless runs** no longer crash on the shader progress bar
+  (`dolphin/0004`).
+- **Paths**: all new code builds paths with std::filesystem; game folders and
+  `GameSettings/RGLE7D.ini` are spelled the same everywhere (Linux is
+  case-sensitive). `.gitattributes` keeps patches and shell scripts LF on
+  Windows, and the Windows script clones the submodules without CRLF
+  conversion (falling back to whitespace-tolerant `git apply` for older
+  clones).
+- To do: release packaging should ship `RGLE7D.ini` (Lambda) and `icon.png`
+  next to the program; Android icon sizes from `icons/app-512.png`.
+
 ## Phases
 
 1. **Boot**: build ModernGekko, recompile `main.dol`, reach the title

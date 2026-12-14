@@ -1,0 +1,81 @@
+diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+index 3402fda..a292ef2 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+@@ -102,12 +102,12 @@ bool PlatformWin32::RegisterRenderWindowClass()
+   wc.cbClsExtra = 0;
+   wc.cbWndExtra = 0;
+   wc.hInstance = GetModuleHandle(nullptr);
+-  wc.hIcon = LoadIcon(nullptr, IDI_ICON1);
++  wc.hIcon = LoadIcon(GetModuleHandle(nullptr), IDI_ICON1);
+   wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+   wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+   wc.lpszMenuName = nullptr;
+   wc.lpszClassName = WINDOW_CLASS_NAME;
+-  wc.hIconSm = LoadIcon(nullptr, IDI_ICON1);
++  wc.hIconSm = LoadIcon(GetModuleHandle(nullptr), IDI_ICON1);
+ 
+   if (!RegisterClassEx(&wc))
+   {
+diff --git a/Source/Core/DolphinNoGUI/PlatformX11.cpp b/Source/Core/DolphinNoGUI/PlatformX11.cpp
+index 8d0ae0c..a80a0d6 100644
+--- a/Source/Core/DolphinNoGUI/PlatformX11.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformX11.cpp
+@@ -11,6 +11,8 @@ static constexpr auto X_None = None;
+ 
+ #include "DolphinNoGUI/Platform.h"
+ 
++#include "Common/FileUtil.h"
++#include "Common/Image.h"
+ #include "Common/MsgHandler.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Core.h"
+@@ -19,6 +21,7 @@ static constexpr auto X_None = None;
+ 
+ #include <cstring>
+ #include <thread>
++#include <vector>
+ 
+ #include <X11/Xatom.h>
+ #include <X11/Xlib.h>
+@@ -93,6 +96,40 @@ bool PlatformX11::Init()
+   Atom wmProtocols[1];
+   wmProtocols[0] = XInternAtom(m_display, "WM_DELETE_WINDOW", True);
+   XSetWMProtocols(m_display, m_window, wmProtocols, 1);
++  // Window class (for .desktop StartupWMClass) is the program's file name;
++  // the window icon is icon.png beside the program, when there is one.
++  {
++    std::string name = File::GetExePath();
++    name = name.substr(name.find_last_of('/') + 1);
++    XClassHint* hint = XAllocClassHint();
++    if (hint)
++    {
++      hint->res_name = name.data();
++      hint->res_class = name.data();
++      XSetClassHint(m_display, m_window, hint);
++      XFree(hint);
++    }
++    std::string png;
++    Common::UniqueBuffer<u8> pixels;
++    u32 width = 0, height = 0;
++    if (File::ReadFileToString(File::GetExeDirectory() + "/icon.png", png) &&
++        Common::LoadPNG({reinterpret_cast<const u8*>(png.data()), png.size()}, &pixels, &width,
++                        &height))
++    {
++      std::vector<unsigned long> icon{width, height};
++      icon.reserve(2 + std::size_t{width} * height);
++      for (std::size_t i = 0; i < std::size_t{width} * height; ++i)
++      {
++        const u8* p = &pixels[i * 4];
++        using ulong = unsigned long;
++        icon.push_back((ulong(p[3]) << 24) | (ulong(p[0]) << 16) | (ulong(p[1]) << 8) | p[2]);
++      }
++      XChangeProperty(m_display, m_window, XInternAtom(m_display, "_NET_WM_ICON", False),
++                      XA_CARDINAL, 32, PropModeReplace,
++                      reinterpret_cast<unsigned char*>(icon.data()),
++                      static_cast<int>(icon.size()));
++    }
++  }
+   pid_t pid = getpid();
+   XChangeProperty(m_display, m_window, XInternAtom(m_display, "_NET_WM_PID", False), XA_CARDINAL,
+                   32, PropModeReplace, reinterpret_cast<unsigned char*>(&pid), 1);

@@ -1,0 +1,68 @@
+# Command line
+
+`moderngekko-run` takes the options below. The settings options apply to
+that run only: `config.ini` is not changed. `make run` passes extra options
+through `RUN_ARGS="..."`, and `build-windows.ps1 run` through `-RunArgs`.
+
+```bash
+moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
+```
+
+## Settings
+
+| Option | `config.ini` key | Values |
+|-|-|-|
+| `--resolution <W>x<H>` | `resolution` | Dolphin's internal render size, e.g. `1920x1080` |
+| `--fullscreen`, `--windowed` | `fullscreen` | `true`, `false` |
+| `--graphics <backend>` | `backend` | `Vulkan`, `OGL`; on Windows also `D3D11`, `D3D12` |
+| `--aspect <shape>` | `aspect` | `16:9` (default), `4:3`, `stretch` |
+| `--sound <mode>` | `sound` | `stereo` (default), `surround`, `prologic` |
+| `--skip-intro <mode>` | `skip_intro` | `press` (default: any button skips the safety and logo screens), `auto` (skip without a press), `off` |
+| `--scheme <scheme>` | `scheme` | `twinstick` (default), `mouse` |
+| `--show-fps`, `--hide-fps` | `show_fps_in_title` | `true`, `false` |
+| `--set <key>=<value>` | any key | any `config.ini` setting, e.g. `--set sound=surround` |
+
+An unknown key or a bad value stops the program with an error message, so a
+typo doesn't go unnoticed.
+
+## Netplay
+
+| Option | `config.ini` key | |
+|-|-|-|
+| `--netplay-host` | | host a game |
+| `--netplay-join <address>` | `address` | join a game |
+| `--netplay-port <port>` | `port` | default 2626 |
+| `--nickname <name>` | `nickname` | |
+| `--buffer <auto or 1-20>` | `buffer` | frames of input delay |
+| `--controller <device>` (once per local player) | `controller1`..`controller4` | the controllers this computer plays with |
+
+## Files and folders
+
+| Option | |
+|-|-|
+| `--game <folder>` | the extracted game (with `sys/main.dol`); without it, the folder in `<user>/default-game.txt` |
+| `--module <file>` | the recompiled module (`make recompile` builds it into `modules/`) |
+| `--portable` | keep settings and saves in `user/` beside the program (the default; see below) |
+| `--user-dir <folder>` | keep settings and saves in this folder |
+| `--load-state <file>` | start from a save state |
+| `--mods <folder>`, `--no-mods` | load mods from a folder, or none |
+
+### Portable mode
+
+By default everything is kept next to the program. On the first run the
+program writes `portable.txt` beside itself and uses the `user/` folder
+there. If `portable.txt` is deleted, the program uses the profile folder
+instead: `~/.local/share/gwgrecomp` on Linux, `%LOCALAPPDATA%\gwgrecomp` on
+Windows. An existing profile folder with a `config.ini` is kept in use. If
+the program's folder can't be written to, the profile folder is used.
+
+## Other options
+
+| Option | |
+|-|-|
+| `--audio <backend>` | Dolphin's audio backend, e.g. `Cubeb`, `Pulse`, `ALSA` |
+| `--title <text>` | window title |
+| `--wayland`, `-X11` | Linux window system (X11 by default) |
+| `--headless` | no window and no sound (for automated tests) |
+| `--cache-affinity`, `--no-cache-affinity` | pin the emulation thread to cores sharing a cache |
+| `--allow-interpreter` | allow running code the recompiler didn't cover |

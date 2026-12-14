@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Geometry Wars: Galaxies (recomp)
+Comment=Native port of Geometry Wars: Galaxies (Wii); needs your own disc
+Exec=moderngekko-run
+Icon=gwgrecomp
+Terminal=false
+Categories=Game;ArcadeGame;
+StartupWMClass=moderngekko-run

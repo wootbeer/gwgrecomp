@@ -46,8 +46,10 @@ patches:
 tools: patches
 	cmake -S $(MG_DIR) -B $(MG_BUILD) -G Ninja -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
 		-DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON \
-		-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON
+		-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON -DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp
 	cmake --build $(MG_BUILD) --target moderngekko-port moderngekko-run dolphin-tool -j$(JOBS)
+	@# The window icon (X11 reads icon.png beside the program).
+	cp icons/app.png $(MG_BUILD)/icon.png
 
 extract: | $(DISC_TOOL)
 	@if [ -z "$(ROM)" ]; then echo "error: pass ROM=/path/to/your/disc (ISO, RVZ, WBFS...)" >&2; exit 1; fi

@@ -1,0 +1,25 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index cebc9e2..30a70e8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -46,6 +46,8 @@ option(MODERNGEKKO_PORTABLE_DEFAULT_GAME
+        "Read and write default-game.txt beside branded executables" OFF)
+ option(MODERNGEKKO_WII_CLASSIC_CONTROLLERS
+        "Generate Wii Remote + Classic Controller profiles (twin stick) with keyboard bindings" OFF)
++set(MODERNGEKKO_APP_ICON_RES "" CACHE FILEPATH
++    "Windows: precompiled .res holding the app icon as icon 101, linked into the executables")
+ option(MODERNGEKKO_GAMECUBE_CONTROLLERS
+        "Generate GameCube controller profiles instead of Wii Remote profiles" OFF)
+ set(MODERNGEKKO_LOG_FILENAME "ModernGekko.log" CACHE STRING
+@@ -580,6 +582,11 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         target_compile_definitions(moderngekko-launcher PRIVATE
+             MODERNGEKKO_WII_CLASSIC_CONTROLLERS=1)
+     endif()
++    if(WIN32 AND MODERNGEKKO_APP_ICON_RES)
++        # The linker takes a .res as an input; the window class loads icon 101.
++        target_link_libraries(moderngekko-run PRIVATE "${MODERNGEKKO_APP_ICON_RES}")
++        target_link_libraries(moderngekko-launcher PRIVATE "${MODERNGEKKO_APP_ICON_RES}")
++    endif()
+     if(MODERNGEKKO_USER_DIRECTORY_IN_DOCUMENTS)
+         target_compile_definitions(moderngekko-launcher PRIVATE
+             MODERNGEKKO_USER_DIRECTORY_IN_DOCUMENTS=1)

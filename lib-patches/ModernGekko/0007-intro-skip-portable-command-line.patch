@@ -1,0 +1,523 @@
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index f2ebabf..aa3cce0 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -79,6 +79,9 @@ struct RuntimeConfig
+   bool fullscreen = false;
+   bool allow_interpreter = false;
+   bool show_fps_in_title = true;
++  // Geometry Wars: Galaxies (RGLE7D): skip the safety and logo screens at
++  // boot. "press" (any button skips them), "auto" or "off".
++  std::string intro_skip = "off";
+   std::optional<std::string> window_title;
+   // Boot straight into a savestate instead of from the title screen.
+   std::optional<std::filesystem::path> load_state_path;
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 972a2cb..51c74df 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -20,6 +20,17 @@
+ #include "Core/System.h"
+ #include "DolphinNoGUI/Platform.h"
+ #include "InputCommon/ControllerInterface/Touch/InputOverrider.h"
++#include <bit>
++#include "Core/Cheats/PatchEngine.h"
++#include "Core/HW/Wiimote.h"
++#include "Core/HW/WiimoteEmu/Extension/Classic.h"
++#include "Core/HW/WiimoteEmu/Extension/Nunchuk.h"
++#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
++#include "Core/PowerPC/MMU.h"
++#include "InputCommon/ControlReference/ControlReference.h"
++#include "InputCommon/ControllerEmu/Control/Control.h"
++#include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
++#include "InputCommon/ControllerEmu/ControllerEmu.h"
+ #include "Common/FileUtil.h"
+ #include "Core/Config/SYSCONFSettings.h"
+ #include "UICommon/UICommon.h"
+@@ -217,6 +228,130 @@ void ApplyAutomationPad(const automation::PadState& pad)
+   }
+ }
+ 
++// Geometry Wars: Galaxies (USA, RGLE7D): skipping the safety (wrist strap)
++// and logo screens at boot. The game's splash page is a static object:
++//   0x80272828  non-zero while the splash sequence runs, 0 from the title on
++//   0x80273464  page: 0-1 the safety screens, 2 Licensed by Nintendo,
++//               3 the ESRB notice, 4 the Sierra/Kuju/copyright screen
++//   0x80273454  the page's timer in seconds (float); past its length the
++//               page ends
++// The safety screen ends on the Wii Remote's A (the game takes it after a
++// few seconds), the logo pages when their timer runs out.
++namespace introskip
++{
++constexpr u32 kSplashActive = 0x80272828;
++constexpr u32 kSplashPage = 0x80273464;
++constexpr u32 kSplashTimer = 0x80273454;
++
++enum class Mode { Off, Press, Auto };
++struct State
++{
++  Mode mode = Mode::Off;
++  bool seen = false;      // the splash sequence has started
++  bool finished = false;  // and ended: nothing more to do this run
++  bool skipping = false;
++  bool was_held = true;   // a button held at boot doesn't count as a press
++  bool a_down = false;
++  u32 frame = 0;
++};
++State g_state;
++
++bool AnyHeld(ControllerEmu::ControlGroup* group)
++{
++  if (!group)
++    return false;
++  for (const auto& control : group->controls)
++  {
++    if (control->control_ref && control->control_ref->GetState<bool>())
++      return true;
++  }
++  return false;
++}
++
++// Any button on any player's Wii Remote, Nunchuk or Classic Controller, as
++// mapped (so keys and gamepad buttons count too).
++bool AnyButtonHeld()
++{
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++  for (int i = 0; i < 4; ++i)
++  {
++    if (AnyHeld(Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::Buttons)) ||
++        AnyHeld(Wiimote::GetWiimoteGroup(i, WiimoteEmu::WiimoteGroup::DPad)) ||
++        AnyHeld(Wiimote::GetNunchukGroup(i, WiimoteEmu::NunchukGroup::Buttons)) ||
++        AnyHeld(Wiimote::GetClassicGroup(i, WiimoteEmu::ClassicGroup::Buttons)) ||
++        AnyHeld(Wiimote::GetClassicGroup(i, WiimoteEmu::ClassicGroup::DPad)))
++    {
++      return true;
++    }
++  }
++  return false;
++}
++
++void SetA(bool down)
++{
++  if (g_state.a_down == down)
++    return;
++  g_state.a_down = down;
++  ciface::Touch::SetControlState(0, ciface::Touch::WIIMOTE_A_BUTTON, down ? 1.0 : 0.0);
++}
++
++void Frame(const Core::CPUThreadGuard& guard)
++{
++  State& s = g_state;
++  if (s.mode == Mode::Off || s.finished)
++    return;
++  const bool active = PowerPC::MMU::HostRead<u32>(guard, kSplashActive) != 0;
++  if (!active)
++  {
++    if (s.seen)
++    {
++      SetA(false);
++      s.finished = true;
++    }
++    return;
++  }
++  s.seen = true;
++  if (!s.skipping)
++  {
++    if (s.mode == Mode::Auto)
++      s.skipping = true;
++    else
++    {
++      const bool held = AnyButtonHeld();
++      s.skipping = held && !s.was_held;
++      s.was_held = held;
++      if (!s.skipping)
++        return;
++    }
++  }
++  ++s.frame;
++  const u32 page = PowerPC::MMU::HostRead<u32>(guard, kSplashPage);
++  if (page <= 1)
++  {
++    // Tap A: 6 frames down, 10 up, until the game takes it.
++    SetA(s.frame % 16 < 6);
++  }
++  else
++  {
++    SetA(false);
++    if (s.frame % 4 == 0)
++      PowerPC::MMU::HostWrite<u32>(guard, std::bit_cast<u32>(100.0f), kSplashTimer);
++  }
++}
++
++void Install(const std::string& disc_id, const std::string& mode)
++{
++  g_state = {};
++  if (disc_id != "RGLE7D" || mode == "off" || mode.empty())
++  {
++    PatchEngine::SetFrameHook(nullptr);
++    return;
++  }
++  g_state.mode = mode == "auto" ? Mode::Auto : Mode::Press;
++  PatchEngine::SetFrameHook(Frame);
++}
++}  // namespace introskip
++
+ std::filesystem::path NormalizeScreenshotPath(const std::filesystem::path& path)
+ {
+   if (!path.has_extension())
+@@ -764,6 +899,7 @@ void Runtime::StopAutomation() {
+     m_impl->automation_thread.join();
+   }
+   m_impl->present_hook = {};
++  PatchEngine::SetFrameHook(nullptr);
+ }
+ 
+ RuntimeRunResult Runtime::Run() {
+@@ -807,6 +943,7 @@ RuntimeRunResult Runtime::Run() {
+                          "Dolphin could not boot sys/main.dol"}};
+   }
+   m_impl->booted = true;
++  introskip::Install(m_impl->metadata.disc_id, m_impl->config.intro_skip);
+   m_impl->present_hook =
+       GetVideoEvents().after_present_event.Register([this](const PresentInfo &info) {
+         m_impl->automation_state.frame_count.store(info.frame_count,
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 9f6eff1..ee5717e 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -214,7 +214,9 @@ const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends() {
+ }
+ 
+ ConfigResult LoadConfig(const fs::path &user_directory,
+-                        bool create_if_missing) {
++                        bool create_if_missing,
++                        const std::vector<std::pair<std::string, std::string>>
++                            &overrides) {
+   const fs::path path = user_directory / "config.ini";
+   if (!fs::exists(path) && create_if_missing) {
+     std::string error;
+@@ -227,42 +229,45 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+     return {.error = "can't open " + path.string()};
+ 
+   ConfigResult config;
+-  std::string line;
+-  while (std::getline(file, line)) {
+-    if (!line.empty() && line.back() == '\r')
+-      line.pop_back();
+-    const std::string trimmed = Trim(line);
+-    if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';' ||
+-        trimmed[0] == '[')
+-      continue;
+-    const std::size_t separator = trimmed.find('=');
+-    if (separator == std::string::npos)
+-      return {.error = "invalid config.ini line: " + trimmed};
+-    const std::string key = Lower(Trim(trimmed.substr(0, separator)));
+-    const std::string raw_value = Trim(trimmed.substr(separator + 1));
++  // One key=value, from config.ini or from the command line (overrides).
++  std::string error;
++  bool strict = false; // command line: unknown keys are an error
++  const auto unknown = [&](const std::string &key) {
++    if (!strict)
++      return true;
++    error = "unknown setting '" + key + "'";
++    return false;
++  };
++  const auto apply = [&](const std::string &key,
++                         const std::string &raw_value) -> bool {
+     const std::string value = Lower(raw_value);
+     if (key == "resolution")
+       config.resolution = value;
+     else if (key == "backend" || key == "graphics_backend") {
+       config.graphics_backend = NormalizeGraphicsBackend(raw_value);
+       if (config.graphics_backend.empty())
+-        return {.error = "graphics backend must be Vulkan, OpenGL, D3D11 or D3D12 (D3D on Windows only)"};
++        { error = "graphics backend must be Vulkan, OpenGL, D3D11 or D3D12 (D3D on Windows only)"; return false; }
+     }
+     else if (key == "controller")
+       config.controller = raw_value;
+     else if (key == "aspect") {
+       if (value != "16:9" && value != "4:3" && value != "stretch")
+-        return {.error = "aspect must be 16:9, 4:3 or stretch"};
++        { error = "aspect must be 16:9, 4:3 or stretch"; return false; }
+       config.aspect = value;
+     }
++    else if (key == "skip_intro") {
++      if (value != "press" && value != "auto" && value != "off")
++        { error = "skip_intro must be press, auto or off"; return false; }
++      config.skip_intro = value;
++    }
+     else if (key == "sound") {
+       if (value != "stereo" && value != "surround" && value != "prologic")
+-        return {.error = "sound must be stereo, surround or prologic"};
++        { error = "sound must be stereo, surround or prologic"; return false; }
+       config.sound = value;
+     }
+     else if (key == "scheme") {
+       if (value != "twinstick" && value != "mouse")
+-        return {.error = "scheme must be twinstick or mouse"};
++        { error = "scheme must be twinstick or mouse"; return false; }
+       config.control_scheme = value;
+     }
+     else if (key.starts_with("controller") && key.size() == 11 &&
+@@ -273,10 +278,10 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       config.controllers[index] = raw_value;
+     } else if (key == "show_fps_in_title") {
+       if (!ParseBoolean(value, &config.show_fps_in_title))
+-        return {.error = "show_fps_in_title must be true or false"};
++        { error = "show_fps_in_title must be true or false"; return false; }
+     } else if (key == "fullscreen") {
+       if (!ParseBoolean(value, &config.fullscreen))
+-        return {.error = "fullscreen must be true or false"};
++        { error = "fullscreen must be true or false"; return false; }
+     } else if (key == "nickname")
+       config.netplay_nickname = raw_value;
+     else if (key == "address")
+@@ -288,7 +293,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       if (parsed.ec != std::errc{} ||
+           parsed.ptr != raw_value.data() + raw_value.size() || port == 0 ||
+           port > 65535)
+-        return {.error = "netplay port must be between 1 and 65535"};
++        { error = "netplay port must be between 1 and 65535"; return false; }
+       config.netplay_port = static_cast<std::uint16_t>(port);
+     } else if (key == "buffer") {
+       if (value != "auto") {
+@@ -298,11 +303,33 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+         if (parsed.ec != std::errc{} ||
+             parsed.ptr != value.data() + value.size() || frames < 1 ||
+             frames > 20)
+-          return {.error =
+-                      "netplay buffer must be auto or a value from 1 to 20"};
++          { error = "netplay buffer must be auto or a value from 1 to 20"; return false; }
+       }
+       config.netplay_buffer = value;
+     }
++    else
++      return unknown(key);
++    return true;
++  };
++  std::string line;
++  while (std::getline(file, line)) {
++    if (!line.empty() && line.back() == '\r')
++      line.pop_back();
++    const std::string trimmed = Trim(line);
++    if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';' ||
++        trimmed[0] == '[')
++      continue;
++    const std::size_t separator = trimmed.find('=');
++    if (separator == std::string::npos)
++      return {.error = "invalid config.ini line: " + trimmed};
++    if (!apply(Lower(Trim(trimmed.substr(0, separator))),
++               Trim(trimmed.substr(separator + 1))))
++      return {.error = "config.ini: " + error};
++  }
++  strict = true;
++  for (const auto &[key, value] : overrides) {
++    if (!apply(Lower(Trim(key)), Trim(value)))
++      return {.error = "command line: " + error};
+   }
+   if (config.resolution.empty())
+     return {.error = "config.ini is missing resolution=<width>x<height>"};
+@@ -395,6 +422,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false")
+        << '\n'
+        << (config.aspect != "16:9" ? "aspect=" + config.aspect + "\n" : std::string())
++       << (config.skip_intro != "press" ? "skip_intro=" + config.skip_intro + "\n" : std::string())
+        << (config.sound != "stereo" ? "[Audio]\nsound=" + config.sound + "\n" : std::string())
+        << "[Input]\n";
+   for (std::size_t i = 0; i < config.controllers.size() && i < 4; ++i) {
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index 71be1bd..297bddb 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -5,6 +5,7 @@
+ #include <span>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ namespace moderngekko::frontend {
+@@ -34,6 +35,9 @@ struct ConfigResult {
+   // "stereo", "surround" (the game's Dolby Pro Logic II decoded to 5.1) or
+   // "prologic" (Pro Logic II left encoded in stereo, for a receiver).
+   std::string sound = "stereo";
++  // The safety and logo screens at boot: "press" (any button skips them),
++  // "auto" (skipped without a press) or "off".
++  std::string skip_intro = "press";
+   bool show_fps_in_title = true;
+   bool fullscreen = false;
+   std::string netplay_nickname = "Player";
+@@ -47,8 +51,12 @@ struct ConfigResult {
+ 
+ const std::vector<ResolutionOption> &SupportedResolutions();
+ const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends();
++// overrides: key=value pairs applied after config.ini (from the command
++// line), with the same checks; an unknown key is an error there.
+ ConfigResult LoadConfig(const std::filesystem::path &user_directory,
+-                        bool create_if_missing);
++                        bool create_if_missing,
++                        const std::vector<std::pair<std::string, std::string>>
++                            &overrides = {});
+ bool SaveConfig(const std::filesystem::path &user_directory,
+                 const ConfigResult &config, std::string *error);
+ bool SaveConfig(const std::filesystem::path &user_directory,
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 4fbd3ac..54532d4 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -54,6 +54,12 @@ void Usage() {
+                "[--netplay-port <port>]\n"
+                "       [--nickname <name>] [--buffer <auto|1-20>] "
+                "[--controller <device>]...\n"
++               "       Settings for this run (config.ini is not changed):\n"
++               "       [--resolution <WxH>] [--fullscreen | --windowed]\n"
++               "       [--aspect <16:9|4:3|stretch>] [--sound <stereo|surround|prologic>]\n"
++               "       [--skip-intro <press|auto|off>] [--scheme <twinstick|mouse>]\n"
++               "       [--show-fps | --hide-fps] [--set <key>=<value>]...\n"
++               "       [--portable]\n"
+                "       With no --game, boots the path in "
+                "<user-dir>/default-game.txt.\n";
+ }
+@@ -103,6 +109,34 @@ std::filesystem::path DefaultUserDirectory() {
+   return std::string(MODERNGEKKO_USER_DIRECTORY_NAME) + "-user";
+ }
+ 
++// Portable mode: settings, saves and caches go in a "user" folder next to the
++// program when portable.txt is there. A new install starts that way (the
++// first run creates portable.txt, if the program's folder is writable); an
++// install that already has its settings in the user's profile keeps them
++// there. Delete portable.txt to use the profile folder.
++std::filesystem::path
++ChooseUserDirectory(const std::filesystem::path &executable_directory,
++                    bool force_portable) {
++  std::error_code ec;
++  const std::filesystem::path marker = executable_directory / "portable.txt";
++  const std::filesystem::path portable = executable_directory / "user";
++  if (force_portable || std::filesystem::exists(marker, ec)) {
++    if (force_portable && !std::filesystem::exists(marker, ec))
++      std::ofstream{marker};
++    return portable;
++  }
++  const std::filesystem::path profile = DefaultUserDirectory();
++  if (std::filesystem::exists(profile / "config.ini", ec))
++    return profile;
++  std::ofstream created(marker);
++  if (created) {
++    created << "This file keeps settings and saves in the user folder here.\n"
++               "Delete it to keep them in your profile folder instead.\n";
++    return portable;
++  }
++  return profile;
++}
++
+ std::string LibrarySuffix() {
+ #if defined(_WIN32)
+   return ".dll";
+@@ -136,9 +170,12 @@ int RunMain(int argc, char **argv) {
+   setenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1", 0);
+ #endif
+   moderngekko::RuntimeConfig config;
+-  config.user_directory = DefaultUserDirectory();
+   const std::filesystem::path executable_directory =
+       ExecutableDirectory(argv[0]);
++  bool user_directory_given = false;
++  bool force_portable = false;
++  // config.ini settings given on the command line, for this run only.
++  std::vector<std::pair<std::string, std::string>> overrides;
+ #ifdef MODERNGEKKO_DEFAULT_WINDOW_TITLE
+   config.window_title = MODERNGEKKO_DEFAULT_WINDOW_TITLE;
+ #endif
+@@ -163,8 +200,38 @@ int RunMain(int argc, char **argv) {
+       config.game_root = value("--game");
+     else if (arg == "--module")
+       module_path = value("--module");
+-    else if (arg == "--user-dir")
+-      config.user_directory = value("--user-dir");
++    else if (arg == "--user-dir") {
++      config.user_directory = StringToPath(value("--user-dir"));
++      user_directory_given = true;
++    } else if (arg == "--portable")
++      force_portable = true;
++    else if (arg == "--resolution")
++      overrides.emplace_back("resolution", value("--resolution"));
++    else if (arg == "--fullscreen")
++      overrides.emplace_back("fullscreen", "true");
++    else if (arg == "--windowed")
++      overrides.emplace_back("fullscreen", "false");
++    else if (arg == "--aspect")
++      overrides.emplace_back("aspect", value("--aspect"));
++    else if (arg == "--sound")
++      overrides.emplace_back("sound", value("--sound"));
++    else if (arg == "--skip-intro")
++      overrides.emplace_back("skip_intro", value("--skip-intro"));
++    else if (arg == "--scheme")
++      overrides.emplace_back("scheme", value("--scheme"));
++    else if (arg == "--show-fps")
++      overrides.emplace_back("show_fps_in_title", "true");
++    else if (arg == "--hide-fps")
++      overrides.emplace_back("show_fps_in_title", "false");
++    else if (arg == "--set") {
++      const std::string setting = value("--set");
++      const std::size_t equals = setting.find('=');
++      if (equals == std::string::npos) {
++        std::cerr << "--set needs <key>=<value>\n";
++        return 2;
++      }
++      overrides.emplace_back(setting.substr(0, equals), setting.substr(equals + 1));
++    }
+     else if (arg == "--title")
+       config.window_title = value("--title");
+     else if (arg == "--load-state")
+@@ -236,6 +303,9 @@ int RunMain(int argc, char **argv) {
+       return 2;
+     }
+   }
++  if (!user_directory_given)
++    config.user_directory =
++        ChooseUserDirectory(executable_directory, force_portable);
+   if (config.game_root.empty())
+     config.game_root =
+         ReadDefaultGame(config.user_directory, executable_directory);
+@@ -247,9 +317,9 @@ int RunMain(int argc, char **argv) {
+   }
+ 
+   auto frontend_config =
+-      moderngekko::frontend::LoadConfig(config.user_directory, true);
++      moderngekko::frontend::LoadConfig(config.user_directory, true, overrides);
+   if (!frontend_config) {
+-    std::cerr << "invalid config.ini: " << frontend_config.error << '\n';
++    std::cerr << "settings error: " << frontend_config.error << '\n';
+     return 2;
+   }
+   config.graphics.internal_resolution_scale = frontend_config.dolphin_scale;
+@@ -259,6 +329,7 @@ int RunMain(int argc, char **argv) {
+   config.graphics.aspect_mode = frontend_config.aspect == "stretch" ? 3 : 0;
+   config.audio.sound_mode = frontend_config.sound == "stereo" ? 1 : 2;
+   config.audio.surround_decoder = frontend_config.sound == "surround";
++  config.intro_skip = frontend_config.skip_intro;
+   config.fullscreen = frontend_config.fullscreen;
+   config.show_fps_in_title = frontend_config.show_fps_in_title;
+   if (use_default_mods) {
+@@ -398,9 +469,21 @@ int RunMain(int argc, char **argv) {
+       std::cerr << "controller configuration: " << controller_message << '\n';
+       return 2;
+     }
++    // Save the netplay choices on top of config.ini as it is on disk, so
++    // settings given on the command line stay for this run only.
++    auto saved_config =
++        moderngekko::frontend::LoadConfig(config.user_directory, true);
++    if (!saved_config)
++      saved_config = frontend_config;
++    saved_config.netplay_address = frontend_config.netplay_address;
++    saved_config.netplay_port = frontend_config.netplay_port;
++    saved_config.netplay_nickname = frontend_config.netplay_nickname;
++    saved_config.netplay_buffer = frontend_config.netplay_buffer;
++    saved_config.controllers = frontend_config.controllers;
++    saved_config.controller = frontend_config.controller;
+     std::string save_error;
+     if (!moderngekko::frontend::SaveConfig(config.user_directory,
+-                                           frontend_config, &save_error)) {
++                                           saved_config, &save_error)) {
+       std::cerr << "configuration: " << save_error << '\n';
+       return 2;
+     }

@@ -1,0 +1,57 @@
+diff --git a/Source/Core/Core/Cheats/PatchEngine.cpp b/Source/Core/Core/Cheats/PatchEngine.cpp
+index 128301d..f327035 100644
+--- a/Source/Core/Core/Cheats/PatchEngine.cpp
++++ b/Source/Core/Core/Cheats/PatchEngine.cpp
+@@ -323,6 +323,13 @@ static void ApplyStartupPatches(Core::System& system)
+   ApplyPatches(guard, s_on_frame);
+ }
+ 
++static std::function<void(const Core::CPUThreadGuard&)> s_frame_hook;
++
++void SetFrameHook(std::function<void(const Core::CPUThreadGuard&)> hook)
++{
++  s_frame_hook = std::move(hook);
++}
++
+ bool ApplyFramePatches(Core::System& system)
+ {
+   const auto& ppc_state = system.GetPPCState();
+@@ -345,6 +352,8 @@ bool ApplyFramePatches(Core::System& system)
+ 
+   ApplyPatches(guard, s_on_frame);
+   ApplyMemoryPatches(guard, s_on_frame_memory);
++  if (s_frame_hook)
++    s_frame_hook(guard);
+ 
+   // Run the Gecko code handler
+   Gecko::RunCodeHandler(guard);
+diff --git a/Source/Core/Core/Cheats/PatchEngine.h b/Source/Core/Core/Cheats/PatchEngine.h
+index 7acff86..81dc9fd 100644
+--- a/Source/Core/Core/Cheats/PatchEngine.h
++++ b/Source/Core/Core/Cheats/PatchEngine.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <functional>
+ #include <optional>
+ #include <span>
+ #include <string>
+@@ -16,6 +17,7 @@ class IniFile;
+ }
+ namespace Core
+ {
++class CPUThreadGuard;
+ class System;
+ }
+ 
+@@ -61,6 +63,9 @@ void AddMemoryPatch(std::size_t index);
+ void RemoveMemoryPatch(std::size_t index);
+ 
+ bool ApplyFramePatches(Core::System& system);
++// Called on the CPU thread each frame, after the frame patches (for a host
++// that patches the running game itself, such as an intro skip).
++void SetFrameHook(std::function<void(const Core::CPUThreadGuard&)> hook);
+ void Shutdown();
+ void Reload(Core::System& system);
+ 

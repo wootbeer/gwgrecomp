@@ -67,7 +67,11 @@ function Install-Patches {
         Remove-Item -Recurse -Force $record -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force $record | Out-Null
         foreach ($p in $patches) {
-            Invoke-Checked git @('-C', $repo, 'apply', $p.FullName)
+            # A clone made with core.autocrlf=true has CRLF sources; the
+            # patches are LF, so retry ignoring line-end whitespace.
+            git -C $repo apply --check $p.FullName 2>$null
+            if ($LASTEXITCODE -eq 0) { Invoke-Checked git @('-C', $repo, 'apply', $p.FullName) }
+            else { Invoke-Checked git @('-C', $repo, 'apply', '--ignore-whitespace', $p.FullName) }
             Copy-Item $p.FullName $record
             Write-Host "applied: $name/$($p.Name)"
         }
@@ -84,19 +88,22 @@ function Test-Game {
 
 switch ($Step) {
     'submodules' {
-        Invoke-Checked git @('submodule', 'update', '--init', '--depth', '1', $MgDir)
-        Invoke-Checked git @('-C', $MgDir, 'submodule', 'update', '--init', '--depth', '1', 'vendor/dolphin')
+        Invoke-Checked git @('-c', 'core.autocrlf=false', 'submodule', 'update', '--init', '--depth', '1', $MgDir)
+        Invoke-Checked git @('-c', 'core.autocrlf=false', '-C', $MgDir, 'submodule', 'update', '--init', '--depth', '1', 'vendor/dolphin')
         $dolphin = "$MgDir/vendor/dolphin"
         $paths = (git -C $dolphin config -f .gitmodules --get-regexp 'submodule\..*\.path') |
             ForEach-Object { ($_ -split ' ', 2)[1] } |
             Where-Object { $_ -notmatch '^Externals/(Qt|FFmpeg-bin|mGBA/mgba|libadrenotools)$' }
-        Invoke-Checked git (@('-C', $dolphin, 'submodule', 'update', '--init', '--recursive', '--depth', '1', '--jobs', '4') + $paths)
+        Invoke-Checked git (@('-c', 'core.autocrlf=false', '-C', $dolphin, 'submodule', 'update', '--init', '--recursive', '--depth', '1', '--jobs', '4') + $paths)
         Install-Patches
     }
     'tools' {
         Install-Patches
         Invoke-Checked cmake @('-S', $MgDir, '-B', $MgBuild, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-            '-DBUILD_TESTING=OFF', '-DMODERNGEKKO_ENABLE_DISC_TOOL=ON', '-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON')
+            '-DBUILD_TESTING=OFF', '-DMODERNGEKKO_ENABLE_DISC_TOOL=ON', '-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON',
+            '-DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp',
+            # The .exe and window icon (tools/make-icon.py makes icons/app.res).
+            "-DMODERNGEKKO_APP_ICON_RES=$((Resolve-Path 'icons/app.res').Path -replace '\\', '/')")
         Invoke-Checked cmake @('--build', $MgBuild, '--target', 'moderngekko-port', 'moderngekko-run', 'dolphin-tool')
     }
     'extract' {
