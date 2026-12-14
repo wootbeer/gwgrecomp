@@ -1,0 +1,16 @@
+diff --git a/Source/Core/Core/Config/MainSettings.cpp b/Source/Core/Core/Config/MainSettings.cpp
+index cddac14..93da6d1 100644
+--- a/Source/Core/Core/Config/MainSettings.cpp
++++ b/Source/Core/Core/Config/MainSettings.cpp
+@@ -313,7 +313,10 @@ const Info<std::string> MAIN_WASAPI_DEVICE{{System::Main, "DSP", "WASAPIDevice"}
+ 
+ bool ShouldUseDPL2Decoder()
+ {
+-  return Get(MAIN_DPL2_DECODER) && !Get(MAIN_DSP_HLE);
++  // With DSP HLE the game still mixes its own Pro Logic II matrix into the
++  // stereo output (AXWii hands it the surround buffer), so the decoder works
++  // there too.
++  return Get(MAIN_DPL2_DECODER);
+ }
+ 
+ // Main.General

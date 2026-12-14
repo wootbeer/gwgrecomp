@@ -103,6 +103,31 @@ To do (Android unless noted):
   on weak GPUs. Dolphin's game settings (`[Video_Settings]
   ShaderCompilationMode`) can change it per platform; measure first.
 
+## Screen shape and sound (2026-12-14)
+
+- **16:9 and 4:3 are the game's own.** It reads the Wii's aspect setting at
+  boot (0x8001F75C; flag at 0x803C868C) and lays out the playfield, HUD and
+  menus for it. 16:9 shows more of the playfield (its menu view is
+  +-416 x +-228 against +-304 x +-228; horizontal factor 1.3684 = 416/304 at
+  0x803C9964, copied into the cameras). `aspect=16:9|4:3|stretch` in
+  config.ini sets the Wii setting and Dolphin's aspect mode
+  (`ModernGekko/0006`).
+- **True ultrawide is not done.** Everything is drawn with one 640x480
+  orthographic projection; the game does its own 3D maths on the CPU, so
+  Dolphin's widescreen hack (perspective only) does nothing here. Changing
+  the menu view constants (0x803C997C/80) and the 1.3684 factor didn't change
+  the gameplay picture either: the playfield camera takes its shape from
+  somewhere else. Next: find the playfield camera's projection (diff the
+  camera objects at 0x904B1xxx between 4:3 and 16:9 and follow what reads
+  them), then patch it per window shape, keeping the HUD at the 16:9 edges
+  or the screen edges. Until then `aspect=stretch` fills an ultrawide
+  window.
+- **Surround is the game's own too.** With the Wii set to Surround it sends
+  Dolby Pro Logic II (CMD_OUTPUT_DPL2, checked). The game mixes the matrix
+  into its stereo output even with Dolphin's DSP HLE, so Dolphin's Pro Logic
+  II decoder (normally LLE only) is allowed with HLE (`dolphin/0002`).
+  `sound=stereo|surround|prologic`. To do: listen on real 5.1 and headphones.
+
 ## Phases
 
 1. **Boot**: build ModernGekko, recompile `main.dol`, reach the title

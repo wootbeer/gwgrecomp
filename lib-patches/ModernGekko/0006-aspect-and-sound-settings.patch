@@ -1,0 +1,115 @@
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index 0adc855..f2ebabf 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -32,12 +32,20 @@ struct GraphicsSettings
+ {
+   std::string backend;
+   std::optional<int> internal_resolution_scale;
++  // The Wii's 16:9 setting (games that support it draw for that shape).
++  std::optional<bool> widescreen;
++  // Dolphin's AspectMode (0 auto, 3 stretch to the window).
++  std::optional<int> aspect_mode;
+ };
+ 
+ struct AudioSettings
+ {
+   std::string backend;
+   bool mute = false;
++  // The Wii's sound setting: 0 mono, 1 stereo, 2 surround (Dolby Pro Logic II).
++  std::optional<int> sound_mode;
++  // Decode a game's Pro Logic II output to 5.1.
++  bool surround_decoder = false;
+ };
+ 
+ struct InputSettings
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 59cde7b..972a2cb 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -21,6 +21,7 @@
+ #include "DolphinNoGUI/Platform.h"
+ #include "InputCommon/ControllerInterface/Touch/InputOverrider.h"
+ #include "Common/FileUtil.h"
++#include "Core/Config/SYSCONFSettings.h"
+ #include "UICommon/UICommon.h"
+ #include "VideoCommon/FrameDumper.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+@@ -672,6 +673,15 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   if (impl->config.graphics.internal_resolution_scale)
+     Config::SetBase(Config::GFX_EFB_SCALE,
+                     *impl->config.graphics.internal_resolution_scale);
++  if (impl->config.graphics.widescreen)
++    Config::SetBase(Config::SYSCONF_WIDESCREEN, *impl->config.graphics.widescreen);
++  if (impl->config.graphics.aspect_mode)
++    Config::SetBase(Config::GFX_ASPECT_RATIO,
++                    static_cast<AspectMode>(*impl->config.graphics.aspect_mode));
++  if (impl->config.audio.sound_mode)
++    Config::SetBase(Config::SYSCONF_SOUND_MODE,
++                    static_cast<u32>(*impl->config.audio.sound_mode));
++  Config::SetBase(Config::MAIN_DPL2_DECODER, impl->config.audio.surround_decoder);
+   Config::SetBase(Config::GFX_SHADER_CACHE, true);
+   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
+                   ShaderCompilationMode::AsynchronousUberShaders);
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 1f90a9e..9f6eff1 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -250,6 +250,16 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+     }
+     else if (key == "controller")
+       config.controller = raw_value;
++    else if (key == "aspect") {
++      if (value != "16:9" && value != "4:3" && value != "stretch")
++        return {.error = "aspect must be 16:9, 4:3 or stretch"};
++      config.aspect = value;
++    }
++    else if (key == "sound") {
++      if (value != "stereo" && value != "surround" && value != "prologic")
++        return {.error = "sound must be stereo, surround or prologic"};
++      config.sound = value;
++    }
+     else if (key == "scheme") {
+       if (value != "twinstick" && value != "mouse")
+         return {.error = "scheme must be twinstick or mouse"};
+@@ -384,6 +394,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
+        << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false")
+        << '\n'
++       << (config.aspect != "16:9" ? "aspect=" + config.aspect + "\n" : std::string())
++       << (config.sound != "stereo" ? "[Audio]\nsound=" + config.sound + "\n" : std::string())
+        << "[Input]\n";
+   for (std::size_t i = 0; i < config.controllers.size() && i < 4; ++i) {
+     if (config.controllers[i].find_first_of("\r\n") != std::string::npos) {
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index 92a6853..71be1bd 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -28,6 +28,12 @@ struct ConfigResult {
+   // (Wii Remote pointer and Nunchuk), for builds with
+   // MODERNGEKKO_WII_CLASSIC_CONTROLLERS.
+   std::string control_scheme = "twinstick";
++  // "16:9" (the game's widescreen), "4:3" or "stretch" (16:9 stretched to
++  // fill the window, for ultrawide screens).
++  std::string aspect = "16:9";
++  // "stereo", "surround" (the game's Dolby Pro Logic II decoded to 5.1) or
++  // "prologic" (Pro Logic II left encoded in stereo, for a receiver).
++  std::string sound = "stereo";
+   bool show_fps_in_title = true;
+   bool fullscreen = false;
+   std::string netplay_nickname = "Player";
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 41e03f9..4fbd3ac 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -255,6 +255,10 @@ int RunMain(int argc, char **argv) {
+   config.graphics.internal_resolution_scale = frontend_config.dolphin_scale;
+   if (config.graphics.backend.empty())
+     config.graphics.backend = frontend_config.graphics_backend;
++  config.graphics.widescreen = frontend_config.aspect != "4:3";
++  config.graphics.aspect_mode = frontend_config.aspect == "stretch" ? 3 : 0;
++  config.audio.sound_mode = frontend_config.sound == "stereo" ? 1 : 2;
++  config.audio.surround_decoder = frontend_config.sound == "surround";
+   config.fullscreen = frontend_config.fullscreen;
+   config.show_fps_in_title = frontend_config.show_fps_in_title;
+   if (use_default_mods) {

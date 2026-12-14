@@ -122,6 +122,38 @@ On Windows, `backend=d3d11` and `backend=d3d12` are also offered. Try
 Direct3D 11 first on older Intel graphics, whose Vulkan drivers are often
 the problem.
 
+### Screen shape
+
+The game draws for the Wii's 16:9 or 4:3 setting itself, showing more of the
+playfield in 16:9, with its menus and HUD laid out for each. Set it with
+`aspect=` under `[Video]`:
+
+| `aspect=` | |
+|-|-|
+| `16:9` (default) | Widescreen. On an ultrawide screen it's centred with bars at the sides. |
+| `4:3` | The game's 4:3 mode, for 4:3 screens such as the Retroid Pocket. |
+| `stretch` | 16:9 stretched to fill the window (ultrawide without bars; the picture is wider than it should be). |
+
+A true ultrawide mode (more of the playfield at the sides) is still to come.
+
+### Sound
+
+The game outputs stereo, or Dolby Pro Logic II surround when the Wii is set
+to Surround. Set it with `sound=` under `[Audio]`:
+
+| `sound=` | |
+|-|-|
+| `stereo` (default) | Stereo. |
+| `surround` | The game's surround mix, decoded to 5.1 for 5.1 speakers or headsets. |
+| `prologic` | Surround encoded in stereo, for an AV receiver that decodes Pro Logic II. |
+
+```ini
+[Video]
+aspect=4:3
+[Audio]
+sound=surround
+```
+
 Compiled shaders are kept in `user/Cache/Shaders`, so the stutter while new
 effects first show up only happens once. Delete that folder if a graphics
 driver update makes things look wrong.

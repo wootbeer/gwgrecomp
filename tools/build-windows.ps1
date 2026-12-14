@@ -33,19 +33,43 @@ function Invoke-Checked([string]$exe, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$exe failed ($LASTEXITCODE)" }
 }
 
-# Our changes to the submodules: lib-patches/<submodule>/*.patch, applied in
-# order; one that is already applied is skipped.
+# Our changes to the submodules: lib-patches/ModernGekko for ModernGekko,
+# lib-patches/dolphin for its Dolphin, applied in order (like
+# tools/apply-patches.sh). The applied set is recorded in the submodule's git
+# folder; when lib-patches changes, the files the old and new sets touch are
+# put back to the submodule's committed state and the new set is applied.
 function Install-Patches {
-    # lib-patches/ModernGekko patches ModernGekko; lib-patches/dolphin its
-    # Dolphin (vendor/dolphin).
     $targets = [ordered]@{ 'ModernGekko' = $MgDir; 'dolphin' = "$MgDir/vendor/dolphin" }
     foreach ($name in $targets.Keys) {
         $repo = $targets[$name]
-        foreach ($p in (Get-ChildItem "lib-patches/$name/*.patch" -ErrorAction SilentlyContinue | Sort-Object Name)) {
-            git -C $repo apply --reverse --check $p.FullName 2>$null
-            if ($LASTEXITCODE -eq 0) { Write-Host "applied: $name/$($p.Name)"; continue }
+        $patches = @(Get-ChildItem "lib-patches/$name/*.patch" -ErrorAction SilentlyContinue | Sort-Object Name)
+        $gitDir = (git -C $repo rev-parse --absolute-git-dir).Trim()
+        $record = Join-Path $gitDir 'gwgrecomp-patches'
+        $recorded = @(Get-ChildItem "$record/*.patch" -ErrorAction SilentlyContinue | Sort-Object Name)
+
+        $same = $recorded.Count -eq $patches.Count
+        if ($same) {
+            for ($i = 0; $i -lt $patches.Count; $i++) {
+                if ($recorded[$i].Name -ne $patches[$i].Name -or
+                    (Get-FileHash $recorded[$i].FullName).Hash -ne (Get-FileHash $patches[$i].FullName).Hash) {
+                    $same = $false; break
+                }
+            }
+        }
+        if ($same) { Write-Host "patches up to date: $name"; continue }
+
+        $files = @($recorded + $patches | ForEach-Object { Get-Content $_.FullName } |
+            Where-Object { $_ -like '+++ b/*' } | ForEach-Object { $_.Substring(6) } | Sort-Object -Unique)
+        foreach ($f in $files) {
+            git -C $repo ls-files --error-unmatch $f 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { Invoke-Checked git @('-C', $repo, 'checkout', '--', $f) }
+        }
+        Remove-Item -Recurse -Force $record -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force $record | Out-Null
+        foreach ($p in $patches) {
             Invoke-Checked git @('-C', $repo, 'apply', $p.FullName)
-            Write-Host "applying: $name/$($p.Name)"
+            Copy-Item $p.FullName $record
+            Write-Host "applied: $name/$($p.Name)"
         }
     }
 }

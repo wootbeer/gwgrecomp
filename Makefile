@@ -37,21 +37,11 @@ submodules:
 		   | grep -vE '^Externals/(Qt|FFmpeg-bin|mGBA/mgba|libadrenotools)$$')
 	@$(MAKE) --no-print-directory patches
 
-# Our changes to the submodules: lib-patches/<submodule>/*.patch, applied in
-# order; one that is already applied is skipped.
+# Our changes to the submodules: lib-patches/ModernGekko for ModernGekko,
+# lib-patches/dolphin for its Dolphin. See tools/apply-patches.sh.
 patches:
-	@$(call apply_patches,ModernGekko,$(MG_DIR))
-	@$(call apply_patches,dolphin,$(MG_DIR)/vendor/dolphin)
-
-# $(call apply_patches,<lib-patches subfolder>,<repo>): apply each patch that
-# isn't applied yet.
-define apply_patches
-for p in lib-patches/$(1)/*.patch; do \
-  [ -f "$$p" ] || continue; \
-  if git -C $(2) apply --reverse --check "$(CURDIR)/$$p" 2>/dev/null; then echo "applied: $$p"; \
-  else git -C $(2) apply "$(CURDIR)/$$p" && echo "applying: $$p" || exit 1; fi; \
-done
-endef
+	@sh tools/apply-patches.sh lib-patches/ModernGekko $(MG_DIR)
+	@sh tools/apply-patches.sh lib-patches/dolphin $(MG_DIR)/vendor/dolphin
 
 tools: patches
 	cmake -S $(MG_DIR) -B $(MG_BUILD) -G Ninja -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
