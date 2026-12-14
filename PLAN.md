@@ -63,8 +63,10 @@ Engine notes to verify:
 
 ## Phases
 
-1. **Boot** (in progress): build ModernGekko, recompile `main.dol`, reach
-   the title screen on Linux, then Windows (MinGW/clang).
+1. **Boot**: build ModernGekko, recompile `main.dol`, reach the title
+   screen on Linux (done 2026-12-14: fully native, no interpreter
+   fallback; intro, title, profile, galaxy map and a level all render,
+   glow included), then Windows (MinGW/clang, to do).
 2. **Correctness**: steady 60 fps, glow/bloom and AA match the console,
    audio, saves (NAND in the user folder).
 3. **Input**: gamepad twin stick, WASD + mouse aim, Wii Remote pointer,
