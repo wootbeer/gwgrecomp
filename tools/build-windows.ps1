@@ -60,7 +60,7 @@ switch ($Step) {
         $paths = (git -C $dolphin config -f .gitmodules --get-regexp 'submodule\..*\.path') |
             ForEach-Object { ($_ -split ' ', 2)[1] } |
             Where-Object { $_ -notmatch '^Externals/(Qt|FFmpeg-bin|mGBA/mgba|libadrenotools)$' }
-        Invoke-Checked git (@('-C', $dolphin, 'submodule', 'update', '--init', '--depth', '1', '--jobs', '4') + $paths)
+        Invoke-Checked git (@('-C', $dolphin, 'submodule', 'update', '--init', '--recursive', '--depth', '1', '--jobs', '4') + $paths)
         Install-Patches
     }
     'tools' {

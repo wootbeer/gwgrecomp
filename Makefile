@@ -32,7 +32,7 @@ help:
 submodules:
 	git submodule update --init --depth 1 $(MG_DIR)
 	git -C $(MG_DIR) submodule update --init --depth 1 vendor/dolphin
-	cd $(MG_DIR)/vendor/dolphin && git submodule update --init --depth 1 --jobs 4 \
+	cd $(MG_DIR)/vendor/dolphin && git submodule update --init --recursive --depth 1 --jobs 4 \
 		$$(git config -f .gitmodules --get-regexp 'submodule\..*\.path' | awk '{print $$2}' \
 		   | grep -vE '^Externals/(Qt|FFmpeg-bin|mGBA/mgba|libadrenotools)$$')
 	@$(MAKE) --no-print-directory patches
