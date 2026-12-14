@@ -1,0 +1,64 @@
+# Builds the tools (runtime, recompiler, disc tool) on Windows and Linux.
+# No game data exists here, so the game itself is not recompiled or run.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tools:
+    name: Tools (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build build-essential pkg-config cmake \
+            libevdev-dev libudev-dev libsystemd-dev libbluetooth-dev libasound2-dev \
+            libpulse-dev libgl1-mesa-dev libxrandr-dev libxi-dev libx11-dev libxext-dev \
+            libxcursor-dev libxss-dev libxtst-dev libdbus-1-dev libgtk-3-dev \
+            wayland-protocols libwayland-dev libxkbcommon-dev libdecor-0-dev libvulkan-dev
+
+      - name: Install Windows dependencies
+        if: runner.os == 'Windows'
+        run: choco install ninja --no-progress -y
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+
+      - uses: hendrikmuhs/ccache-action@v1
+        with:
+          key: ${{ matrix.os }}-${{ hashFiles('.gitmodules') }}
+          variant: sccache
+          max-size: 2G
+
+      - name: Submodules and tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          make submodules
+          cmake -S lib/ModernGekko -B build/moderngekko -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build/moderngekko --target moderngekko-port moderngekko-run dolphin-tool
+
+      - name: Submodules and tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          tools\build-windows.ps1 submodules
+          cmake -S lib/ModernGekko -B build/moderngekko -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build/moderngekko --target moderngekko-port moderngekko-run dolphin-tool

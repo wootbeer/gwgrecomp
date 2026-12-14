@@ -43,8 +43,28 @@ make run
 
 ## Windows
 
-Not yet: ModernGekko builds with MinGW/clang, and a Windows build script
-is part of phase 1 in [PLAN.md](PLAN.md).
+Install Visual Studio 2022 (or its Build Tools) with "Desktop development
+with C++", plus Git, CMake and Ninja. Then, in a **Developer PowerShell for
+VS 2022**:
+
+```powershell
+git clone https://github.com/wootbeer/gwgrecomp
+```
+
+```powershell
+cd gwgrecomp; tools\build-windows.ps1 submodules; tools\build-windows.ps1 tools
+```
+
+```powershell
+tools\build-windows.ps1 extract -Rom "C:\path\to\Geometry Wars - Galaxies (USA).rvz"
+```
+
+```powershell
+tools\build-windows.ps1 run
+```
+
+The steps are the same as the Makefile's; `-RunArgs "--graphics D3D12"`
+picks another renderer.
 
 ## Automated testing
 

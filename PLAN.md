@@ -28,8 +28,9 @@ Written 2026-12-14 so any session can pick up without re-deciding anything.
 - **Controls**: gamepad (twin stick), WASD + mouse aim, real Wii Remote
   pointer optional; DesCore-style touch overlay on Android.
 - **Android**: DesCore launcher and asset picker (ROM picker) and touch
-  controls from the owner's Android projects (wootbeer/gsrandroid), as in
-  btgarecomp `android/PLAN.md`.
+  controls from the owner's Android projects (DesCore is in several of
+  them; take it from wootbeer/gsrandroid), as in btgarecomp
+  `android/PLAN.md`.
 - **Online leaderboards**: the Nintendo WFC servers are gone. Replace them
   with our own Cloudflare Worker + D1 (free tier) by hooking the game's
   leaderboard submit/fetch at a high level, if that proves practical;
@@ -66,7 +67,8 @@ Engine notes to verify:
 1. **Boot**: build ModernGekko, recompile `main.dol`, reach the title
    screen on Linux (done 2026-12-14: fully native, no interpreter
    fallback; intro, title, profile, galaxy map and a level all render,
-   glow included), then Windows (MinGW/clang, to do).
+   glow included), then Windows (MSVC, as ModernGekko's own CI builds it:
+   `tools/build-windows.ps1`; CI builds the tools on Windows and Linux).
 2. **Correctness**: steady 60 fps, glow/bloom and AA match the console,
    audio, saves (NAND in the user folder).
 3. **Input**: gamepad twin stick, WASD + mouse aim, Wii Remote pointer,
