@@ -181,9 +181,9 @@ Lossless Scaling app. Experimental.
 The 3D outputs below work, but **the picture has no depth yet**: the game
 projects its 3D view itself and gives the GPU a flat (orthographic) view,
 and Dolphin's stereoscopy only separates the eyes for perspective views. So
-both eyes see the same picture for now. Depth needs the game's own
-projection hooked, or a depth-based pass as in our Jet Set Radio Future
-port; see PLAN.md.
+both eyes see the same picture for now. The game draws the
+arena as a flat plane in a few big batches, so depth has to be added by
+layer inside the game's own drawing code; see PLAN.md.
 
 | `stereo=` | |
 |-|-|

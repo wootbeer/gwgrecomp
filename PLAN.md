@@ -257,15 +257,26 @@ To do (Android unless noted):
 ## Stereoscopic 3D depth (to do)
 
 `stereo=` (2026-12-14) sets Dolphin's stereoscopy, and the outputs work
-(sbs, vr, tab, anaglyph, passive), but both eyes come out the same: the game
-draws with an orthographic GX projection (it projects on the CPU: the
-per-frame camera at 0x80016A64 / 0x8001D6A8, scale = zoom x lens), and
-Dolphin's GeometryShaderManager only offsets the eyes when
-`xfmem.projection.type == Perspective`. Ways to get depth:
-1. Hook the game's projection (it has the camera's distance) and give each
-   eye its own offset there, or switch its draws to a GX perspective
-   projection.
-2. Separate the eyes for orthographic draws by their z (if the game writes
-   its view depth there): check the z range in a level first.
-3. A depth-buffer reprojection pass after the frame, as conceptoflove
-   (src/gfx/shaders/stereo.frag) does, keeping the HUD flat.
+(sbs, vr, tab, anaglyph, passive), but both eyes come out the same.
+Findings (2026-12-14, Dolphin's GeometryShaderManager instrumented):
+- Every in-game draw uses an orthographic GX projection (`GXSetProjection`
+  type 1 from 0x800164F8 / 0x80016908, made by `C_MTXOrtho` 0x800A57F8).
+  Only two calls set a perspective one (type 0 at 0x8001BCB8 and
+  0x8001C738, with 0x800A575C), and Dolphin offsets the eyes only for
+  those. The per-frame code at 0x80016A64 (zoom x lens) builds the
+  *position* matrix (`GXLoadPosMtxImm` 0x800C0B6C), not a projection: the
+  arena is a flat plane scaled for the zoom.
+- All draws have the same z (an offset by z moved every layer by the same
+  17 px), so z gives no layers.
+- About 10 batches a frame, all matrix 0, with position matrix scales of
+  1.0, 1.075 and 0.134. The game streams the whole playfield into a few
+  large line and triangle batches: the starfield, grid, enemies and HUD
+  aren't separable from the GPU side. The 1.0 and 1.075 classes include
+  the bloom composite quads.
+
+So depth has to come from the game: find where it submits each layer's
+vertices (starfield, grid, entities and particles, HUD) and give each its
+own depth, either a z per vertex with Dolphin offsetting orthographic draws
+by z, or a per-layer eye offset. The scene is a flat plane, so the result
+is layered 3D (stars behind, arena at the screen, HUD in front), not full
+3D. The galaxy map's perspective draws already get Dolphin's real stereo.
