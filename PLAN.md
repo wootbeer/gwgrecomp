@@ -253,3 +253,19 @@ To do (Android unless noted):
 6. **Netplay**: btgarecomp's session layer; inputs exchanged at
    `WPADRead`; deterministic seeds (RNG/time) across PCs.
 7. **Android**: arm64 ModernGekko, DesCore launcher and touch controls.
+
+## Stereoscopic 3D depth (to do)
+
+`stereo=` (2026-12-14) sets Dolphin's stereoscopy, and the outputs work
+(sbs, vr, tab, anaglyph, passive), but both eyes come out the same: the game
+draws with an orthographic GX projection (it projects on the CPU: the
+per-frame camera at 0x80016A64 / 0x8001D6A8, scale = zoom x lens), and
+Dolphin's GeometryShaderManager only offsets the eyes when
+`xfmem.projection.type == Perspective`. Ways to get depth:
+1. Hook the game's projection (it has the camera's distance) and give each
+   eye its own offset there, or switch its draws to a GX perspective
+   projection.
+2. Separate the eyes for orthographic draws by their z (if the game writes
+   its view depth there): check the z range in a level first.
+3. A depth-buffer reprojection pass after the frame, as conceptoflove
+   (src/gfx/shaders/stereo.frag) does, keeping the HUD flat.

@@ -1,0 +1,520 @@
+diff --git a/Source/Core/VideoBackends/Vulkan/CMakeLists.txt b/Source/Core/VideoBackends/Vulkan/CMakeLists.txt
+index e3e2992..a628b5a 100644
+--- a/Source/Core/VideoBackends/Vulkan/CMakeLists.txt
++++ b/Source/Core/VideoBackends/Vulkan/CMakeLists.txt
+@@ -61,6 +61,32 @@ PRIVATE
+   ${PROJECT_SOURCE_DIR}/Externals/libadrenotools/include
+ )
+ 
++# Lossless Scaling frame generation: the project's lib/lsfg (GWG_LSFG_DIR)
++# with SPIR-V's headers (GWG_SPIRV_HEADERS), on Dolphin's device.
++if (GWG_LSFG_DIR AND GWG_SPIRV_HEADERS AND NOT ANDROID AND NOT APPLE)
++  add_library(lsfg_dolphin_vk INTERFACE)
++  target_include_directories(lsfg_dolphin_vk INTERFACE
++    ${CMAKE_CURRENT_SOURCE_DIR}/lsfg
++    ${PROJECT_SOURCE_DIR}/Externals/Vulkan-Headers/include
++    ${PROJECT_SOURCE_DIR}/Externals/VulkanMemoryAllocator/include
++  )
++  # Dolphin's loader holds the function pointers lib/lsfg calls.
++  target_link_libraries(lsfg_dolphin_vk INTERFACE common videovulkan)
++  set(LSFG_VULKAN_TARGET lsfg_dolphin_vk)
++  set(LSFG_SPIRV_INCLUDE_DIR ${GWG_SPIRV_HEADERS})
++  add_subdirectory(${GWG_LSFG_DIR} ${CMAKE_CURRENT_BINARY_DIR}/lsfg)
++  # Dolphin builds without exceptions; the shader translator and lsfg-vk's
++  # code report errors with them (caught inside lib/lsfg).
++  if (NOT MSVC)
++    target_compile_options(lsfg_dxbc PRIVATE -fexceptions)
++    target_compile_options(lsfg PRIVATE -fexceptions)
++  endif()
++  target_sources(videovulkan PRIVATE VKFrameGeneration.cpp VKFrameGeneration.h)
++  target_compile_definitions(videovulkan PRIVATE GWG_HAVE_LSFG)
++  target_link_libraries(videovulkan PRIVATE lsfg)
++  message(STATUS "Vulkan: Lossless Scaling frame generation built")
++endif()
++
+ if(MSVC)
+   # Add precompiled header
+   target_link_libraries(videovulkan PRIVATE use_pch)
+diff --git a/Source/Core/VideoBackends/Vulkan/VKFrameGeneration.cpp b/Source/Core/VideoBackends/Vulkan/VKFrameGeneration.cpp
+new file mode 100644
+index 0000000..68e91ed
+--- /dev/null
++++ b/Source/Core/VideoBackends/Vulkan/VKFrameGeneration.cpp
+@@ -0,0 +1,234 @@
++// Copyright 2026 gwgrecomp contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include "VideoBackends/Vulkan/VKFrameGeneration.h"
++
++#include <chrono>
++#include <cstdio>
++#include <memory>
++#include <string>
++#include <thread>
++
++#include <lsfg/lsfg.hpp>
++
++#include "Common/Logging/Log.h"
++#include "VideoBackends/Vulkan/CommandBufferManager.h"
++#include "VideoBackends/Vulkan/StateTracker.h"
++#include "VideoBackends/Vulkan/VKSwapChain.h"
++#include "VideoBackends/Vulkan/VKTexture.h"
++#include "VideoBackends/Vulkan/VulkanContext.h"
++#include "VideoCommon/FrameGeneration.h"
++#include "VideoCommon/TextureConfig.h"
++#include "VideoCommon/VideoConfig.h"
++
++namespace Vulkan::FrameGeneration
++{
++namespace
++{
++using Clock = std::chrono::steady_clock;
++
++struct State
++{
++  bool running = false;
++  lsfg::ShaderSet shaders;
++  std::unique_ptr<lsfg::FrameGenerator> generator;
++  // The frame itself, kept to show after the generated ones.
++  std::unique_ptr<VKTexture> held;
++  VkExtent2D extent{};
++  // Between game frames, smoothed, for spacing the pictures without VSync.
++  Clock::time_point last_frame{};
++  double interval = 0.0;
++};
++State s;
++
++void Report(const std::string& message)
++{
++  NOTICE_LOG_FMT(VIDEO, "Frame generation: {}", message);
++  std::fprintf(stderr, "frame generation: %s\n", message.c_str());
++}
++
++void Blit(VkCommandBuffer cmd, VkImage src, VkExtent2D src_size, VkImage dst, VkExtent2D dst_size)
++{
++  VkImageBlit region{};
++  region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++  region.srcOffsets[1] = {static_cast<int32_t>(src_size.width),
++                          static_cast<int32_t>(src_size.height), 1};
++  region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++  region.dstOffsets[1] = {static_cast<int32_t>(dst_size.width),
++                          static_cast<int32_t>(dst_size.height), 1};
++  vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
++                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
++}
++
++// The generator and the held copy for this size; false if they can't be made.
++bool Prepare(VkExtent2D extent)
++{
++  if (s.generator && s.extent.width == extent.width && s.extent.height == extent.height)
++    return true;
++  // Resized: the GPU must be done with the old ones.
++  g_command_buffer_mgr->WaitForWorkerThreadIdle();
++  vkDeviceWaitIdle(g_vulkan_context->GetDevice());
++  s.generator.reset();
++  s.held.reset();
++  lsfg::Settings settings;
++  settings.generated_frames = static_cast<uint32_t>(::FrameGeneration::g_settings.multiplier - 1);
++  settings.performance = ::FrameGeneration::g_settings.performance;
++  settings.flow_scale = lsfg::default_flow_scale(extent.height);
++  std::string error;
++  s.generator = lsfg::FrameGenerator::create(g_vulkan_context->GetPhysicalDevice(),
++                                             g_vulkan_context->GetDevice(), s.shaders, settings,
++                                             extent, error);
++  if (!s.generator)
++  {
++    Report("can't start: " + error);
++    s.running = false;
++    return false;
++  }
++  s.held = VKTexture::Create(TextureConfig(extent.width, extent.height, 1, 1, 1,
++                                           AbstractTextureFormat::RGBA8, 0,
++                                           AbstractTextureType::Texture_2DArray),
++                             "Frame generation held frame");
++  if (!s.held)
++  {
++    Report("can't make its images");
++    s.generator.reset();
++    s.running = false;
++    return false;
++  }
++  s.extent = extent;
++  return true;
++}
++
++// Submits the current command buffer, presenting the current swap chain
++// image (which must be in PRESENT_SRC layout).
++void SubmitPresent(SwapChain* swap_chain)
++{
++  g_command_buffer_mgr->SubmitCommandBuffer(true, false, true, swap_chain->GetSwapChain(),
++                                            swap_chain->GetCurrentImageIndex());
++  StateTracker::GetInstance()->InvalidateCachedState();
++}
++}  // namespace
++
++bool QueryDeviceFeatures(VkPhysicalDevice physical_device, DeviceFeatures* features)
++{
++  *features = {};
++  features->memory_model.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
++  if (!::FrameGeneration::Wanted() || !vkGetPhysicalDeviceFeatures2)
++    return false;
++  VkPhysicalDeviceVulkanMemoryModelFeatures memory_model{};
++  memory_model.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
++  VkPhysicalDeviceFeatures2 all{};
++  all.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
++  all.pNext = &memory_model;
++  vkGetPhysicalDeviceFeatures2(physical_device, &all);
++  if (!memory_model.vulkanMemoryModel || !all.features.shaderStorageImageWriteWithoutFormat)
++    return false;
++  features->memory_model.vulkanMemoryModel = VK_TRUE;
++  features->storage_write_without_format = true;
++  return true;
++}
++
++void Start()
++{
++  Stop();
++  if (!::FrameGeneration::Wanted())
++    return;
++  std::string reason;
++  if (!lsfg::check_device(g_vulkan_context->GetPhysicalDevice(), reason))
++  {
++    Report("not available on this GPU: " + reason);
++    return;
++  }
++  const ::FrameGeneration::Settings& settings = ::FrameGeneration::g_settings;
++  std::string error;
++  if (!lsfg::load_shaders(settings.dll, settings.cache, s.shaders, error))
++  {
++    Report("can't use " + settings.dll + ": " + error);
++    return;
++  }
++  s.running = true;
++  Report(std::to_string(settings.multiplier) + "x, " +
++         (settings.performance ? "performance" : "quality") + " mode");
++}
++
++void Stop()
++{
++  s.generator.reset();
++  s.held.reset();
++  s.shaders.clear();
++  s.running = false;
++  s.extent = {};
++  s.interval = 0.0;
++  s.last_frame = {};
++}
++
++bool Present(SwapChain* swap_chain)
++{
++  if (!s.running || !swap_chain->IsCurrentImageValid())
++    return false;
++  const VkExtent2D extent{swap_chain->GetWidth(), swap_chain->GetHeight()};
++  if (extent.width == 0 || extent.height == 0 || !Prepare(extent))
++    return false;
++
++  const Clock::time_point now = Clock::now();
++  if (s.last_frame != Clock::time_point{})
++  {
++    const double d = std::chrono::duration<double>(now - s.last_frame).count();
++    if (d > 0.0 && d < 0.25)
++      s.interval = s.interval > 0.0 ? s.interval * 0.9 + d * 0.1 : d;
++  }
++  s.last_frame = now;
++
++  VkCommandBuffer cmd = g_command_buffer_mgr->GetCurrentCommandBuffer();
++  VKTexture* frame = swap_chain->GetCurrentTexture();
++  frame->TransitionToLayout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++  s.generator->record_input(cmd, frame->GetImage(), extent);
++  s.held->TransitionToLayout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++  Blit(cmd, frame->GetImage(), extent, s.held->GetImage(), extent);
++  if (!s.generator->record_generate(cmd))
++  {
++    // The first frame: nothing between yet.
++    frame->TransitionToLayout(cmd, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
++    SubmitPresent(swap_chain);
++    return true;
++  }
++
++  // The generated pictures, earliest first, then the frame itself; each in
++  // the next swap chain image. With VSync the display paces them; without,
++  // they're spread over the game's frame interval.
++  const int generated = ::FrameGeneration::g_settings.multiplier - 1;
++  const bool pace = !g_ActiveConfig.bVSyncActive && s.interval > 0.0;
++  const auto spacing = std::chrono::duration<double>(s.interval / (generated + 1));
++  Clock::time_point next = Clock::now();
++  for (int i = 0; i <= generated; ++i)
++  {
++    if (i > 0)
++    {
++      if (pace)
++      {
++        next += std::chrono::duration_cast<Clock::duration>(spacing);
++        std::this_thread::sleep_until(next);
++      }
++      const VkResult res = swap_chain->AcquireNextImage();
++      if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
++        return true;  // resized or lost: the next frame's bind sorts it out
++      cmd = g_command_buffer_mgr->GetCurrentCommandBuffer();
++      frame = swap_chain->GetCurrentTexture();
++    }
++    frame->TransitionToLayout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++    if (i < generated)
++    {
++      s.generator->record_output(cmd, static_cast<uint32_t>(i), frame->GetImage(), {0, 0},
++                                 extent);
++    }
++    else
++    {
++      s.held->TransitionToLayout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++      Blit(cmd, s.held->GetImage(), extent, frame->GetImage(), extent);
++    }
++    frame->TransitionToLayout(cmd, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
++    SubmitPresent(swap_chain);
++  }
++  return true;
++}
++}  // namespace Vulkan::FrameGeneration
+diff --git a/Source/Core/VideoBackends/Vulkan/VKFrameGeneration.h b/Source/Core/VideoBackends/Vulkan/VKFrameGeneration.h
+new file mode 100644
+index 0000000..0aff928
+--- /dev/null
++++ b/Source/Core/VideoBackends/Vulkan/VKFrameGeneration.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 gwgrecomp contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Lossless Scaling frame generation (lib/lsfg) on Dolphin's Vulkan device:
++// each finished picture goes in, and the pictures generated between it and
++// the last are presented before it, each in a swap chain image of its own.
++// Settings: VideoCommon/FrameGeneration.h.
++
++#pragma once
++
++#include "VideoBackends/Vulkan/VulkanLoader.h"
++
++namespace Vulkan
++{
++class SwapChain;
++
++namespace FrameGeneration
++{
++// The device features the shaders need, chained into device creation when
++// frame generation is wanted and the GPU has them.
++struct DeviceFeatures
++{
++  VkPhysicalDeviceVulkanMemoryModelFeatures memory_model{};
++  bool storage_write_without_format = false;
++};
++bool QueryDeviceFeatures(VkPhysicalDevice physical_device, DeviceFeatures* features);
++
++// After the device exists: loads the shaders from the player's Lossless.dll.
++void Start();
++// The GPU must be idle.
++void Stop();
++
++// In place of the backend's present, with the current swap chain image
++// drawn and the command buffer open: presents the generated pictures and
++// the frame. False when frame generation isn't running (present as usual).
++bool Present(SwapChain* swap_chain);
++}  // namespace FrameGeneration
++}  // namespace Vulkan
+diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+index c88e422..289400e 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+@@ -1,6 +1,9 @@
+ // Copyright 2016 Dolphin Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#ifdef GWG_HAVE_LSFG
++#include "VideoBackends/Vulkan/VKFrameGeneration.h"
++#endif
+ #include "VideoBackends/Vulkan/VKGfx.h"
+ 
+ #include <cstddef>
+@@ -311,6 +314,13 @@ void VKGfx::PresentBackbuffer()
+   // End drawing to backbuffer
+   StateTracker::GetInstance()->EndRenderPass();
+ 
++#ifdef GWG_HAVE_LSFG
++  // Lossless Scaling frame generation presents the frame itself, after the
++  // pictures it generates.
++  if (FrameGeneration::Present(m_swap_chain.get()))
++    return;
++#endif
++
+   if (m_swap_chain->IsCurrentImageValid())
+   {
+     // Transition the backbuffer to PRESENT_SRC to ensure all commands drawing
+diff --git a/Source/Core/VideoBackends/Vulkan/VKMain.cpp b/Source/Core/VideoBackends/Vulkan/VKMain.cpp
+index 6338e52..662f682 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKMain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKMain.cpp
+@@ -1,6 +1,9 @@
+ // Copyright 2016 Dolphin Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#ifdef GWG_HAVE_LSFG
++#include "VideoBackends/Vulkan/VKFrameGeneration.h"
++#endif
+ #include "VideoBackends/Vulkan/VideoBackend.h"
+ 
+ #include "Common/Logging/LogManager.h"
+@@ -227,6 +230,11 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
+     return false;
+   }
+ 
++#ifdef GWG_HAVE_LSFG
++  if (surface != VK_NULL_HANDLE)
++    FrameGeneration::Start();
++#endif
++
+   auto gfx = std::make_unique<VKGfx>(std::move(swap_chain), wsi.render_surface_scale);
+   auto vertex_manager = std::make_unique<VertexManager>();
+   auto perf_query = std::make_unique<PerfQuery>();
+@@ -240,6 +248,10 @@ void VideoBackend::Shutdown()
+ {
+   if (g_vulkan_context)
+     vkDeviceWaitIdle(g_vulkan_context->GetDevice());
++#ifdef GWG_HAVE_LSFG
++  if (g_command_buffer_mgr)
++    FrameGeneration::Stop();
++#endif
+ 
+   if (g_object_cache)
+     g_object_cache->Shutdown();
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+index e4d2100..8bd1079 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+@@ -1,6 +1,9 @@
+ // Copyright 2016 Dolphin Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#ifdef GWG_HAVE_LSFG
++#include "VideoCommon/FrameGeneration.h"
++#endif
+ #include "VideoBackends/Vulkan/VKSwapChain.h"
+ 
+ #include <algorithm>
+@@ -348,6 +351,13 @@ bool SwapChain::CreateSwapChain()
+     ERROR_LOG_FMT(VIDEO, "Vulkan: Swap chain does not support usage as color attachment");
+     return false;
+   }
++#ifdef GWG_HAVE_LSFG
++  // Frame generation copies the frame out and its pictures in.
++  constexpr VkImageUsageFlags transfer =
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++  if (::FrameGeneration::Wanted() && (surface_capabilities.supportedUsageFlags & transfer) == transfer)
++    image_usage |= transfer;
++#endif
+ 
+   // Select the number of image layers for Quad-Buffered stereoscopy
+   uint32_t image_layers = g_ActiveConfig.stereo_mode == StereoMode::QuadBuffer ? 2 : 1;
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+index 641b542..a2f52f4 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+@@ -1,6 +1,9 @@
+ // Copyright 2016 Dolphin Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#ifdef GWG_HAVE_LSFG
++#include "VideoBackends/Vulkan/VKFrameGeneration.h"
++#endif
+ #include "VideoBackends/Vulkan/VulkanContext.h"
+ 
+ #include <algorithm>
+@@ -809,6 +812,16 @@ bool VulkanContext::CreateDevice(VkSurfaceKHR surface, bool enable_validation_la
+ 
+   VkPhysicalDeviceFeatures device_features = m_device_info.features();
+   device_info.pEnabledFeatures = &device_features;
++#ifdef GWG_HAVE_LSFG
++  // Lossless Scaling frame generation's shaders need the Vulkan memory model
++  // and storage image writes without a format.
++  FrameGeneration::DeviceFeatures frame_generation;
++  if (FrameGeneration::QueryDeviceFeatures(m_physical_device, &frame_generation))
++  {
++    device_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
++    device_info.pNext = &frame_generation.memory_model;
++  }
++#endif
+ 
+   // Enable debug layer on debug builds
+   if (enable_validation_layer)
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl b/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl
+index c262a34..5471ed6 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl
++++ b/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl
+@@ -73,6 +73,7 @@ VULKAN_INSTANCE_ENTRY_POINT(vkQueueInsertDebugUtilsLabelEXT, false)
+ VULKAN_INSTANCE_ENTRY_POINT(vkSetDebugUtilsObjectTagEXT, false)
+ VULKAN_INSTANCE_ENTRY_POINT(vkSubmitDebugUtilsMessageEXT, false)
+ VULKAN_INSTANCE_ENTRY_POINT(vkGetPhysicalDeviceProperties2, false)
++VULKAN_INSTANCE_ENTRY_POINT(vkGetPhysicalDeviceFeatures2, false)
+ VULKAN_INSTANCE_ENTRY_POINT(vkGetPhysicalDeviceSurfaceCapabilities2KHR, false)
+ VULKAN_INSTANCE_ENTRY_POINT(vkSetDebugUtilsObjectNameEXT, false)
+ 
+diff --git a/Source/Core/VideoBackends/Vulkan/lsfg/volk.h b/Source/Core/VideoBackends/Vulkan/lsfg/volk.h
+new file mode 100644
+index 0000000..ef21661
+--- /dev/null
++++ b/Source/Core/VideoBackends/Vulkan/lsfg/volk.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 gwgrecomp contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// lib/lsfg calls Vulkan through volk's global function pointers. Dolphin's
++// loader (VulkanLoader.cpp) has the same globals, loaded for its own
++// instance and device: declared here without the rest of Dolphin's headers.
++#pragma once
++
++#ifndef VK_NO_PROTOTYPES
++#define VK_NO_PROTOTYPES
++#endif
++#include <vulkan/vulkan.h>
++
++#define VULKAN_MODULE_ENTRY_POINT(name, required) extern PFN_##name name;
++#define VULKAN_INSTANCE_ENTRY_POINT(name, required) extern PFN_##name name;
++#define VULKAN_DEVICE_ENTRY_POINT(name, required) extern PFN_##name name;
++#include "VideoBackends/Vulkan/VulkanEntryPoints.inl"
++#undef VULKAN_DEVICE_ENTRY_POINT
++#undef VULKAN_INSTANCE_ENTRY_POINT
++#undef VULKAN_MODULE_ENTRY_POINT
+diff --git a/Source/Core/VideoCommon/FrameGeneration.h b/Source/Core/VideoCommon/FrameGeneration.h
+new file mode 100644
+index 0000000..d304803
+--- /dev/null
++++ b/Source/Core/VideoCommon/FrameGeneration.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 gwgrecomp contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Lossless Scaling frame generation settings, for the Vulkan backend
++// (VideoBackends/Vulkan/VKFrameGeneration.cpp). Set before the video backend
++// starts.
++
++#pragma once
++
++#include <string>
++
++namespace FrameGeneration
++{
++struct Settings
++{
++  // Pictures shown per game frame: 1 off, 2 to 4 on.
++  int multiplier = 1;
++  // Lossless Scaling's performance mode.
++  bool performance = false;
++  // The player's Lossless.dll, and where its translated shaders are cached.
++  std::string dll;
++  std::string cache;
++};
++
++inline Settings g_settings;
++
++inline bool Wanted()
++{
++  return g_settings.multiplier > 1 && !g_settings.dll.empty();
++}
++}  // namespace FrameGeneration

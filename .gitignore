@@ -27,6 +27,9 @@ out/
 *.obj
 *.exe
 *.dll
+# Lossless Scaling: the player's own copy, never in the repo
+Lossless.dll
+lossless_scaling/
 *.so
 *.dylib
 *.pdb

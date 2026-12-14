@@ -27,6 +27,13 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--brightness`, `--contrast`, `--gamma <n>` | `brightness`, `contrast`, `gamma` | `0.5` to `2`, default `1` |
 | `--saturation <n>` | `saturation` | `0` to `2`, default `1` |
 | `--crt`, `--no-crt` | `crt` | `true`, `false` |
+| `--framegen <n>` | `framegen` | `off` (default), `2x`, `3x`, `4x`: Lossless Scaling frame generation |
+| `--framegen-mode <mode>` | `framegen_mode` | `quality` (default), `performance` |
+| `--lossless-dll <file>` | `lossless_dll` | your copy of Lossless Scaling's `Lossless.dll` |
+| `--stereo <mode>` | `stereo` | `off` (default), `sbs`, `vr`, `tab`, `anaglyph`, `passive`, `quadbuffer` |
+| `--stereo-depth <n>` | `stereo_depth` | `0` to `100`, default `20` |
+| `--stereo-convergence <n>` | `stereo_convergence` | `0` to `200`, default `100` |
+| `--stereo-swap` | `stereo_swap` | `true`, `false` |
 | `--sound <mode>` | `sound` | `stereo` (default), `surround`, `prologic` |
 | `--skip-intro <mode>` | `skip_intro` | `press` (default: any button skips the safety and logo screens), `auto` (skip without a press), `off` |
 | `--scheme <scheme>` | `scheme` | `twinstick` (default), `mouse` |

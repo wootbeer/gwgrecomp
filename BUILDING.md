@@ -152,6 +152,53 @@ antialiasing=msaa8
 bloom=low
 ```
 
+### Frame generation (Lossless Scaling)
+
+Lossless Scaling's frame generation (LSFG 3.1) shows two to four pictures
+per game frame: 120 to 240 fps from the game's 60, so it wants a screen
+that fast. It needs your own copy of
+[Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/):
+its `Lossless.dll` is found in Steam's default library, in a
+`lossless_scaling` folder in `user/` or beside the program, or wherever
+`lossless_dll=` says. Nothing from Lossless Scaling is in this repository
+or a release. Vulkan only (`backend=vulkan`); not on Android.
+
+| Key | Values | |
+|-|-|-|
+| `framegen` | `off` (default), `2x`, `3x`, `4x` | Pictures per game frame. |
+| `framegen_mode` | `quality` (default), `performance` | Performance is lighter on the GPU and rougher in fast motion. |
+| `lossless_dll` | a path | Your `Lossless.dll`, if it isn't found by itself. |
+
+The first start reads the shaders out of the DLL (a few seconds) and
+caches them in `user/Cache/lsfg-shaders.bin`. It adds about one game frame
+of delay. With VSync on, the display paces the pictures; off, they're
+spread over the game's frame time. Lossless Scaling guesses the pictures
+between from the finished frames, so fast motion can smear, as in the
+Lossless Scaling app. Experimental.
+
+### 3D (stereoscopic)
+
+The 3D outputs below work, but **the picture has no depth yet**: the game
+projects its 3D view itself and gives the GPU a flat (orthographic) view,
+and Dolphin's stereoscopy only separates the eyes for perspective views. So
+both eyes see the same picture for now. Depth needs the game's own
+projection hooked, or a depth-based pass as in our Jet Set Radio Future
+port; see PLAN.md.
+
+| `stereo=` | |
+|-|-|
+| `off` (default) | |
+| `sbs` | Side by side, each eye half the width: 3D TVs and glasses. |
+| `vr` | Side by side, each eye at full resolution: phone VR headsets and VR desktop viewers (e.g. Virtual Desktop, Bigscreen, Steam's SBS player). Use a window twice as wide as tall per eye, e.g. 3840x1080. |
+| `tab` | Top and bottom. |
+| `anaglyph` | Red/cyan glasses. |
+| `passive` | Line interleaved, for passive 3D monitors. |
+| `quadbuffer` | OpenGL quad-buffered stereo (`backend=opengl`, pro GPUs). |
+
+`stereo_depth=` (0-100, default 20) is how far apart the eyes are,
+`stereo_convergence=` (0-200, default 100) how much comes out of the
+screen, and `stereo_swap=true` swaps the eyes (cross-eyed viewing).
+
 ### Screen shape
 
 The game draws for the Wii's 16:9 or 4:3 setting itself, with its menus and

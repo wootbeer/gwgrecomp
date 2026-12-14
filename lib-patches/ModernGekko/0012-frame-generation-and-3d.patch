@@ -1,0 +1,238 @@
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index 8956bc3..dce1871 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -55,6 +55,19 @@ struct GraphicsSettings
+   int bloom = 0;  // extra glow over the game's own: 0 none, 1 low, 2 high
+   double brightness = 1, contrast = 1, saturation = 1, gamma = 1;
+   bool crt = false;  // a CRT's darker midtones
++  // Lossless Scaling frame generation (Vulkan): pictures per game frame,
++  // 1 off or 2 to 4; its performance mode; the player's Lossless.dll (empty:
++  // looked for beside the program and in Steam's default library).
++  // Stereoscopic 3D: Dolphin's StereoMode (0 off, 1 side by side, 2 top and
++  // bottom, 3 anaglyph, 4 quad buffer, 5 passive); each eye at full
++  // resolution (for VR viewers); depth 0-100, convergence 0-200; eyes swapped.
++  int stereo_mode = 0;
++  bool stereo_full = false;
++  double stereo_depth = 20, stereo_convergence = 100;
++  bool stereo_swap = false;
++  int framegen = 1;
++  bool framegen_performance = false;
++  std::filesystem::path lossless_dll;
+ };
+ 
+ struct AudioSettings
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index fb84c78..a7d756c 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -38,6 +38,7 @@
+ #include "VideoCommon/PerformanceMetrics.h"
+ #include "VideoCommon/Present.h"
+ #include "picture_shader.hpp"
++#include "VideoCommon/FrameGeneration.h"
+ #include "VideoCommon/VideoEvents.h"
+ #include "VideoCommon/VideoConfig.h"
+ #include "automation_protocol.hpp"
+@@ -50,6 +51,7 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cctype>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdio>
+@@ -60,6 +62,7 @@
+ #include <stop_token>
+ #include <thread>
+ #include <utility>
++#include <vector>
+ 
+ namespace {
+ static_assert(sizeof(ModernGekkoModuleDesc) == sizeof(StaticRecompModuleDesc));
+@@ -551,6 +554,37 @@ void Frame(const Core::CPUThreadGuard& guard)
+ // both by (shape / 16:9) widens the view without changing its height; Dolphin
+ // then shows the picture at that shape (custom stretch). The HUD keeps its
+ // 16:9 positions, so it stays inside the middle 16:9 of an ultrawide screen.
++// Lossless Scaling's Lossless.dll where a player is likely to have it: a
++// lossless_scaling folder beside the settings or the program, then Steam's
++// default library. Empty if none is there.
++std::filesystem::path FindLosslessDll(const std::filesystem::path& user_directory)
++{
++  namespace fs = std::filesystem;
++  std::vector<fs::path> candidates;
++  candidates.push_back(user_directory / "lossless_scaling" / "Lossless.dll");
++  candidates.push_back(fs::path(File::GetExeDirectory()) / "lossless_scaling" / "Lossless.dll");
++  const fs::path in_steam = fs::path("steamapps") / "common" / "Lossless Scaling" / "Lossless.dll";
++#ifdef _WIN32
++  for (const char* var : {"ProgramFiles(x86)", "ProgramFiles"})
++    if (const char* dir = std::getenv(var))
++      candidates.push_back(fs::path(dir) / "Steam" / in_steam);
++#else
++  if (const char* home = std::getenv("HOME"))
++  {
++    candidates.push_back(fs::path(home) / ".local/share/Steam" / in_steam);
++    candidates.push_back(fs::path(home) / ".steam/steam" / in_steam);
++    candidates.push_back(fs::path(home) / ".var/app/com.valvesoftware.Steam/.local/share/Steam" / in_steam);
++  }
++#endif
++  for (const fs::path& path : candidates)
++  {
++    std::error_code ec;
++    if (fs::is_regular_file(path, ec))
++      return path;
++  }
++  return {};
++}
++
+ namespace widescreen
+ {
+ constexpr u32 kWideFlag = 0x803C89BC;      // r13-0x6344: the game's 16:9 mode
+@@ -1129,6 +1163,38 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+       post_shader = picture::kPictureShaderName;
+     }
+     Config::SetBase(Config::GFX_ENHANCE_POST_SHADER, post_shader);
++
++    // Stereoscopic 3D: each eye drawn by the game's own camera.
++    Config::SetBase(Config::GFX_STEREO_MODE, static_cast<StereoMode>(g.stereo_mode));
++    Config::SetBase(Config::GFX_STEREO_PER_EYE_RESOLUTION_FULL, g.stereo_full);
++    Config::SetBase(Config::GFX_STEREO_DEPTH, static_cast<float>(g.stereo_depth));
++    Config::SetBase(Config::GFX_STEREO_CONVERGENCE_PERCENTAGE,
++                    static_cast<float>(g.stereo_convergence));
++    Config::SetBase(Config::GFX_STEREO_SWAP_EYES, g.stereo_swap);
++
++    // Lossless Scaling frame generation: the player's own Lossless.dll.
++    FrameGeneration::g_settings = {};
++    if (g.framegen > 1 && !impl->config.headless)
++    {
++      std::filesystem::path dll = g.lossless_dll;
++      if (dll.empty())
++        dll = FindLosslessDll(impl->config.user_directory);
++      std::string backend = impl->config.graphics.backend;
++      std::ranges::transform(backend, backend.begin(),
++                             [](unsigned char c) { return std::tolower(c); });
++      if (backend != "vulkan")
++        std::fprintf(stderr, "frame generation: needs the Vulkan renderer (backend=vulkan)\n");
++      else if (dll.empty() || !std::filesystem::exists(dll))
++        std::fprintf(stderr, "frame generation: Lossless.dll not found; set lossless_dll= to your "
++                             "copy from Lossless Scaling\n");
++      else
++      {
++        FrameGeneration::g_settings.multiplier = g.framegen;
++        FrameGeneration::g_settings.performance = g.framegen_performance;
++        FrameGeneration::g_settings.dll = dll.string();
++        FrameGeneration::g_settings.cache = File::GetUserPath(D_CACHE_IDX) + "lsfg-shaders.bin";
++      }
++    }
+   }
+   if (impl->config.audio.sound_mode)
+     Config::SetBase(Config::SYSCONF_SOUND_MODE,
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 9181f19..d8ee107 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -335,6 +335,23 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+     } else if (key == "crt") {
+       if (!ParseBoolean(value, &config.crt))
+         { error = "crt must be true or false"; return false; }
++    } else if (key == "stereo") {
++      static const char *const modes[] = {"off", "sbs", "vr", "tab", "anaglyph",
++                                          "passive", "quadbuffer"};
++      if (!std::ranges::contains(modes, value))
++        { error = "stereo must be off, sbs, vr, tab, anaglyph, passive or quadbuffer"; return false; }
++      config.stereo = value;
++    } else if (key == "stereo_depth" || key == "stereo_convergence") {
++      int number = 0;
++      const int most = key == "stereo_depth" ? 100 : 200;
++      const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
++      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || number < 0 ||
++          number > most)
++        { error = key + " must be from 0 to " + std::to_string(most); return false; }
++      (key == "stereo_depth" ? config.stereo_depth : config.stereo_convergence) = number;
++    } else if (key == "stereo_swap") {
++      if (!ParseBoolean(value, &config.stereo_swap))
++        { error = "stereo_swap must be true or false"; return false; }
+     } else if (key == "framegen") {
+       if (value != "off" && value != "2x" && value != "3x" && value != "4x")
+         { error = "framegen must be off, 2x, 3x or 4x"; return false; }
+@@ -464,6 +481,12 @@ std::string PictureLines(const ConfigResult &config) {
+   number("saturation", config.saturation);
+   number("gamma", config.gamma);
+   flag("crt", config.crt, defaults.crt);
++  text("stereo", config.stereo, defaults.stereo);
++  if (config.stereo_depth != defaults.stereo_depth)
++    out << "stereo_depth=" << config.stereo_depth << '\n';
++  if (config.stereo_convergence != defaults.stereo_convergence)
++    out << "stereo_convergence=" << config.stereo_convergence << '\n';
++  flag("stereo_swap", config.stereo_swap, defaults.stereo_swap);
+   text("framegen", config.framegen, defaults.framegen);
+   text("framegen_mode", config.framegen_mode, defaults.framegen_mode);
+   if (!config.lossless_dll.empty() &&
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index d5c49b2..fca55cb 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -57,6 +57,14 @@ struct ConfigResult {
+   bool crt = false;
+   // Lossless Scaling frame generation: "off", "2x", "3x", "4x"; its mode
+   // "quality" or "performance"; the player's Lossless.dll ("" looks for it).
++  // Stereoscopic 3D: "off", "sbs" (side by side, half width each: 3D TVs),
++  // "vr" (side by side, each eye full: phone headsets and VR viewers),
++  // "tab" (top and bottom), "anaglyph" (red/cyan), "passive" (line
++  // interleaved) or "quadbuffer"; depth 0-100, convergence 0-200.
++  std::string stereo = "off";
++  int stereo_depth = 20;
++  int stereo_convergence = 100;
++  bool stereo_swap = false;
+   std::string framegen = "off";
+   std::string framegen_mode = "quality";
+   std::string lossless_dll;
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 77420c8..1cd17fa 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -66,6 +66,8 @@ void Usage() {
+                "       [--brightness|--contrast|--saturation|--gamma <number>]\n"
+                "       [--framegen <off|2x|3x|4x>] [--framegen-mode <quality|performance>]\n"
+                "       [--lossless-dll <file>]\n"
++               "       [--stereo <off|sbs|vr|tab|anaglyph|passive|quadbuffer>] [--stereo-swap]\n"
++               "       [--stereo-depth <0-100>] [--stereo-convergence <0-200>]\n"
+                "       [--hack <name>[=<value>]]... [--no-hacks]\n"
+                "       [--portable]\n"
+                "       With no --game, boots the path in "
+@@ -254,6 +256,14 @@ int RunMain(int argc, char **argv) {
+       overrides.emplace_back("resolution",
+                              std::to_string(640 * n) + "x" + std::to_string(528 * n));
+     }
++    else if (arg == "--stereo")
++      overrides.emplace_back("stereo", value("--stereo"));
++    else if (arg == "--stereo-depth")
++      overrides.emplace_back("stereo_depth", value("--stereo-depth"));
++    else if (arg == "--stereo-convergence")
++      overrides.emplace_back("stereo_convergence", value("--stereo-convergence"));
++    else if (arg == "--stereo-swap")
++      overrides.emplace_back("stereo_swap", "true");
+     else if (arg == "--framegen")
+       overrides.emplace_back("framegen", value("--framegen"));
+     else if (arg == "--framegen-mode")
+@@ -392,6 +402,20 @@ int RunMain(int argc, char **argv) {
+     g.saturation = frontend_config.saturation;
+     g.gamma = frontend_config.gamma;
+     g.crt = frontend_config.crt;
++    const std::string &stereo = frontend_config.stereo;
++    g.stereo_mode = stereo == "sbs" || stereo == "vr" ? 1
++                    : stereo == "tab"                 ? 2
++                    : stereo == "anaglyph"            ? 3
++                    : stereo == "quadbuffer"          ? 4
++                    : stereo == "passive"             ? 5
++                                                      : 0;
++    g.stereo_full = stereo == "vr";
++    g.stereo_depth = frontend_config.stereo_depth;
++    g.stereo_convergence = frontend_config.stereo_convergence;
++    g.stereo_swap = frontend_config.stereo_swap;
++    g.framegen = frontend_config.framegen == "off" ? 1 : frontend_config.framegen[0] - '0';
++    g.framegen_performance = frontend_config.framegen_mode == "performance";
++    g.lossless_dll = frontend_config.lossless_dll;
+   }
+   config.audio.sound_mode = frontend_config.sound == "stereo" ? 1 : 2;
+   config.audio.surround_decoder = frontend_config.sound == "surround";

@@ -14,7 +14,8 @@ Status: early work. Plays on Linux (built from source); Windows builds in CI but
 - Windows, Linux and Steam Deck, Android later
 - Bloom/glow and anti-aliasing matching the console, plus higher resolutions and widescreen
 - Picture options: MSAA/SSAA, FXAA, anisotropic and forced texture filtering, upscaling filters, VSync, extra bloom, color correction and a CRT look (done)
-- Lossless Scaling frame generation (2x to 4x, 120 to 240 fps) with your own copy of Lossless Scaling (PC)
+- Lossless Scaling frame generation (2x to 4x, 120 to 240 fps) with your own copy of Lossless Scaling (PC, Vulkan) (done)
+- Stereoscopic 3D: side by side for 3D TVs, full side by side for VR headsets and viewers, top and bottom, red/cyan, passive (output modes done; depth not yet, see BUILDING.md)
 - Gamepad twin-stick, keyboard and mouse, Wii Remote pointer, touch controls on Android
 - Netplay co-op
 - Lambda unlocked without a DS (done)
@@ -32,5 +33,17 @@ You need your own disc image of Geometry Wars: Galaxies (USA), RGLE7D
 ## Building
 See [BUILDING.md](BUILDING.md).
 
+## Credits
+- [ModernGekko](https://github.com/ExpansionPak/ModernGekko) and
+  [DolRecomp](https://github.com/ExpansionPak/DolRecomp), on
+  [Dolphin](https://dolphin-emu.org) (GPL-2.0-or-later)
+- [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) (MIT) and
+  [DXVK](https://github.com/doitsujin/dxvk)'s shader compiler (zlib), in
+  `lib/lsfg` (from our BattleTanx: Global Assault Recompiled), for Lossless
+  Scaling frame generation; [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers) (MIT)
+- Hacks: Gecko codes by Corey64
+
 ## License
-GPL-3.0. See [COPYING](COPYING).
+GPL-3.0. See [COPYING](COPYING). `lib/lsfg` keeps its own licenses
+(`LICENSE-lsfg-vk.md`, `LICENSE-dxvk.txt`). Nothing from Lossless Scaling
+is in this repository or a release.

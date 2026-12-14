@@ -102,7 +102,7 @@ function Test-Game {
 
 switch ($Step) {
     'submodules' {
-        Invoke-Checked git @('-c', 'core.autocrlf=false', 'submodule', 'update', '--init', '--depth', '1', $MgDir)
+        Invoke-Checked git @('-c', 'core.autocrlf=false', 'submodule', 'update', '--init', '--depth', '1', $MgDir, 'external/SPIRV-Headers')
         Invoke-Checked git @('-c', 'core.autocrlf=false', '-C', $MgDir, 'submodule', 'update', '--init', '--depth', '1', 'vendor/dolphin')
         $dolphin = "$MgDir/vendor/dolphin"
         $paths = (git -C $dolphin config -f .gitmodules --get-regexp 'submodule\..*\.path') |
@@ -116,6 +116,9 @@ switch ($Step) {
         Invoke-Checked cmake @('-S', $MgDir, '-B', $MgBuild, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
             '-DBUILD_TESTING=OFF', '-DMODERNGEKKO_ENABLE_DISC_TOOL=ON', '-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON',
             '-DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp',
+            # Lossless Scaling frame generation (lib/lsfg, with SPIR-V's headers).
+            "-DGWG_LSFG_DIR=$((Resolve-Path 'lib/lsfg').Path -replace '\\', '/')",
+            "-DGWG_SPIRV_HEADERS=$((Resolve-Path 'external/SPIRV-Headers/include').Path -replace '\\', '/')",
             # The .exe and window icon (tools/make-icon.py makes icons/app.res).
             "-DMODERNGEKKO_APP_ICON_RES=$((Resolve-Path 'icons/app.res').Path -replace '\\', '/')")
         Invoke-Checked cmake @('--build', $MgBuild, '--target', 'moderngekko-port', 'moderngekko-run', 'moderngekko-launcher', 'dolphin-tool')
