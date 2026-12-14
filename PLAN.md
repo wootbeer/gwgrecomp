@@ -112,16 +112,25 @@ To do (Android unless noted):
   0x803C9964, copied into the cameras). `aspect=16:9|4:3|stretch` in
   config.ini sets the Wii setting and Dolphin's aspect mode
   (`ModernGekko/0006`).
-- **True ultrawide is not done.** Everything is drawn with one 640x480
-  orthographic projection; the game does its own 3D maths on the CPU, so
-  Dolphin's widescreen hack (perspective only) does nothing here. Changing
-  the menu view constants (0x803C997C/80) and the 1.3684 factor didn't change
-  the gameplay picture either: the playfield camera takes its shape from
-  somewhere else. Next: find the playfield camera's projection (diff the
-  camera objects at 0x904B1xxx between 4:3 and 16:9 and follow what reads
-  them), then patch it per window shape, keeping the HUD at the 16:9 edges
-  or the screen edges. Until then `aspect=stretch` fills an ultrawide
-  window.
+- **True ultrawide (done 2026-12-14, `ModernGekko/0010`).** The playfield
+  is projected on the CPU every frame (0x80016A64, 0x8001D6A8): screen x =
+  320 + x * zoom * lens_x, y likewise with lens_y. A second widescreen
+  check (0x8005A428, SCGetAspectRatio again) sets the lens factors once:
+  4:3 both 0.575; 16:9 lens_x 0.4976 and lens_y 0.6635 (0x803C9F08/0C),
+  stored at r13-0x6350/-0x634C (0x803C89B0/B4), widescreen flag at
+  r13-0x6344. For a shape A: lens_x = lens_y * (4/3) / A, and the menu/HUD
+  orthographic width (0x803C997C/80, +-416 in 16:9) = 416 * A / (16/9).
+  Written every frame from the frame hook; Dolphin shows the picture at A
+  with its custom stretch mode. `aspect=auto` (default) takes A from the
+  window (at least 16:9), `aspect=21:9` etc. fix it. Checked at 21:9: the
+  arena keeps its shape and height with more world at the sides; HUD and
+  menu bars reach the screen edges; galaxy map, title and pause menu
+  correct; live window resizing works.
+  The 1.3684 factor (0x803C9964, struct 0x80252148+0x34, renderer +0x24C,
+  camera +0x44) changes nothing visible and is left alone.
+  To check on real hardware: mouse aim and a real Wii Remote pointer at
+  21:9 (the automation pointer gave mixed results under Xvfb; one clean
+  shot aimed at the right x).
 - **Surround is the game's own too.** With the Wii set to Surround it sends
   Dolby Pro Logic II (CMD_OUTPUT_DPL2, checked). The game mixes the matrix
   into its stereo output even with Dolphin's DSP HLE, so Dolphin's Pro Logic

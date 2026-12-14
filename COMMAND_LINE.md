@@ -15,7 +15,7 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--resolution <W>x<H>` | `resolution` | Dolphin's internal render size, e.g. `1920x1080` |
 | `--fullscreen`, `--windowed` | `fullscreen` | `true`, `false` |
 | `--graphics <backend>` | `backend` | `Vulkan`, `OGL`; on Windows also `D3D11`, `D3D12` |
-| `--aspect <shape>` | `aspect` | `16:9` (default), `4:3`, `stretch` |
+| `--aspect <shape>` | `aspect` | `auto` (default: true widescreen at the window's shape), `21:9` or any shape of 16:9 or wider, `16:9`, `4:3`, `stretch` |
 | `--sound <mode>` | `sound` | `stereo` (default), `surround`, `prologic` |
 | `--skip-intro <mode>` | `skip_intro` | `press` (default: any button skips the safety and logo screens), `auto` (skip without a press), `off` |
 | `--scheme <scheme>` | `scheme` | `twinstick` (default), `mouse` |

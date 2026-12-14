@@ -1,0 +1,240 @@
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index ed4b5e5..73e2672 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -36,8 +36,12 @@ struct GraphicsSettings
+   std::optional<int> internal_resolution_scale;
+   // The Wii's 16:9 setting (games that support it draw for that shape).
+   std::optional<bool> widescreen;
+-  // Dolphin's AspectMode (0 auto, 3 stretch to the window).
++  // Dolphin's AspectMode (0 auto, 3 stretch to the window, 5 custom stretch).
+   std::optional<int> aspect_mode;
++  // Geometry Wars: Galaxies (RGLE7D) true widescreen: the game's 16:9 view
++  // widened to this shape (width / height). 0: off. Negative: the window's
++  // shape, when it is 16:9 or wider.
++  double wide_aspect = 0;
+ };
+ 
+ struct AudioSettings
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index a355227..87e1699 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -36,6 +36,7 @@
+ #include "UICommon/UICommon.h"
+ #include "VideoCommon/FrameDumper.h"
+ #include "VideoCommon/PerformanceMetrics.h"
++#include "VideoCommon/Present.h"
+ #include "VideoCommon/VideoEvents.h"
+ #include "VideoCommon/VideoConfig.h"
+ #include "automation_protocol.hpp"
+@@ -542,11 +543,82 @@ void Frame(const Core::CPUThreadGuard& guard)
+ }
+ }  // namespace gecko
+ 
++// True widescreen for RGLE7D. In its 16:9 mode the game draws a 640-wide
++// picture squeezed for a 16:9 TV. The playfield's projection (recomputed every
++// frame) takes its horizontal lens factor from a variable set once at boot,
++// and the menus and HUD use an orthographic view of +-416 x +-228. Scaling
++// both by (shape / 16:9) widens the view without changing its height; Dolphin
++// then shows the picture at that shape (custom stretch). The HUD keeps its
++// 16:9 positions, so it stays inside the middle 16:9 of an ultrawide screen.
++namespace widescreen
++{
++constexpr u32 kWideFlag = 0x803C89BC;      // r13-0x6344: the game's 16:9 mode
++constexpr u32 kLensX = 0x803C89B0;         // r13-0x6350: horizontal lens factor
++constexpr u32 kLensY16x9 = 0x803C9F0C;     // the 16:9 vertical lens factor
++constexpr u32 kMenuLeft = 0x803C997C;      // -416.0
++constexpr u32 kMenuRight = 0x803C9980;     // +416.0
++constexpr double kWide = 16.0 / 9.0;
++
++double g_aspect = 0;  // 0 off, < 0 the window's shape, else fixed
++double g_applied = 0;
++
++void SetDolphinShape(double shape)
++{
++  // Custom stretch shows the picture at exactly this shape, with bars where
++  // the window differs.
++  Config::SetCurrent(Config::GFX_CUSTOM_ASPECT_RATIO_WIDTH,
++                     static_cast<int>(std::lround(shape * 10000)));
++  Config::SetCurrent(Config::GFX_CUSTOM_ASPECT_RATIO_HEIGHT, 10000);
++}
++
++void Frame(const Core::CPUThreadGuard& guard)
++{
++  if (g_aspect == 0 || PowerPC::MMU::HostRead<u32>(guard, kWideFlag) == 0)
++    return;
++  double shape = g_aspect;
++  if (shape < 0)
++  {
++    shape = kWide;
++    if (g_presenter)  // the window's size
++    {
++      const int width = g_presenter->GetBackbufferWidth();
++      const int height = g_presenter->GetBackbufferHeight();
++      if (width > 0 && height > 0)
++        shape = std::max(kWide, static_cast<double>(width) / height);
++    }
++  }
++  // Round so a window being resized doesn't change it every frame.
++  shape = std::round(shape * 1000) / 1000;
++  const double scale = shape / kWide;
++  const float lens_y = std::bit_cast<float>(PowerPC::MMU::HostRead<u32>(guard, kLensY16x9));
++  const float lens_x = static_cast<float>(lens_y * (4.0 / 3.0) / shape);
++  const float menu = static_cast<float>(416.0 * scale);
++  PowerPC::MMU::HostWrite<u32>(guard, std::bit_cast<u32>(lens_x), kLensX);
++  PowerPC::MMU::HostWrite<u32>(guard, std::bit_cast<u32>(-menu), kMenuLeft);
++  PowerPC::MMU::HostWrite<u32>(guard, std::bit_cast<u32>(menu), kMenuRight);
++  if (shape != g_applied)
++  {
++    g_applied = shape;
++    SetDolphinShape(shape);
++  }
++}
++
++bool Install(const std::string& disc_id, double aspect)
++{
++  g_aspect = disc_id == "RGLE7D" ? aspect : 0;
++  g_applied = 0;
++  return g_aspect != 0;
++}
++}  // namespace widescreen
++
+ bool g_intro_skip = false;
++bool g_widescreen = false;
+ void FrameHook(const Core::CPUThreadGuard& guard)
+ {
+   if (g_intro_skip)
+     introskip::Frame(guard);
++  if (g_widescreen)
++    widescreen::Frame(guard);
+   gecko::Frame(guard);
+ }
+ 
+@@ -1011,6 +1083,16 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   if (impl->config.graphics.aspect_mode)
+     Config::SetBase(Config::GFX_ASPECT_RATIO,
+                     static_cast<AspectMode>(*impl->config.graphics.aspect_mode));
++  if (impl->config.graphics.wide_aspect != 0)
++  {
++    // Until the game's first frame sets the real shape.
++    const double shape = impl->config.graphics.wide_aspect > 0 ?
++                             impl->config.graphics.wide_aspect : 16.0 / 9.0;
++    Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::CustomStretch);
++    Config::SetBase(Config::GFX_CUSTOM_ASPECT_RATIO_WIDTH,
++                    static_cast<int>(std::lround(shape * 10000)));
++    Config::SetBase(Config::GFX_CUSTOM_ASPECT_RATIO_HEIGHT, 10000);
++  }
+   if (impl->config.audio.sound_mode)
+     Config::SetBase(Config::SYSCONF_SOUND_MODE,
+                     static_cast<u32>(*impl->config.audio.sound_mode));
+@@ -1143,7 +1225,9 @@ RuntimeRunResult Runtime::Run() {
+   m_impl->booted = true;
+   g_intro_skip = introskip::Install(m_impl->metadata.disc_id, m_impl->config.intro_skip);
+   gecko::g_codes = m_impl->config.gecko_codes;
+-  PatchEngine::SetFrameHook(g_intro_skip || !gecko::g_codes.empty() ? FrameHook : nullptr);
++  g_widescreen = widescreen::Install(m_impl->metadata.disc_id, m_impl->config.graphics.wide_aspect);
++  PatchEngine::SetFrameHook(g_intro_skip || g_widescreen || !gecko::g_codes.empty() ? FrameHook
++                                                                                 : nullptr);
+   m_impl->present_hook =
+       GetVideoEvents().after_present_event.Register([this](const PresentInfo &info) {
+         m_impl->automation_state.frame_count.store(info.frame_count,
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 49742c6..a0e681e 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -253,8 +253,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+     else if (key == "controller")
+       config.controller = raw_value;
+     else if (key == "aspect") {
+-      if (value != "16:9" && value != "4:3" && value != "stretch")
+-        { error = "aspect must be 16:9, 4:3 or stretch"; return false; }
++      if (value != "auto" && value != "16:9" && value != "4:3" && value != "stretch" &&
++          WideAspect(value) <= 0)
++        { error = "aspect must be auto, 16:9, 4:3, stretch, or a shape of 16:9 or wider such as 21:9"; return false; }
+       config.aspect = value;
+     }
+     else if (key == "hacks")
+@@ -425,7 +426,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
+        << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false")
+        << '\n'
+-       << (config.aspect != "16:9" ? "aspect=" + config.aspect + "\n" : std::string())
++       << (config.aspect != "auto" ? "aspect=" + config.aspect + "\n" : std::string())
+        << (config.skip_intro != "press" ? "skip_intro=" + config.skip_intro + "\n" : std::string())
+        << (config.sound != "stereo" ? "[Audio]\nsound=" + config.sound + "\n" : std::string())
+        << (!config.hacks.empty() ? "[Hacks]\nhacks=" + config.hacks + "\n" : std::string())
+@@ -750,6 +751,26 @@ std::filesystem::path ChooseUserDirectory(const std::filesystem::path &executabl
+   return profile_directory;
+ }
+ 
++double WideAspect(const std::string &aspect) {
++  if (aspect == "auto")
++    return -1;
++  if (aspect == "16:9" || aspect == "4:3" || aspect == "stretch")
++    return 0;
++  const std::size_t colon = aspect.find(':');
++  if (colon == std::string::npos)
++    return 0;
++  double width = 0, height = 0;
++  const char *begin = aspect.data();
++  const auto w = std::from_chars(begin, begin + colon, width);
++  const auto h = std::from_chars(begin + colon + 1, begin + aspect.size(), height);
++  if (w.ec != std::errc{} || w.ptr != begin + colon || h.ec != std::errc{} ||
++      h.ptr != begin + aspect.size() || width <= 0 || height <= 0)
++    return 0;
++  const double shape = width / height;
++  // Narrower than 16:9 would cut off the HUD, which keeps its 16:9 places.
++  return shape >= 16.0 / 9.0 - 0.001 && shape <= 8.0 ? shape : 0;
++}
++
+ std::filesystem::path HacksFile(const std::filesystem::path &user_directory,
+                                 const std::string &game_id) {
+   return user_directory / "Hacks" / (game_id + ".txt");
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index 73048cd..2f46d29 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -31,7 +31,9 @@ struct ConfigResult {
+   std::string control_scheme = "twinstick";
+   // "16:9" (the game's widescreen), "4:3" or "stretch" (16:9 stretched to
+   // fill the window, for ultrawide screens).
+-  std::string aspect = "16:9";
++  // "auto" (true widescreen at the window's shape), "16:9", "4:3",
++  // "stretch", or a fixed shape such as "21:9" (16:9 or wider).
++  std::string aspect = "auto";
+   // "stereo", "surround" (the game's Dolby Pro Logic II decoded to 5.1) or
+   // "prologic" (Pro Logic II left encoded in stereo, for a receiver).
+   std::string sound = "stereo";
+@@ -114,6 +116,10 @@ std::filesystem::path ChooseUserDirectory(const std::filesystem::path &executabl
+                                           const std::filesystem::path &profile_directory,
+                                           bool force_portable);
+ 
++// The true widescreen shape for an aspect setting: -1 for "auto" (the
++// window's shape), width / height for a fixed "W:H", 0 for the others.
++double WideAspect(const std::string &aspect);
++
+ std::filesystem::path HacksFile(const std::filesystem::path &user_directory,
+                                 const std::string &game_id);
+ std::vector<HackDefinition> LoadHacks(const std::filesystem::path &path,
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 3818b57..d76b5ca 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -56,7 +56,7 @@ void Usage() {
+                "[--controller <device>]...\n"
+                "       Settings for this run (config.ini is not changed):\n"
+                "       [--resolution <WxH>] [--fullscreen | --windowed]\n"
+-               "       [--aspect <16:9|4:3|stretch>] [--sound <stereo|surround|prologic>]\n"
++               "       [--aspect <auto|16:9|4:3|stretch|W:H>] [--sound <stereo|surround|prologic>]\n"
+                "       [--skip-intro <press|auto|off>] [--scheme <twinstick|mouse>]\n"
+                "       [--show-fps | --hide-fps] [--set <key>=<value>]...\n"
+                "       [--hack <name>[=<value>]]... [--no-hacks]\n"
+@@ -318,6 +318,7 @@ int RunMain(int argc, char **argv) {
+     config.graphics.backend = frontend_config.graphics_backend;
+   config.graphics.widescreen = frontend_config.aspect != "4:3";
+   config.graphics.aspect_mode = frontend_config.aspect == "stretch" ? 3 : 0;
++  config.graphics.wide_aspect = moderngekko::frontend::WideAspect(frontend_config.aspect);
+   config.audio.sound_mode = frontend_config.sound == "stereo" ? 1 : 2;
+   config.audio.surround_decoder = frontend_config.sound == "surround";
+   config.intro_skip = frontend_config.skip_intro;

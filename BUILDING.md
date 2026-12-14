@@ -124,17 +124,22 @@ the problem.
 
 ### Screen shape
 
-The game draws for the Wii's 16:9 or 4:3 setting itself, showing more of the
-playfield in 16:9, with its menus and HUD laid out for each. Set it with
-`aspect=` under `[Video]`:
+The game draws for the Wii's 16:9 or 4:3 setting itself, with its menus and
+HUD laid out for each. On top of its 16:9 mode the port adds true
+widescreen: on a screen wider than 16:9 you see more of the playfield at
+the sides, nothing is stretched, and the HUD and menu bars spread to the
+edges. Set it with `aspect=` under `[Video]`:
 
 | `aspect=` | |
 |-|-|
-| `16:9` (default) | Widescreen. On an ultrawide screen it's centred with bars at the sides. |
+| `auto` (default) | Fits the window: true widescreen at its shape when it's 16:9 or wider (21:9, 32:9...), following resizes; 16:9 with bars on a narrower window (16:10, e.g. Steam Deck). Identical to `16:9` on a 16:9 screen. |
+| `21:9`, `32:9`, ... | That shape exactly, whatever the window (bars where the window differs). Any shape of 16:9 or wider. |
+| `16:9` | The game's own 16:9, centred with bars on other shapes. |
 | `4:3` | The game's 4:3 mode, for 4:3 screens such as the Retroid Pocket. |
-| `stretch` | 16:9 stretched to fill the window (ultrawide without bars; the picture is wider than it should be). |
+| `stretch` | 16:9 stretched to fill the window (the picture is distorted). |
 
-A true ultrawide mode (more of the playfield at the sides) is still to come.
+The picture is 640 game pixels wide stretched across the screen, so on an
+ultrawide screen a higher internal resolution keeps it sharp.
 
 ### Sound
 
