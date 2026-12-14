@@ -1,0 +1,190 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index a7d756c..6baee3c 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -59,6 +59,8 @@
+ #include <fstream>
+ #include <fmt/format.h>
+ #include <mutex>
++#include <cstring>
++#include <stdexcept>
+ #include <stop_token>
+ #include <thread>
+ #include <utility>
+@@ -585,6 +587,145 @@ std::filesystem::path FindLosslessDll(const std::filesystem::path& user_director
+   return {};
+ }
+ 
++// Layered stereoscopic 3D. The game draws everything with 2D (orthographic) projections, so
++// Dolphin's stereo has no depth to work with. Instead, hooks around the game's draw passes write
++// a depth marker into the GX command stream (XF register 0x1017, which the hardware ignores and
++// the port's Dolphin reads), and Dolphin shifts each eye's copy of those draws by that depth.
++namespace stereo_layers
++{
++constexpr u32 kGatherPipe = 0xCC008000;
++constexpr u32 kLayerRegister = 0x1017;
++
++void WriteDepth(CPUState* state, s32 depth_hundredths)
++{
++  moderngekko_mod_write(state, kGatherPipe, 0x10, 1);  // XF load, one register
++  moderngekko_mod_write(state, kGatherPipe, kLayerRegister, 4);
++  moderngekko_mod_write(state, kGatherPipe, static_cast<u32>(depth_hundredths), 4);
++}
++
++struct Layer
++{
++  u32 function;
++  s32 depth;
++  // Scoped: the depth holds while the function runs, then the previous one comes back.
++  // Otherwise the depth holds from the function's entry until the next marker.
++  bool scoped;
++};
++
++std::vector<Layer> g_layers;
++std::vector<s32> g_stack;  // depths of the scoped functions running
++s32 g_base = 0;            // depth outside them
++
++const Layer* Find(u32 function)
++{
++  for (const Layer& layer : g_layers)
++    if (layer.function == function)
++      return &layer;
++  return nullptr;
++}
++
++s32 Current()
++{
++  return g_stack.empty() ? g_base : g_stack.back();
++}
++
++void OnEnter(CPUState* state)
++{
++  const Layer* layer = Find(state->pc);
++  if (!layer)
++    return;
++  if (layer->scoped)
++  {
++    // A savestate loaded inside a pass loses that call's return; don't let that pile up.
++    if (g_stack.size() >= 16)
++      g_stack.clear();
++    g_stack.push_back(layer->depth);
++  }
++  else if (g_stack.empty())
++    g_base = layer->depth;
++  else
++    g_stack.back() = layer->depth;
++  WriteDepth(state, Current());
++}
++
++void OnReturn(CPUState* state)
++{
++  if (!g_stack.empty())
++    g_stack.pop_back();
++  WriteDepth(state, Current());
++}
++
++std::vector<ModernGekkoModHook> g_hooks;
++
++void Configure()
++{
++  g_layers.clear();
++  // GWG_STEREO_LAYERS=addr:depth,... overrides the built-in table (for finding passes).
++  if (const char* env = std::getenv("GWG_STEREO_LAYERS"))
++  {
++    std::string list = env;
++    size_t pos = 0;
++    while (pos < list.size())
++    {
++      size_t end = list.find(',', pos);
++      if (end == std::string::npos)
++        end = list.size();
++      const std::string item = list.substr(pos, end - pos);
++      // addr:depth is scoped to the function's call, addr=depth holds from its entry on.
++      const size_t sep = item.find_first_of(":=");
++      try
++      {
++        if (sep != std::string::npos)
++          g_layers.push_back({static_cast<u32>(std::stoul(item.substr(0, sep), nullptr, 16)),
++                              static_cast<s32>(std::stol(item.substr(sep + 1))),
++                              item[sep] == ':'});
++      }
++      catch (const std::exception&)
++      {
++        std::fprintf(stderr, "GWG_STEREO_LAYERS: ignoring '%s'\n", item.c_str());
++      }
++      pos = end + 1;
++    }
++  }
++  else
++  {
++    g_layers = {
++        // The playfield (grid, ships, geoms, particles) stays on the screen plane.
++        {0x800181C0, 100, true},  // the starfield, behind it
++        {0x8005E964, -40, true},  // the score and lives display, in front of it
++    };
++  }
++  g_hooks.clear();
++  for (const Layer& layer : g_layers)
++  {
++    g_hooks.push_back({layer.function, OnEnter, MODERNGEKKO_MOD_HOOK_ENTRY});
++    if (layer.scoped)
++      g_hooks.push_back({layer.function, OnReturn, MODERNGEKKO_MOD_HOOK_RETURN});
++  }
++}
++}  // namespace stereo_layers
++
++const ModernGekkoModDesc* BuiltinGameHooks(const std::string& disc_id, bool stereo)
++{
++  if (disc_id != "RGLE7D" || !stereo)
++    return nullptr;
++  static const ModernGekkoModDesc desc = [] {
++    ModernGekkoModDesc d{};
++    d.abi_version = MODERNGEKKO_MOD_ABI_VERSION;
++    d.cpu_abi_version = MODERNGEKKO_CPU_ABI_VERSION;
++    d.cpu_state_size = sizeof(CPUState);
++    std::memcpy(d.game_id, "RGLE7D", 7);
++    d.id = "gwgrecomp.builtin";
++    d.version = "1.0.0";
++    d.display_name = "gwgrecomp built-in";
++    stereo_layers::Configure();
++    d.hooks = stereo_layers::g_hooks.data();
++    d.num_hooks = static_cast<u32>(stereo_layers::g_hooks.size());
++    return d;
++  }();
++  return &desc;
++}
++
+ namespace widescreen
+ {
+ constexpr u32 kWideFlag = 0x803C89BC;      // r13-0x6344: the game's 16:9 mode
+@@ -1040,8 +1181,15 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+       "ModernGekko - " + impl->metadata.game_name + " [" +
+       impl->metadata.disc_id + "]");
+   impl->mods = std::make_unique<ModManager>();
+-  const ModLoadReport mod_report = impl->mods->LoadDirectories(
+-      impl->config.mod_directories, impl->metadata.disc_id);
++  std::vector<ModLoadIssue> discover_issues;
++  std::vector<ModSource> mod_sources =
++      DiscoverModSources(impl->config.mod_directories, &discover_issues);
++  if (const ModernGekkoModDesc* builtin = BuiltinGameHooks(impl->metadata.disc_id,
++                                                             impl->config.graphics.stereo_mode != 0))
++    mod_sources.push_back(ModSource::AttachedDescriptor(builtin, "built-in"));
++  ModLoadReport mod_report = impl->mods->Load(mod_sources, impl->metadata.disc_id);
++  mod_report.issues.insert(mod_report.issues.begin(), discover_issues.begin(),
++                           discover_issues.end());
+   for (const ModLoadIssue &issue : mod_report.issues)
+     std::fprintf(stderr, "mod rejected: %s: %s\n", issue.source.c_str(),
+                  issue.message.c_str());
+@@ -1162,6 +1310,12 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+       }
+       post_shader = picture::kPictureShaderName;
+     }
++    // Anaglyph and passive 3D combine the eyes in a post-processing shader of their own, which
++    // Dolphin loads from Shaders/Anaglyph or Shaders/Passive; the picture shader can't run there.
++    if (static_cast<StereoMode>(g.stereo_mode) == StereoMode::Anaglyph)
++      post_shader = "dubois";
++    else if (static_cast<StereoMode>(g.stereo_mode) == StereoMode::Passive)
++      post_shader = "horizontal";
+     Config::SetBase(Config::GFX_ENHANCE_POST_SHADER, post_shader);
+ 
+     // Stereoscopic 3D: each eye drawn by the game's own camera.

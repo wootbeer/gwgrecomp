@@ -1,0 +1,55 @@
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+index d91ec2d..3c03607 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+@@ -117,6 +117,16 @@ void StaticRecompCore::Run()
+     return;
+   }
+ 
++  // After a host call that only observed the call (mod hooks, no replacement), the address runs
++  // natively once instead of dropping to the fallback core for the rest of the slice.
++  bool native_pass = false;
++  u32 native_pass_pc = 0;
++  const auto host_call_at = [&](u32 address) {
++    if (native_pass && native_pass_pc == address)
++      return false;
++    return m_guest.host_call && IsHostCallAddress(address);
++  };
++
+   while (*state_ptr == CPU::State::Running)
+   {
+     core_timing.Advance();
+@@ -127,9 +137,9 @@ void StaticRecompCore::Run()
+     {
+       // MSR.FP needs no gate here: generated FPU instructions raise the
+       // FP-unavailable exception themselves (ppc_fp_available).
+-      if (m_module_active && DispatchableAt(ppc.pc) &&
+-          !(m_guest.host_call && IsHostCallAddress(ppc.pc)))
++      if (m_module_active && DispatchableAt(ppc.pc) && !host_call_at(ppc.pc))
+       {
++        native_pass = false;
+         SyncIn();
+         ++m_bursts;
+         do
+@@ -215,7 +225,7 @@ void StaticRecompCore::Run()
+       }
+       else
+       {
+-        if (m_guest.host_call && IsHostCallAddress(ppc.pc))
++        if (host_call_at(ppc.pc))
+         {
+           SyncIn();
+           bool handled = m_guest.host_call(&m_guest, m_guest.pc);
+@@ -234,6 +244,12 @@ void StaticRecompCore::Run()
+             continue;
+           }
+           SyncOut();
++          if (m_module_active && DispatchableAt(ppc.pc))
++          {
++            native_pass = true;
++            native_pass_pc = ppc.pc;
++            continue;
++          }
+           if (m_fallback_jit)
+           {
+             m_host_call_passthrough_pc = ppc.pc;

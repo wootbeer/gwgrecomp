@@ -178,12 +178,12 @@ Lossless Scaling app. Experimental.
 
 ### 3D (stereoscopic)
 
-The 3D outputs below work, but **the picture has no depth yet**: the game
-projects its 3D view itself and gives the GPU a flat (orthographic) view,
-and Dolphin's stereoscopy only separates the eyes for perspective views. So
-both eyes see the same picture for now. The game draws the
-arena as a flat plane in a few big batches, so depth has to be added by
-layer inside the game's own drawing code; see PLAN.md.
+The game projects its 3D view itself and hands the GPU flat (orthographic)
+draws, which Dolphin's stereoscopy leaves alone, so the port adds depth by
+layer: hooks around the game's drawing passes tell Dolphin how far back each
+pass is. The starfield sits behind the screen, the playfield (grid, ships,
+geoms, particles) on it, and the score and lives display in front of it.
+The galaxy map's real 3D view gets Dolphin's own stereo.
 
 | `stereo=` | |
 |-|-|
@@ -195,9 +195,13 @@ layer inside the game's own drawing code; see PLAN.md.
 | `passive` | Line interleaved, for passive 3D monitors. |
 | `quadbuffer` | OpenGL quad-buffered stereo (`backend=opengl`, pro GPUs). |
 
-`stereo_depth=` (0-100, default 20) is how far apart the eyes are,
-`stereo_convergence=` (0-200, default 100) how much comes out of the
-screen, and `stereo_swap=true` swaps the eyes (cross-eyed viewing).
+`stereo_depth=` (0-100, default 20) is how far apart the eyes are: it
+scales the layers' depth too. `stereo_convergence=` (0-200, default 100) is
+how much of the galaxy map's 3D view comes out of the screen (the layers
+don't use it), and `stereo_swap=true` swaps the eyes (cross-eyed viewing).
+Red/cyan and passive combine the eyes in a shader of their own, so the
+picture options' shader (FXAA, glow rings, colour, CRT) is off in those
+two modes.
 
 ### Screen shape
 

@@ -1,0 +1,88 @@
+diff --git a/Source/Core/VideoCommon/GeometryShaderManager.cpp b/Source/Core/VideoCommon/GeometryShaderManager.cpp
+index b7af797..190929d 100644
+--- a/Source/Core/VideoCommon/GeometryShaderManager.cpp
++++ b/Source/Core/VideoCommon/GeometryShaderManager.cpp
+@@ -58,10 +58,16 @@ void GeometryShaderManager::SetConstants(PrimitiveType prim)
+     }
+     else
+     {
+-      constants.stereoparams[0] = constants.stereoparams[1] = 0;
++      // Orthographic draws have w = 1, so with no convergence the eye offset is the layer's
++      // parallax.
++      const float offset = g_ActiveConfig.stereo_depth * m_ortho_layer_depth;
++      constants.stereoparams[0] = g_ActiveConfig.bStereoSwapEyes ? offset : -offset;
++      constants.stereoparams[1] = g_ActiveConfig.bStereoSwapEyes ? -offset : offset;
+     }
+ 
+-    constants.stereoparams[2] = g_ActiveConfig.stereo_convergence;
++    constants.stereoparams[2] = xfmem.projection.type == ProjectionType::Perspective ?
++                                    g_ActiveConfig.stereo_convergence :
++                                    0.0f;
+ 
+     dirty = true;
+   }
+@@ -97,6 +103,14 @@ void GeometryShaderManager::SetProjectionChanged()
+   m_projection_changed = true;
+ }
+ 
++void GeometryShaderManager::SetOrthoLayerDepth(float depth)
++{
++  if (m_ortho_layer_depth == depth)
++    return;
++  m_ortho_layer_depth = depth;
++  m_projection_changed = true;
++}
++
+ void GeometryShaderManager::SetLinePtWidthChanged()
+ {
+   constants.lineptparams[2] = bpmem.lineptwidth.linesize / 6.f;
+diff --git a/Source/Core/VideoCommon/GeometryShaderManager.h b/Source/Core/VideoCommon/GeometryShaderManager.h
+index de2abdd..b9b6232 100644
+--- a/Source/Core/VideoCommon/GeometryShaderManager.h
++++ b/Source/Core/VideoCommon/GeometryShaderManager.h
+@@ -22,6 +22,10 @@ public:
+   void SetProjectionChanged();
+   void SetLinePtWidthChanged();
+   void SetTexCoordChanged(u8 texmapid);
++  // Stereo depth for 2D (orthographic) draws, set by the game through XF register 0x1017.
++  // 0 is the screen plane, positive is behind it and negative in front of it.
++  void SetOrthoLayerDepth(float depth);
++  float GetOrthoLayerDepth() const { return m_ortho_layer_depth; }
+ 
+   GeometryShaderConstants constants{};
+   bool dirty = false;
+@@ -31,4 +35,5 @@ private:
+ 
+   bool m_projection_changed = false;
+   bool m_viewport_changed = false;
++  float m_ortho_layer_depth = 0.0f;
+ };
+diff --git a/Source/Core/VideoCommon/XFStructs.cpp b/Source/Core/VideoCommon/XFStructs.cpp
+index 4ac11c8..bddb66b 100644
+--- a/Source/Core/VideoCommon/XFStructs.cpp
++++ b/Source/Core/VideoCommon/XFStructs.cpp
+@@ -184,11 +184,23 @@ static void XFRegWritten(Core::System& system, XFStateManager& xf_state_manager,
+       DEBUG_LOG_FMT(VIDEO, "Possible Normal Mtx XF reg?: {:x}={:x}", address, value);
+       break;
+ 
++    case 0x1017:
++      // Stereo layer marker: a signed depth in hundredths, written by the port's game hooks.
++    {
++      auto& geometry_shader_manager = system.GetGeometryShaderManager();
++      const float depth = static_cast<s32>(value) / 100.0f;
++      if (depth != geometry_shader_manager.GetOrthoLayerDepth())
++      {
++        g_vertex_manager->Flush();
++        geometry_shader_manager.SetOrthoLayerDepth(depth);
++      }
++      break;
++    }
++
+     case 0x1013:
+     case 0x1014:
+     case 0x1015:
+     case 0x1016:
+-    case 0x1017:
+ 
+     default:
+       DolphinAnalytics::Instance().ReportGameQuirk(GameQuirk::UsesUnknownXFCommand);

@@ -254,7 +254,7 @@ To do (Android unless noted):
    `WPADRead`; deterministic seeds (RNG/time) across PCs.
 7. **Android**: arm64 ModernGekko, DesCore launcher and touch controls.
 
-## Stereoscopic 3D depth (to do)
+## Stereoscopic 3D depth (done: layered)
 
 `stereo=` (2026-12-14) sets Dolphin's stereoscopy, and the outputs work
 (sbs, vr, tab, anaglyph, passive), but both eyes come out the same.
@@ -280,3 +280,29 @@ own depth, either a z per vertex with Dolphin offsetting orthographic draws
 by z, or a per-layer eye offset. The scene is a flat plane, so the result
 is layered 3D (stars behind, arena at the screen, HUD in front), not full
 3D. The galaxy map's perspective draws already get Dolphin's real stereo.
+
+Done (2026-12-14) as layered 3D:
+- Marker: XF register 0x1017 (unused by the hardware) carries a signed
+  depth in hundredths. The runtime's built-in hooks (`stereo_layers` in
+  dolphin_runtime.cpp, patch ModernGekko/0013, loaded only when 3D is on)
+  write `0x10, 0x00001017, depth` to the gather pipe 0xCC008000 at the entry
+  and return of a pass. Dolphin (patch dolphin/0007) flushes on a change
+  and offsets orthographic draws by `stereo_depth * depth` per eye
+  (w = 1, no convergence). No shader change.
+- Passes, found by hooking candidates at a large depth in side by side and
+  measuring each region's shift: the render function 0x800169E0 (called
+  from 0x8001DEFC) draws everything. Inside it: starfield 0x800181C0
+  (512 stars, 2 lines each), the entity pass 0x8005D094 (border, enemies,
+  geoms, player, bullets; also run once at 0x80016BA0 for the bloom
+  source), the grid as a textured quad composited inline just after it,
+  particles after 0x8005CD70, and the HUD 0x8005E964. Most drawing writes
+  the FIFO inline (`stfs ..., -0x8000(r3)` with r3 = 0xCC010000), so only
+  function boundaries can carry markers.
+- Depths: stars 1.00 behind, HUD 0.40 in front, the rest 0.
+  `GWG_STEREO_LAYERS=addr:depth,addr=depth` (hex address, hundredths; `:`
+  scoped to the call, `=` from the call on) replaces the table, for tuning.
+- Patch dolphin/0008: a hook that only observes a call (no replacement)
+  used to send the function to the fallback core; it now resumes native
+  dispatch at that address.
+- Possible: per-star depth from each star's z (offset 8 of its 16-byte
+  record) would need a marker per star (about 1000 flushes a frame).
