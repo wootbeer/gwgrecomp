@@ -1,0 +1,39 @@
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 23e17e5..1f90a9e 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -150,6 +150,14 @@ std::string NormalizeGraphicsBackend(std::string value) {
+     return "Vulkan";
+   if (lower == "opengl" || lower == "ogl")
+     return "OGL";
++#if defined(_WIN32) && defined(_MSC_VER)
++  // Dolphin's Direct3D renderers, for PCs whose Vulkan driver is poor
++  // (older Intel graphics, mostly).
++  if (lower == "d3d11" || lower == "d3d" || lower == "direct3d 11")
++    return "D3D";
++  if (lower == "d3d12" || lower == "direct3d 12")
++    return "D3D12";
++#endif
+   return {};
+ }
+ 
+@@ -197,6 +205,10 @@ const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends() {
+   static const std::vector<GraphicsBackendOption> backends = {
+       {"Vulkan", "Vulkan"},
+       {"OpenGL", "OGL"},
++#if defined(_WIN32) && defined(_MSC_VER)
++      {"Direct3D 11", "D3D"},
++      {"Direct3D 12", "D3D12"},
++#endif
+   };
+   return backends;
+ }
+@@ -234,7 +246,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+     else if (key == "backend" || key == "graphics_backend") {
+       config.graphics_backend = NormalizeGraphicsBackend(raw_value);
+       if (config.graphics_backend.empty())
+-        return {.error = "graphics backend must be Vulkan or OpenGL"};
++        return {.error = "graphics backend must be Vulkan, OpenGL, D3D11 or D3D12 (D3D on Windows only)"};
+     }
+     else if (key == "controller")
+       config.controller = raw_value;

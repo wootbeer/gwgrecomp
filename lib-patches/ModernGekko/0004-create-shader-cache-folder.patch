@@ -1,0 +1,25 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index f9b5405..59cde7b 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -20,6 +20,7 @@
+ #include "Core/System.h"
+ #include "DolphinNoGUI/Platform.h"
+ #include "InputCommon/ControllerInterface/Touch/InputOverrider.h"
++#include "Common/FileUtil.h"
+ #include "UICommon/UICommon.h"
+ #include "VideoCommon/FrameDumper.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+@@ -610,6 +611,12 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   if (!s_external_ui_common) {
+     UICommon::SetUserDirectory(impl->config.user_directory.string());
+     UICommon::Init();
++    // Dolphin's shader caches go in Cache/Shaders, but Dolphin only makes
++    // that folder one level at a time (UICommon::CreateDirectories, which we
++    // don't call, makes Cache/ first). Without it every shader cache save
++    // fails and each run rebuilds every shader, which stutters as effects
++    // first appear (worst on slow graphics chips).
++    File::CreateFullPath(File::GetUserPath(D_SHADERCACHE_IDX));
+     impl->ui_initialized = true;
+   }
+   Config::SetBase(Config::MAIN_FULLSCREEN, impl->config.fullscreen);

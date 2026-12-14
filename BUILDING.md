@@ -109,6 +109,23 @@ remove the line (or set `scheme=twinstick`).
 
 The game pauses when the controller type changes; choose Resume.
 
+## Graphics
+
+Settings go in `user/Config/config.ini`. The renderer is Vulkan by default;
+if the game crashes or shows nothing, try another:
+
+```ini
+backend=opengl
+```
+
+On Windows, `backend=d3d11` and `backend=d3d12` are also offered. Try
+Direct3D 11 first on older Intel graphics, whose Vulkan drivers are often
+the problem.
+
+Compiled shaders are kept in `user/Cache/Shaders`, so the stutter while new
+effects first show up only happens once. Delete that folder if a graphics
+driver update makes things look wrong.
+
 ## Lambda without a DS
 
 Lambda opens when you sync with the DS game. `make run` (and

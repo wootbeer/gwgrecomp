@@ -1,0 +1,13 @@
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index 631f9d7..9e00b8d 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -653,7 +653,7 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+   }
+   else
+   {
+-    flags = opt == "0" ? "compile:/Od /fp:strict" : "compile:/O2 /fp:strict";
++    flags = opt == "0" ? "compile:/Od /fp:strict" : "compile:/O2 /fp:strict /d2OptimizeHugeFunctions";
+   }
+ 
+   std::string pgo_compile_flags;

@@ -36,11 +36,17 @@ function Invoke-Checked([string]$exe, [string[]]$arguments) {
 # Our changes to the submodules: lib-patches/<submodule>/*.patch, applied in
 # order; one that is already applied is skipped.
 function Install-Patches {
-    foreach ($p in (Get-ChildItem lib-patches/ModernGekko/*.patch -ErrorAction SilentlyContinue | Sort-Object Name)) {
-        git -C $MgDir apply --reverse --check $p.FullName 2>$null
-        if ($LASTEXITCODE -eq 0) { Write-Host "applied: $($p.Name)"; continue }
-        Invoke-Checked git @('-C', $MgDir, 'apply', $p.FullName)
-        Write-Host "applying: $($p.Name)"
+    # lib-patches/ModernGekko patches ModernGekko; lib-patches/dolphin its
+    # Dolphin (vendor/dolphin).
+    $targets = [ordered]@{ 'ModernGekko' = $MgDir; 'dolphin' = "$MgDir/vendor/dolphin" }
+    foreach ($name in $targets.Keys) {
+        $repo = $targets[$name]
+        foreach ($p in (Get-ChildItem "lib-patches/$name/*.patch" -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            git -C $repo apply --reverse --check $p.FullName 2>$null
+            if ($LASTEXITCODE -eq 0) { Write-Host "applied: $name/$($p.Name)"; continue }
+            Invoke-Checked git @('-C', $repo, 'apply', $p.FullName)
+            Write-Host "applying: $name/$($p.Name)"
+        }
     }
 }
 

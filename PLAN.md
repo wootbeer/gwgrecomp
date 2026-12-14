@@ -62,6 +62,47 @@ Engine notes to verify:
   where input (and netplay's per-frame input exchange) should hook in.
 - Leaderboards: DWC GameSpy `gamestats` / `gamestats2` hosts.
 
+## Fixes from our other ports (snprecomp, warecomp, ortarecomp)
+
+Those are N64 (RT64) and Xbox ports, so their renderer fixes don't carry over
+as code: Dolphin has its own list of driver bugs and workarounds
+(`VideoCommon/DriverDetails.cpp`, which covers Mali, Adreno, Intel and
+PowerVR). Reviewed 2026-12-14. These ideas do apply:
+
+Done:
+- **MSVC huge functions** (ortarecomp 3ad82c3). Each 0x8000-byte block of
+  generated game code is one function of about 40,000 lines, and MSVC leaves
+  functions over its size limit unoptimised. `/d2OptimizeHugeFunctions` on
+  the module (`lib-patches/dolphin/0001`, `ModernGekko/0003`, which also
+  changes the module cache key). Slower builds. To check on Windows: build
+  time and frame times.
+- **Shader cache between runs** (warecomp, ortarecomp). ModernGekko asks
+  Dolphin for a shader cache, but Dolphin couldn't make `Cache/Shaders`
+  (it makes one folder level at a time and nothing made `Cache/`), so it was
+  never saved. Fixed in `ModernGekko/0004`; checked on Linux: the second run
+  loads the 2.3 MB cache.
+- **Graphics API choice** (snprecomp's Windows Graphics API option). Dolphin's
+  D3D11 and D3D12 renderers were built but not offered; now
+  `backend=d3d11|d3d12` in config.ini (`ModernGekko/0005`). To do: in our
+  menu; check on an Intel PC.
+
+To do (Android unless noted):
+- **Unsupported GPU message** instead of a black screen (snprecomp, Mali-G52):
+  say which Vulkan feature is missing and fall back to OpenGL ES.
+- **Turnip** custom driver for older Adreno (ortarecomp): Dolphin supports it
+  through libadrenotools, which `make submodules` leaves out for now.
+- **Fast cores / performance hints** for the CPU and GPU threads (warecomp:
+  36-55 fps to 51-59 on a Moto G 5G 2024).
+- **Lighter defaults on phones** (warecomp): 1x or 2x resolution, no MSAA;
+  check the glow still looks right at 1x.
+- **Log the GPU and driver**, and put them in crash reports (all three).
+- **Steady 30 fps option** for weak GPUs (ortarecomp): the game runs at full
+  speed and every other frame is shown. Only worth it if 60 drops a lot on
+  real devices.
+- **Shader build mode**: ModernGekko uses hybrid ubershaders, which are heavy
+  on weak GPUs. Dolphin's game settings (`[Video_Settings]
+  ShaderCompilationMode`) can change it per platform; measure first.
+
 ## Phases
 
 1. **Boot**: build ModernGekko, recompile `main.dol`, reach the title
