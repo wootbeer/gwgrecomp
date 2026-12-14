@@ -15,7 +15,7 @@ Status: early work, not playable yet. See [PLAN.md](PLAN.md).
 - Bloom/glow and anti-aliasing matching the console, plus higher resolutions and widescreen
 - Gamepad twin-stick, keyboard and mouse, Wii Remote pointer, touch controls on Android
 - Netplay co-op
-- Lambda galaxy unlock without a DS
+- Lambda unlocked without a DS (done)
 
 ## Game files
 You need your own disc image of Geometry Wars: Galaxies (USA), RGLE7D

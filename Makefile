@@ -24,7 +24,7 @@ GAME_DIR     := game/$(GAME_ID)
 MODULES_DIR  := modules
 USER_DIR     ?= user
 
-.PHONY: help submodules patches tools extract verify recompile run clean-modules clean
+.PHONY: help submodules patches tools extract verify recompile user-settings run clean-modules clean
 
 help:
 	@sed -n '2,9p' Makefile | sed 's/^# \{0,1\}//'
@@ -76,7 +76,12 @@ verify:
 recompile: verify
 	$(PORT_BIN) build $(GAME_DIR) --backend $(BACKEND) --toolchain $(TOOLCHAIN) --output $(MODULES_DIR)
 
-run: verify
+# Our default game settings (the Lambda unlock), unless the user has their own.
+user-settings:
+	@mkdir -p $(USER_DIR)/GameSettings
+	@[ -f $(USER_DIR)/GameSettings/$(GAME_ID).ini ] || cp config/GameSettings/$(GAME_ID).ini $(USER_DIR)/GameSettings/
+
+run: verify user-settings
 	$(PORT_BIN) run $(GAME_DIR) --backend $(BACKEND) --toolchain $(TOOLCHAIN) --output $(MODULES_DIR) \
 		-- --user-dir $(USER_DIR) $(RUN_ARGS)
 

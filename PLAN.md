@@ -100,26 +100,25 @@ Engine notes to verify:
      run time), so find the state dynamically: read memory with the
      automation commands while the map shows Lambda locked, and compare
      with other systems' states.
-   - Found 2026-12-14 (addresses from one run on the galaxy map; heap
-     addresses may move): the galaxy has 10 systems, Alpha (open), Beta
-     to Kappa (locked by Geom cost: 10,000, 30,000, 50,000, 90,000,
-     145,000, 200,000, 300,000, 550,000), then Lambda ("To unlock
-     connect to DS Game", 7 planets). Their definitions are a heap table
-     of 0x20-byte records (at 0x9113FB7C that run): +0 cost, +4 planet
-     list, +8 type (6 Alpha to Theta, 0 Kappa, 2 Lambda and an 11th
-     hidden system of 10 planets), +C planet count, +10 name/text ID.
-     Writing 6 into Lambda's type changed nothing on the map, so the
-     unlock state is per profile.
-   - The live profile is a copy of `gwgsave.dat` in MEM1 (at 0x8027AB68
-     that run; the same bytes as the file apart from the header's first
-     two words and the play time at +0x58); MEM2 holds the buffer that
-     is written to NAND. The save's first two words are a pointer and a
-     check value that is not a plain CRC32, so change the live copy, not
-     the file. The Geom balance is not in header words +0x08 to +0x64.
-     Next: earn a known number of Geoms (or unlock Beta legitimately)
-     and diff memory to learn how an unlock is stored, then do the same
-     for Lambda. Use screenshots after each menu step: blind presses
-     drift (one run ended in the drone shop).
+   - **Done 2026-12-14.** The galaxy has 10 systems: Alpha (open),
+     Beta to Kappa (bought with Geoms: 10,000 to 550,000), Lambda (DS).
+     The save struct is static data at 0x8027AB70 (`gwgsave.dat` minus
+     its 8-byte header: a version word and a check value that is not a
+     plain CRC32). Its word at +0x68 (file 0x70, RAM 0x8027ABD8) is the DS
+     sync: the galaxy map's status update (0x80087240) matches Lambda by
+     its 64-bit name hash (0x679EC7E8 3C14C740 at system record +8) and
+     shows it locked while that word is 0. Setting it opens Lambda and it
+     plays (planet Roczeroth). `config/GameSettings/RGLE7D.ini` sets it
+     with a Dolphin [OnFrame] patch, installed by `make run`; the game
+     then saves it like a real sync.
+   - Also learned: profile slots are 0xB8 bytes from file 0x1398 (three);
+     slot +0x44 (file 0x13DC for slot 0) is the spendable Geoms, file 0x14
+     total Geoms, +0xA4 (file 0x143C) a halfword of locked-system bits
+     (bit n = system n; buying Beta cleared bit 1). Header 0x0C is total
+     score.
+   - A ModernGekko mod hook on 0x80087240 did not fire (the hooked chunk
+     is only diverted when entered through the dispatcher); Dolphin's
+     [OnFrame] patches run on the host every frame and need no hook.
    - Leaderboards go through DWC GameSpy (`gamestats`/`gamestats2` at
      `*.gs.nintendowifi.net`); hook the game's submit/fetch, not the
      protocol.

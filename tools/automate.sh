@@ -6,6 +6,7 @@
 #   tools/automate.sh <dir> shot <file.png>
 #   tools/automate.sh <dir> read <address> <size> <file>   (16 MiB at most)
 #   tools/automate.sh <dir> write <address> <hex bytes>
+#   tools/automate.sh <dir> save <file> | load <file>   (save states)
 #   tools/automate.sh <dir> stop
 #   tools/automate.sh <dir> status
 set -euo pipefail
@@ -26,6 +27,10 @@ case "$cmd" in
     printf 'command=read_memory\naddress=%s\nsize=%s\npath=%s\n' "$1" "$2" "$(realpath -m "$3")" > "$tmp" ;;
   write)
     printf 'command=write_memory\naddress=%s\ndata=%s\n' "$1" "$2" > "$tmp" ;;
+  save)
+    printf 'command=save_state\npath=%s\n' "$(realpath -m "$1")" > "$tmp" ;;
+  load)
+    printf 'command=load_state\npath=%s\n' "$(realpath -m "$1")" > "$tmp" ;;
   stop)
     printf 'command=stop\n' > "$tmp" ;;
   status)

@@ -84,6 +84,14 @@ to get the defaults again.
 | + / - | Start / Back | Esc / Tab |
 | D-pad | D-pad | I J K L |
 
+## Lambda without a DS
+
+Lambda opens when you sync with the DS game. `make run` (and
+`build-windows.ps1 run`) put `user/GameSettings/RGLE7D.ini` in place, which
+marks the sync as done, so Lambda is open on the galaxy map. To keep it
+locked, delete the line under `[OnFrame_Enabled]` in that file before the
+game saves (once saved, it stays unlocked in that save).
+
 ## Automated testing
 
 `moderngekko-run --automation-dir <dir>` takes input, screenshot and

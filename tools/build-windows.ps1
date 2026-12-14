@@ -89,6 +89,11 @@ switch ($Step) {
     }
     'run' {
         Test-Game
+        # Our default game settings (the Lambda unlock), unless the user has their own.
+        New-Item -ItemType Directory -Force "$UserDir/GameSettings" | Out-Null
+        if (-not (Test-Path "$UserDir/GameSettings/$GameId.ini")) {
+            Copy-Item "config/GameSettings/$GameId.ini" "$UserDir/GameSettings/"
+        }
         $extra = @('--user-dir', $UserDir)
         if ($RunArgs) { $extra += ($RunArgs -split ' ') }
         Invoke-Checked $PortBin (@('run', $GameDir, '--backend', $Backend, '--toolchain', 'msvc', '--output', $Modules, '--') + $extra)
