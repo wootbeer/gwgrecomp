@@ -20,6 +20,8 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--skip-intro <mode>` | `skip_intro` | `press` (default: any button skips the safety and logo screens), `auto` (skip without a press), `off` |
 | `--scheme <scheme>` | `scheme` | `twinstick` (default), `mouse` |
 | `--show-fps`, `--hide-fps` | `show_fps_in_title` | `true`, `false` |
+| `--hack <name>[=<value>]` (repeatable) | `hacks` | turn on a code from `user/Hacks/RGLE7D.txt` as well as those in `config.ini`, e.g. `--hack "Weapon Modifier=2"` |
+| `--no-hacks` | | none of the codes in `config.ini` |
 | `--set <key>=<value>` | any key | any `config.ini` setting, e.g. `--set sound=surround` |
 
 An unknown key or a bad value stops the program with an error message, so a

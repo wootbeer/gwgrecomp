@@ -6,11 +6,12 @@
 #   tools\build-windows.ps1 tools
 #   tools\build-windows.ps1 extract -Rom "C:\path\to\Geometry Wars - Galaxies (USA).rvz"
 #   tools\build-windows.ps1 run
+#   tools\build-windows.ps1 launch      (the launcher: settings, Hacks page, netplay)
 #
 # -Backend c|llvm (default c), -RunArgs "--graphics D3D12"
 param(
     [Parameter(Position = 0, Mandatory = $true)]
-    [ValidateSet('submodules', 'patches', 'tools', 'extract', 'verify', 'recompile', 'run')]
+    [ValidateSet('submodules', 'patches', 'tools', 'extract', 'verify', 'recompile', 'run', 'launch')]
     [string]$Step,
     [string]$Rom = '',
     [string]$Backend = 'c',
@@ -78,6 +79,18 @@ function Install-Patches {
     }
 }
 
+# Our default game settings (the Lambda unlock) and code list (the Hacks
+# page), unless the user has their own.
+function Install-UserSettings([string]$dir) {
+    New-Item -ItemType Directory -Force "$dir/GameSettings", "$dir/Hacks" | Out-Null
+    if (-not (Test-Path "$dir/GameSettings/$GameId.ini")) {
+        Copy-Item "config/GameSettings/$GameId.ini" "$dir/GameSettings/"
+    }
+    if (-not (Test-Path "$dir/Hacks/$GameId.txt")) {
+        Copy-Item "config/Hacks/$GameId.txt" "$dir/Hacks/"
+    }
+}
+
 function Test-Game {
     $dol = "$GameDir/sys/main.dol"
     if (-not (Test-Path $dol)) { throw "No game at $GameDir; run: tools\build-windows.ps1 extract -Rom <disc>" }
@@ -104,7 +117,7 @@ switch ($Step) {
             '-DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp',
             # The .exe and window icon (tools/make-icon.py makes icons/app.res).
             "-DMODERNGEKKO_APP_ICON_RES=$((Resolve-Path 'icons/app.res').Path -replace '\\', '/')")
-        Invoke-Checked cmake @('--build', $MgBuild, '--target', 'moderngekko-port', 'moderngekko-run', 'dolphin-tool')
+        Invoke-Checked cmake @('--build', $MgBuild, '--target', 'moderngekko-port', 'moderngekko-run', 'moderngekko-launcher', 'dolphin-tool')
     }
     'extract' {
         if (-not $Rom) { throw 'Pass -Rom <path to your disc image (ISO, RVZ, WBFS...)>' }
@@ -126,13 +139,22 @@ switch ($Step) {
     }
     'run' {
         Test-Game
-        # Our default game settings (the Lambda unlock), unless the user has their own.
-        New-Item -ItemType Directory -Force "$UserDir/GameSettings" | Out-Null
-        if (-not (Test-Path "$UserDir/GameSettings/$GameId.ini")) {
-            Copy-Item "config/GameSettings/$GameId.ini" "$UserDir/GameSettings/"
-        }
+        Install-UserSettings $UserDir
         $extra = @('--user-dir', $UserDir)
         if ($RunArgs) { $extra += ($RunArgs -split ' ') }
         Invoke-Checked $PortBin (@('run', $GameDir, '--backend', $Backend, '--toolchain', 'msvc', '--output', $Modules, '--') + $extra)
+    }
+    'launch' {
+        # The launcher keeps its settings in user\ beside it (portable mode).
+        Test-Game
+        $launcherUser = "$MgBuild/user"
+        Install-UserSettings $launcherUser
+        if (-not (Test-Path "$launcherUser/default-game.txt")) {
+            Set-Content "$launcherUser/default-game.txt" (Resolve-Path $GameDir).Path
+        }
+        $module = Get-ChildItem "$Modules/$GameId/*/g${GameId}_recomp.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $module) { throw 'No module yet; run: tools\build-windows.ps1 recompile' }
+        $env:STATICRECOMP_MODULE = $module.FullName
+        Invoke-Checked "$MgBuild/ModernGekko.exe" @()
     }
 }

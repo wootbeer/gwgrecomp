@@ -1,0 +1,931 @@
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index aa3cce0..ed4b5e5 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -3,10 +3,12 @@
+ #include "moderngekko/game.hpp"
+ #include "moderngekko/module_abi.h"
+ 
++#include <cstdint>
+ #include <filesystem>
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace moderngekko
+@@ -82,6 +84,9 @@ struct RuntimeConfig
+   // Geometry Wars: Galaxies (RGLE7D): skip the safety and logo screens at
+   // boot. "press" (any button skips them), "auto" or "off".
+   std::string intro_skip = "off";
++  // Gecko codes to run every frame, values filled in: each code is its list
++  // of 32-bit word pairs (frontend_config.cpp reads them from Hacks/<id>.txt).
++  std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> gecko_codes;
+   std::optional<std::string> window_title;
+   // Boot straight into a savestate instead of from the title screen.
+   std::optional<std::filesystem::path> load_state_path;
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 51c74df..a355227 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -339,19 +339,217 @@ void Frame(const Core::CPUThreadGuard& guard)
+   }
+ }
+ 
+-void Install(const std::string& disc_id, const std::string& mode)
++// Returns whether the intro skip runs (Frame is then called every frame).
++bool Install(const std::string& disc_id, const std::string& mode)
+ {
+   g_state = {};
+   if (disc_id != "RGLE7D" || mode == "off" || mode.empty())
+-  {
+-    PatchEngine::SetFrameHook(nullptr);
+-    return;
+-  }
++    return false;
+   g_state.mode = mode == "auto" ? Mode::Auto : Mode::Press;
+-  PatchEngine::SetFrameHook(Frame);
++  return true;
+ }
+ }  // namespace introskip
+ 
++// Gecko codes, run natively once a frame (where the Wii's code handler would
++// run them). Dolphin's own Gecko support injects the PowerPC code handler,
++// which a recompiled game never executes, so the common code types are done
++// here: RAM writes (00-08), conditionals (20-2E), base address and pointer
++// (40-4E), endif (E2) and terminator (E0). Others are refused when the codes
++// are read (frontend_config.cpp), so they never reach this.
++namespace gecko
++{
++using Code = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
++std::vector<Code> g_codes;
++
++bool Ram(const Core::CPUThreadGuard& guard, u32 address, u32 size)
++{
++  return PowerPC::MMU::HostIsRAMAddress(guard, address) &&
++         PowerPC::MMU::HostIsRAMAddress(guard, address + size - 1);
++}
++
++void Write(const Core::CPUThreadGuard& guard, u32 address, u32 value, u32 size)
++{
++  if (!Ram(guard, address, size))
++    return;
++  if (size == 1)
++    PowerPC::MMU::HostWrite<u8>(guard, static_cast<u8>(value), address);
++  else if (size == 2)
++    PowerPC::MMU::HostWrite<u16>(guard, static_cast<u16>(value), address);
++  else
++    PowerPC::MMU::HostWrite<u32>(guard, value, address);
++}
++
++u32 Read(const Core::CPUThreadGuard& guard, u32 address, u32 size)
++{
++  if (!Ram(guard, address, size))
++    return 0;
++  if (size == 2)
++    return PowerPC::MMU::HostRead<u16>(guard, address);
++  return PowerPC::MMU::HostRead<u32>(guard, address);
++}
++
++void Run(const Core::CPUThreadGuard& guard, const Code& code)
++{
++  u32 ba = 0x80000000, po = 0x80000000;
++  std::vector<bool> conditions;  // one per open "if"; code runs while all are true
++  const auto active = [&] {
++    return std::find(conditions.begin(), conditions.end(), false) == conditions.end();
++  };
++  for (std::size_t i = 0; i < code.size(); ++i)
++  {
++    const u32 w0 = code[i].first, w1 = code[i].second;
++    const u8 first = static_cast<u8>(w0 >> 24);
++    if (first == 0xE0)  // full terminator
++    {
++      conditions.clear();
++      if (w1 >> 16)
++        ba = w1 & 0xFFFF0000;
++      if (w1 & 0xFFFF)
++        po = w1 << 16;
++      continue;
++    }
++    if (first == 0xE2)  // endif (and else)
++    {
++      const u32 count = w0 & 0xFF;
++      for (u32 n = 0; n < count && !conditions.empty(); ++n)
++        conditions.pop_back();
++      if ((w0 >> 20) & 1 && !conditions.empty())
++        conditions.back() = !conditions.back();
++      if (w1 >> 16)
++        ba = w1 & 0xFFFF0000;
++      if (w1 & 0xFFFF)
++        po = w1 << 16;
++      continue;
++    }
++    if (first == 0xF0)
++      return;
++    const u8 type = first & 0xEE;
++    const u32 base = (first & 0x10) ? po : ba;
++    u32 address = base + (w0 & 0x01FFFFFF);
++    if (type >= 0x20 && type <= 0x2E)  // if: 32-bit (20-26) or masked 16-bit (28-2E)
++    {
++      if (address & 1)  // also ends the previous if
++      {
++        if (!conditions.empty())
++          conditions.pop_back();
++        address &= ~1u;
++      }
++      bool result = false;
++      if (active())
++      {
++        u32 value, wanted;
++        if (type < 0x28)
++        {
++          value = Read(guard, address, 4);
++          wanted = w1;
++        }
++        else
++        {
++          value = Read(guard, address, 2) & ~(w1 >> 16) & 0xFFFF;
++          wanted = w1 & 0xFFFF;
++        }
++        switch (type & 0x06)
++        {
++        case 0x0: result = value == wanted; break;
++        case 0x2: result = value != wanted; break;
++        case 0x4: result = value > wanted; break;
++        default: result = value < wanted; break;
++        }
++      }
++      conditions.push_back(result);
++      continue;
++    }
++    const bool run = active();
++    if (type == 0x06)  // string write: w1 bytes from the following lines
++    {
++      const std::size_t lines = (w1 + 7) / 8;
++      if (run)
++      {
++        for (u32 n = 0; n < w1 && i + 1 + n / 8 < code.size(); ++n)
++        {
++          const auto& line = code[i + 1 + n / 8];
++          const u32 word = (n % 8) < 4 ? line.first : line.second;
++          Write(guard, address + n, (word >> (24 - 8 * (n % 4))) & 0xFF, 1);
++        }
++      }
++      i += lines;
++      continue;
++    }
++    if (type == 0x08)  // serial write
++    {
++      if (i + 1 >= code.size())
++        return;
++      const u32 w2 = code[i + 1].first, w3 = code[i + 1].second;
++      ++i;
++      if (!run)
++        continue;
++      const u32 size = 1u << ((w2 >> 28) & 3);
++      const u32 count = ((w2 >> 16) & 0xFFF) + 1;
++      u32 value = w1;
++      for (u32 n = 0; n < count; ++n)
++      {
++        Write(guard, address, value, size);
++        address += w2 & 0xFFFF;
++        value += w3;
++      }
++      continue;
++    }
++    if (!run)
++      continue;
++    switch (type)
++    {
++    case 0x00:  // 8-bit write, repeated
++      for (u32 n = 0; n <= (w1 >> 16); ++n)
++        Write(guard, address + n, w1 & 0xFF, 1);
++      break;
++    case 0x02:  // 16-bit write, repeated
++      for (u32 n = 0; n <= (w1 >> 16); ++n)
++        Write(guard, address + n * 2, w1 & 0xFFFF, 2);
++      break;
++    case 0x04:  // 32-bit write
++      Write(guard, address, w1, 4);
++      break;
++    case 0x40: case 0x42: case 0x44: case 0x48: case 0x4A: case 0x4C:
++    {
++      // 4xTYZ0NN XXXXXXXX. 40/48 load ba/po from [address], 42/4A set it to
++      // address, 44/4C store it at address. T=1: add to ba/po instead of
++      // replacing it. Y=1: address is relative to ba (po for the 5x forms).
++      // (Z, the Gecko registers, is refused when the codes are read.)
++      u32& target = type >= 0x48 ? po : ba;
++      const bool add = ((w0 >> 20) & 0xF) == 1;
++      const u32 where = ((w0 >> 16) & 0xF) == 1 ? base + w1 : w1;
++      if ((type & 0x06) == 0x00)
++      {
++        const u32 value = Read(guard, where, 4);
++        target = add ? target + value : value;
++      }
++      else if ((type & 0x06) == 0x02)
++        target = add ? target + where : where;
++      else
++        Write(guard, where, target, 4);
++      break;
++    }
++    default:
++      return;  // not a type we run (refused when read)
++    }
++  }
++}
++
++void Frame(const Core::CPUThreadGuard& guard)
++{
++  for (const Code& code : g_codes)
++    Run(guard, code);
++}
++}  // namespace gecko
++
++bool g_intro_skip = false;
++void FrameHook(const Core::CPUThreadGuard& guard)
++{
++  if (g_intro_skip)
++    introskip::Frame(guard);
++  gecko::Frame(guard);
++}
++
+ std::filesystem::path NormalizeScreenshotPath(const std::filesystem::path& path)
+ {
+   if (!path.has_extension())
+@@ -943,7 +1141,9 @@ RuntimeRunResult Runtime::Run() {
+                          "Dolphin could not boot sys/main.dol"}};
+   }
+   m_impl->booted = true;
+-  introskip::Install(m_impl->metadata.disc_id, m_impl->config.intro_skip);
++  g_intro_skip = introskip::Install(m_impl->metadata.disc_id, m_impl->config.intro_skip);
++  gecko::g_codes = m_impl->config.gecko_codes;
++  PatchEngine::SetFrameHook(g_intro_skip || !gecko::g_codes.empty() ? FrameHook : nullptr);
+   m_impl->present_hook =
+       GetVideoEvents().after_present_event.Register([this](const PresentInfo &info) {
+         m_impl->automation_state.frame_count.store(info.frame_count,
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index ee5717e..49742c6 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -3,7 +3,9 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <charconv>
++#include <cstdio>
+ #include <fstream>
++#include <sstream>
+ #include <string_view>
+ 
+ namespace fs = std::filesystem;
+@@ -255,6 +257,8 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+         { error = "aspect must be 16:9, 4:3 or stretch"; return false; }
+       config.aspect = value;
+     }
++    else if (key == "hacks")
++      config.hacks = FormatHackSelection(ParseHackSelection(raw_value));
+     else if (key == "skip_intro") {
+       if (value != "press" && value != "auto" && value != "off")
+         { error = "skip_intro must be press, auto or off"; return false; }
+@@ -424,6 +428,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << (config.aspect != "16:9" ? "aspect=" + config.aspect + "\n" : std::string())
+        << (config.skip_intro != "press" ? "skip_intro=" + config.skip_intro + "\n" : std::string())
+        << (config.sound != "stereo" ? "[Audio]\nsound=" + config.sound + "\n" : std::string())
++       << (!config.hacks.empty() ? "[Hacks]\nhacks=" + config.hacks + "\n" : std::string())
+        << "[Input]\n";
+   for (std::size_t i = 0; i < config.controllers.size() && i < 4; ++i) {
+     if (config.controllers[i].find_first_of("\r\n") != std::string::npos) {
+@@ -722,4 +727,243 @@ bool EnsureControllerConfig(const fs::path &user_directory,
+   return EnsureControllerConfig(
+       user_directory, std::span<const std::string>(&value, 1), message);
+ }
++
++std::filesystem::path ChooseUserDirectory(const std::filesystem::path &executable_directory,
++                                          const std::filesystem::path &profile_directory,
++                                          bool force_portable) {
++  std::error_code ec;
++  const std::filesystem::path marker = executable_directory / "portable.txt";
++  const std::filesystem::path portable = executable_directory / "user";
++  if (force_portable || std::filesystem::exists(marker, ec)) {
++    if (force_portable && !std::filesystem::exists(marker, ec))
++      std::ofstream{marker};
++    return portable;
++  }
++  if (std::filesystem::exists(profile_directory / "config.ini", ec))
++    return profile_directory;
++  std::ofstream created(marker);
++  if (created) {
++    created << "This file keeps settings and saves in the user folder here.\n"
++               "Delete it to keep them in your profile folder instead.\n";
++    return portable;
++  }
++  return profile_directory;
++}
++
++std::filesystem::path HacksFile(const std::filesystem::path &user_directory,
++                                const std::string &game_id) {
++  return user_directory / "Hacks" / (game_id + ".txt");
++}
++
++namespace {
++bool IsHex(char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; }
++
++// "XXXXXXXX YYYYYYYY", where some digits may be placeholders.
++bool IsCodeLine(const std::string &line) {
++  if (line.size() != 17 || line[8] != ' ')
++    return false;
++  for (std::size_t i = 0; i < 17; ++i) {
++    if (i == 8)
++      continue;
++    const unsigned char c = static_cast<unsigned char>(line[i]);
++    if (!std::isalnum(c))
++      return false;
++  }
++  return true;
++}
++
++std::string Placeholders(const std::string &line) {
++  std::string found;
++  for (char c : line)
++    if (c != ' ' && !IsHex(c))
++      found += c;
++  return found;
++}
++
++// Code types the native engine runs (dolphin_runtime.cpp, namespace gecko).
++std::string Unsupported(const std::vector<std::string> &lines) {
++  for (std::size_t i = 0; i < lines.size(); ++i) {
++    const std::string &line = lines[i];
++    if (!IsHex(line[0]) || !IsHex(line[1]))
++      return {};
++    const unsigned first = static_cast<unsigned>(std::stoul(line.substr(0, 2), nullptr, 16));
++    const unsigned type = first & 0xEE;
++    if (first == 0xE0 || first == 0xE2 || first == 0xF0)
++      continue;
++    if (type <= 0x04 || (type >= 0x20 && type <= 0x2E))
++      continue;
++    if (type == 0x06) { // string write: skip its data lines
++      const unsigned long bytes = std::stoul(line.substr(9, 8), nullptr, 16);
++      i += (bytes + 7) / 8;
++      continue;
++    }
++    if (type == 0x08) { ++i; continue; }
++    if (type == 0x40 || type == 0x42 || type == 0x44 || type == 0x48 ||
++        type == 0x4A || type == 0x4C) {
++      if (line[4] != '0') // Z: Gecko registers
++        return "uses Gecko registers";
++      continue;
++    }
++    if (first == 0xC0 || first == 0xC2 || (first & 0xFE) == 0xC2 || first == 0xD0 || first == 0xD2)
++      return "runs PowerPC code (not possible in a recompiled game)";
++    char hex[3];
++    std::snprintf(hex, sizeof(hex), "%02X", first);
++    return std::string("uses code type ") + hex + ", which isn't supported";
++  }
++  return {};
++}
++
++std::string NameKey(std::string name) {
++  name = Trim(name);
++  const std::size_t bracket = name.rfind(" [");
++  if (bracket != std::string::npos && name.back() == ']')
++    name = Trim(name.substr(0, bracket));
++  return Lower(name);
++}
++} // namespace
++
++std::vector<HackDefinition> LoadHacks(const std::filesystem::path &path,
++                                      std::string *error) {
++  std::vector<HackDefinition> hacks;
++  std::ifstream file(path);
++  if (!file) {
++    if (error)
++      *error = "can't open " + path.string();
++    return hacks;
++  }
++  std::vector<std::string> lines;
++  for (std::string line; std::getline(file, line);) {
++    if (!line.empty() && line.back() == '\r')
++      line.pop_back();
++    lines.push_back(Trim(line));
++  }
++  // Skip the game id and title (the first block).
++  std::size_t i = 0;
++  while (i < lines.size() && !lines[i].empty())
++    ++i;
++  while (i < lines.size()) {
++    while (i < lines.size() && lines[i].empty())
++      ++i;
++    if (i >= lines.size())
++      break;
++    HackDefinition hack;
++    std::string title = lines[i++];
++    const std::size_t bracket = title.rfind(" [");
++    if (bracket != std::string::npos && title.back() == ']') {
++      hack.author = title.substr(bracket + 2, title.size() - bracket - 3);
++      title = Trim(title.substr(0, bracket));
++    }
++    hack.name = title;
++    for (; i < lines.size() && !lines[i].empty(); ++i) {
++      if (hack.notes.empty() && IsCodeLine(lines[i])) {
++        std::string line = lines[i];
++        for (char &c : line)
++          c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
++        hack.lines.push_back(line);
++      } else {
++        hack.notes.push_back(lines[i]);
++        const std::size_t equals = lines[i].find('=');
++        if (equals != std::string::npos) {
++          const std::string value = Trim(lines[i].substr(0, equals));
++          if (!value.empty() && std::all_of(value.begin(), value.end(), IsHex))
++            hack.options.emplace_back(value, Trim(lines[i].substr(equals + 1)));
++        }
++      }
++    }
++    if (hack.lines.empty())
++      continue;
++    for (const std::string &line : hack.lines)
++      if (!Placeholders(line).empty())
++        hack.takes_value = true;
++    if (!hack.takes_value)
++      hack.options.clear();
++    hack.unsupported = Unsupported(hack.lines);
++    hacks.push_back(std::move(hack));
++  }
++  return hacks;
++}
++
++std::vector<std::pair<std::string, std::string>>
++ParseHackSelection(const std::string &text) {
++  std::vector<std::pair<std::string, std::string>> selection;
++  std::stringstream stream(text);
++  for (std::string item; std::getline(stream, item, ',');) {
++    item = Trim(item);
++    if (item.empty())
++      continue;
++    const std::size_t equals = item.find('=');
++    if (equals == std::string::npos)
++      selection.emplace_back(item, "");
++    else
++      selection.emplace_back(Trim(item.substr(0, equals)), Trim(item.substr(equals + 1)));
++  }
++  return selection;
++}
++
++std::string
++FormatHackSelection(const std::vector<std::pair<std::string, std::string>> &selection) {
++  std::string text;
++  for (const auto &[name, value] : selection) {
++    if (!text.empty())
++      text += ", ";
++    text += name;
++    if (!value.empty())
++      text += "=" + value;
++  }
++  return text;
++}
++
++bool BuildHackCodes(
++    const std::vector<HackDefinition> &hacks, const std::string &selection,
++    std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> *codes,
++    std::string *error) {
++  codes->clear();
++  for (const auto &[name, raw_value] : ParseHackSelection(selection)) {
++    const auto hack = std::find_if(hacks.begin(), hacks.end(), [&](const HackDefinition &h) {
++      return NameKey(h.name) == NameKey(name);
++    });
++    if (hack == hacks.end()) {
++      *error = "no hack named '" + name + "'";
++      return false;
++    }
++    if (!hack->unsupported.empty()) {
++      *error = "hack '" + hack->name + "' " + hack->unsupported;
++      return false;
++    }
++    std::string value = raw_value;
++    if (hack->takes_value) {
++      if (value.empty() && !hack->options.empty())
++        value = hack->options.front().first;
++      if (value.empty() || !std::all_of(value.begin(), value.end(), IsHex)) {
++        *error = "hack '" + hack->name + "' needs a value in hex, e.g. '" + hack->name + "=1'";
++        return false;
++      }
++    }
++    std::vector<std::pair<std::uint32_t, std::uint32_t>> code;
++    for (std::string line : hack->lines) {
++      // Fill each run of placeholders with the value, right-aligned and
++      // zero-padded to the run's width.
++      for (std::size_t p = 0; p < line.size();) {
++        if (line[p] == ' ' || IsHex(line[p])) { ++p; continue; }
++        std::size_t end = p;
++        while (end < line.size() && line[end] != ' ' && !IsHex(line[end]))
++          ++end;
++        const std::size_t width = end - p;
++        std::string digits = Lower(value);
++        digits.erase(0, std::min(digits.find_first_not_of('0'), digits.size() - 1));
++        if (digits.size() > width) {
++          *error = "hack '" + hack->name + "': value " + value + " is too big";
++          return false;
++        }
++        digits.insert(0, width - digits.size(), '0');
++        line.replace(p, width, digits);
++        p = end;
++      }
++      code.emplace_back(static_cast<std::uint32_t>(std::stoul(line.substr(0, 8), nullptr, 16)),
++                        static_cast<std::uint32_t>(std::stoul(line.substr(9, 8), nullptr, 16)));
++    }
++    codes->push_back(std::move(code));
++  }
++  return true;
++}
+ } // namespace moderngekko::frontend
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index 297bddb..73048cd 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -38,6 +38,9 @@ struct ConfigResult {
+   // The safety and logo screens at boot: "press" (any button skips them),
+   // "auto" (skipped without a press) or "off".
+   std::string skip_intro = "press";
++  // Enabled hacks, by name, with a value for codes that take one:
++  // "Infinite Lives, Weapon Modifier=3".
++  std::string hacks;
+   bool show_fps_in_title = true;
+   bool fullscreen = false;
+   std::string netplay_nickname = "Player";
+@@ -88,4 +91,43 @@ void SetControlScheme(std::string_view scheme);
+ // differs): it is removed, so the Ensure functions write a new one.
+ void DiscardProfileForOtherScheme(const std::filesystem::path &user_directory);
+ #endif
++// A Gecko code from Hacks/<game id>.txt (the GameHacking.org / USB loader
++// .txt format: game id, title, then one block per code: "Name [author]",
++// code lines, note lines; blocks separated by blank lines). Code lines may
++// hold a placeholder (X...) filled with the chosen value; note lines of the
++// form "<hex> = <label>" are the values offered.
++struct HackDefinition {
++  std::string name;
++  std::string author;
++  std::vector<std::string> lines;
++  std::vector<std::string> notes;
++  std::vector<std::pair<std::string, std::string>> options; // value, label
++  bool takes_value = false;
++  std::string unsupported; // why the engine can't run it, if it can't
++};
++
++// Portable mode: <program folder>/user when portable.txt is there (or with
++// force_portable); a new install writes portable.txt and starts that way.
++// The profile folder is kept when it already has a config.ini, or when the
++// program's folder can't be written to.
++std::filesystem::path ChooseUserDirectory(const std::filesystem::path &executable_directory,
++                                          const std::filesystem::path &profile_directory,
++                                          bool force_portable);
++
++std::filesystem::path HacksFile(const std::filesystem::path &user_directory,
++                                const std::string &game_id);
++std::vector<HackDefinition> LoadHacks(const std::filesystem::path &path,
++                                      std::string *error = nullptr);
++// "Name=value, Name" <-> {name, value}; names matched without case.
++std::vector<std::pair<std::string, std::string>>
++ParseHackSelection(const std::string &text);
++std::string
++FormatHackSelection(const std::vector<std::pair<std::string, std::string>> &selection);
++// The enabled codes as word pairs, values filled in; false with *error when a
++// selected hack is unknown, unsupported or lacks a valid value.
++bool BuildHackCodes(
++    const std::vector<HackDefinition> &hacks, const std::string &selection,
++    std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> *codes,
++    std::string *error);
++
+ } // namespace moderngekko::frontend
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index 7699c3d..9e36234 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cctype>
+ #include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -514,8 +515,9 @@ int main(int argc, char** argv)
+       extract_only = argv[++i];
+   }
+ 
+-  const fs::path user_directory = DefaultUserDirectory();
+   const fs::path release_directory = ExecutableDirectory(argv[0]);
++  const fs::path user_directory = moderngekko::frontend::ChooseUserDirectory(
++      release_directory, DefaultUserDirectory(), false);
+   if (extract_only)
+   {
+     ExtractionState extraction;
+@@ -595,6 +597,14 @@ int main(int argc, char** argv)
+   const auto& graphics_backends =
+       moderngekko::frontend::SupportedGraphicsBackends();
+   bool show_fps_in_title = config.show_fps_in_title;
++  // Hacks page: Gecko codes from <user>/Hacks/<game id>.txt, toggled into
++  // config.ini's hacks= (read by the runner when Play starts a game).
++  bool hacks_page = false;
++  std::string hacks_game;
++  std::vector<moderngekko::frontend::HackDefinition> hacks;
++  std::string hacks_error;
++  std::string hacks_save_error;
++  std::vector<std::array<char, 9>> hack_values;
+   bool fullscreen = config.fullscreen;
+   std::array<char, 31> netplay_nickname{};
+   std::array<char, 256> netplay_address{};
+@@ -688,9 +698,16 @@ int main(int argc, char** argv)
+     }
+     if (controller_index < 0)
+     {
++#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++      // The runner's generated profiles have keyboard and mouse bindings, so
++      // no gamepad is needed (one plugged in later is picked up by them).
++      controller_status = "Keyboard and mouse";
++      return true;
++#else
+       std::lock_guard lock(dialog.mutex);
+       dialog.error = "Connect an SDL-compatible controller before playing";
+       return false;
++#endif
+     }
+     return select_controller(controller_index);
+   };
+@@ -782,6 +799,128 @@ int main(int argc, char** argv)
+     ImGui::TextUnformatted(MODERNGEKKO_FRONTEND_NAME);
+     ImGui::Separator();
+ 
++    if (hacks_page)
++    {
++      namespace fe = moderngekko::frontend;
++      const std::string game_id = current_metadata ? current_metadata.metadata->disc_id : "";
++      const fs::path hacks_file = fe::HacksFile(user_directory, game_id);
++      if (hacks_game != game_id)
++      {
++        hacks_game = game_id;
++        hacks_error.clear();
++        hacks = fe::LoadHacks(hacks_file, &hacks_error);
++        hack_values.assign(hacks.size(), {});
++      }
++      auto selection = fe::ParseHackSelection(config.hacks);
++      const auto key = [](std::string text) {
++        for (char& c : text)
++          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++        return text;
++      };
++      const auto selected = [&](const std::string& name) {
++        return std::find_if(selection.begin(), selection.end(),
++                            [&](const auto& item) { return key(item.first) == key(name); });
++      };
++      bool changed = false;
++
++      ImGui::TextUnformatted("Hacks");
++      ImGui::TextWrapped("Gecko codes, applied when the game starts. For netplay, every "
++                         "player needs the same hacks.");
++      ImGui::Spacing();
++      if (!hacks_error.empty() || hacks.empty())
++      {
++        ImGui::TextWrapped("No codes found. Put a code list (the .txt from GameHacking.org) "
++                           "at:\n%s", fe::PathText(hacks_file).c_str());
++      }
++      for (std::size_t i = 0; i < hacks.size(); ++i)
++      {
++        const auto& hack = hacks[i];
++        ImGui::PushID(static_cast<int>(i));
++        auto item = selected(hack.name);
++        bool enabled = item != selection.end();
++        ImGui::BeginDisabled(!hack.unsupported.empty());
++        if (ImGui::Checkbox(hack.name.c_str(), &enabled))
++        {
++          if (enabled)
++            selection.emplace_back(hack.name,
++                                   hack.options.empty() ? std::string() : hack.options.front().first);
++          else
++            selection.erase(item);
++          changed = true;
++          item = selected(hack.name);
++        }
++        ImGui::EndDisabled();
++        if (!hack.author.empty())
++        {
++          ImGui::SameLine();
++          ImGui::TextDisabled("by %s", hack.author.c_str());
++        }
++        ImGui::Indent();
++        if (!hack.unsupported.empty())
++          ImGui::TextDisabled("Can't be used: %s", hack.unsupported.c_str());
++        else if (hack.takes_value && !hack.options.empty())
++        {
++          const std::string current = item != selection.end() ? item->second : hack.options.front().first;
++          std::string preview = current;
++          for (const auto& [value, label] : hack.options)
++            if (key(value) == key(current))
++              preview = value + " - " + label;
++          ImGui::BeginDisabled(item == selection.end());
++          ImGui::SetNextItemWidth(320 * scale);
++          if (ImGui::BeginCombo("##value", preview.c_str()))
++          {
++            for (const auto& [value, label] : hack.options)
++            {
++              const std::string text = value + " - " + label;
++              if (ImGui::Selectable(text.c_str(), key(value) == key(current)) &&
++                  item != selection.end())
++              {
++                item->second = value;
++                changed = true;
++              }
++            }
++            ImGui::EndCombo();
++          }
++          ImGui::EndDisabled();
++        }
++        else if (hack.takes_value)
++        {
++          auto& buffer = hack_values[i];
++          if (item != selection.end() && buffer[0] == 0)
++            std::snprintf(buffer.data(), buffer.size(), "%s", item->second.c_str());
++          ImGui::BeginDisabled(item == selection.end());
++          ImGui::SetNextItemWidth(120 * scale);
++          if (ImGui::InputText("Value (hex)", buffer.data(), buffer.size(),
++                               ImGuiInputTextFlags_CharsHexadecimal) &&
++              item != selection.end())
++          {
++            item->second = buffer.data();
++            changed = true;
++          }
++          ImGui::EndDisabled();
++        }
++        if (hack.options.empty())
++          for (const std::string& note : hack.notes)
++            ImGui::TextDisabled("%s", note.c_str());
++        ImGui::Unindent();
++        ImGui::Spacing();
++        ImGui::PopID();
++      }
++      if (changed)
++      {
++        config.hacks = fe::FormatHackSelection(selection);
++        hacks_save_error.clear();
++        if (!fe::SaveConfig(user_directory, config, &hacks_save_error) && hacks_save_error.empty())
++          hacks_save_error = "Couldn't save config.ini";
++      }
++      if (!hacks_save_error.empty())
++        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", hacks_save_error.c_str());
++      ImGui::Spacing();
++      if (ImGui::Button("Back", ImVec2(180 * scale, 42 * scale)))
++        hacks_page = false;
++    }
++    else
++    {
+     if (current_metadata)
+     {
+       ImGui::Text("Ready: %s [%s]", current_metadata.metadata->game_name.c_str(),
+@@ -829,6 +968,9 @@ int main(int argc, char** argv)
+         }
+       }
+       ImGui::SameLine();
++      if (ImGui::Button("Hacks", ImVec2(120 * scale, 42 * scale)))
++        hacks_page = true;
++      ImGui::SameLine();
+       if (ImGui::Button("Host Netplay", ImVec2(180 * scale, 42 * scale)))
+       {
+         if (ensure_controller())
+@@ -1090,6 +1232,7 @@ int main(int argc, char** argv)
+     ImGui::Spacing();
+     ImGui::Separator();
+     ImGui::TextWrapped("Controller: %s", controller_status.c_str());
++    }  // main page
+     ImGui::End();
+ 
+     ImGui::Render();
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 54532d4..3818b57 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -59,6 +59,7 @@ void Usage() {
+                "       [--aspect <16:9|4:3|stretch>] [--sound <stereo|surround|prologic>]\n"
+                "       [--skip-intro <press|auto|off>] [--scheme <twinstick|mouse>]\n"
+                "       [--show-fps | --hide-fps] [--set <key>=<value>]...\n"
++               "       [--hack <name>[=<value>]]... [--no-hacks]\n"
+                "       [--portable]\n"
+                "       With no --game, boots the path in "
+                "<user-dir>/default-game.txt.\n";
+@@ -117,24 +118,8 @@ std::filesystem::path DefaultUserDirectory() {
+ std::filesystem::path
+ ChooseUserDirectory(const std::filesystem::path &executable_directory,
+                     bool force_portable) {
+-  std::error_code ec;
+-  const std::filesystem::path marker = executable_directory / "portable.txt";
+-  const std::filesystem::path portable = executable_directory / "user";
+-  if (force_portable || std::filesystem::exists(marker, ec)) {
+-    if (force_portable && !std::filesystem::exists(marker, ec))
+-      std::ofstream{marker};
+-    return portable;
+-  }
+-  const std::filesystem::path profile = DefaultUserDirectory();
+-  if (std::filesystem::exists(profile / "config.ini", ec))
+-    return profile;
+-  std::ofstream created(marker);
+-  if (created) {
+-    created << "This file keeps settings and saves in the user folder here.\n"
+-               "Delete it to keep them in your profile folder instead.\n";
+-    return portable;
+-  }
+-  return profile;
++  return moderngekko::frontend::ChooseUserDirectory(
++      executable_directory, DefaultUserDirectory(), force_portable);
+ }
+ 
+ std::string LibrarySuffix() {
+@@ -176,6 +161,8 @@ int RunMain(int argc, char **argv) {
+   bool force_portable = false;
+   // config.ini settings given on the command line, for this run only.
+   std::vector<std::pair<std::string, std::string>> overrides;
++  std::vector<std::string> extra_hacks; // --hack, added to config.ini's hacks=
++  bool no_hacks = false;
+ #ifdef MODERNGEKKO_DEFAULT_WINDOW_TITLE
+   config.window_title = MODERNGEKKO_DEFAULT_WINDOW_TITLE;
+ #endif
+@@ -215,6 +202,10 @@ int RunMain(int argc, char **argv) {
+       overrides.emplace_back("aspect", value("--aspect"));
+     else if (arg == "--sound")
+       overrides.emplace_back("sound", value("--sound"));
++    else if (arg == "--hack")
++      extra_hacks.push_back(value("--hack"));
++    else if (arg == "--no-hacks")
++      no_hacks = true;
+     else if (arg == "--skip-intro")
+       overrides.emplace_back("skip_intro", value("--skip-intro"));
+     else if (arg == "--scheme")
+@@ -408,6 +399,27 @@ int RunMain(int argc, char **argv) {
+   }
+ #endif
+ 
++  // Hacks: Gecko codes from <user>/Hacks/<game id>.txt, the ones named in
++  // config.ini's hacks= plus --hack, none with --no-hacks.
++  {
++    std::string selection = no_hacks ? std::string() : frontend_config.hacks;
++    for (const std::string &hack : extra_hacks)
++      selection += (selection.empty() ? "" : ", ") + hack;
++    if (!selection.empty()) {
++      const auto hacks_file = moderngekko::frontend::HacksFile(
++          config.user_directory, inspected.metadata->disc_id);
++      std::string hacks_error;
++      const auto hacks = moderngekko::frontend::LoadHacks(hacks_file, &hacks_error);
++      if (!hacks_error.empty() ||
++          !moderngekko::frontend::BuildHackCodes(hacks, selection,
++                                                 &config.gecko_codes, &hacks_error)) {
++        std::cerr << "hacks: " << hacks_error << '\n';
++        return 2;
++      }
++      std::cout << "hacks: " << selection << '\n';
++    }
++  }
++
+   // Compatibility discovery belongs to the runner, never the runtime library.
+   if (module_path.empty()) {
+     if (const char *env = std::getenv("STATICRECOMP_MODULE"))
+diff --git a/tools/netplay_compatibility.cpp b/tools/netplay_compatibility.cpp
+index 54e1640..2d124cc 100644
+--- a/tools/netplay_compatibility.cpp
++++ b/tools/netplay_compatibility.cpp
+@@ -7,6 +7,7 @@
+ #include "moderngekko/module_loader.hpp"
+ 
+ #include <array>
++#include <cstdio>
+ #include <cstdint>
+ #include <fstream>
+ #include <memory>
+@@ -75,6 +76,22 @@ std::string ModsFingerprint(const RuntimeConfig &config) {
+   return Common::SHA1::DigestToString(context->Finish());
+ }
+ 
++// Hacks change the game, so players must run the same ones.
++std::string HacksFingerprint(const RuntimeConfig &config) {
++  std::string text = "hacks";
++  char word[10];
++  for (const auto &code : config.gecko_codes) {
++    text += ';';
++    for (const auto &[first, second] : code) {
++      std::snprintf(word, sizeof(word), "%08X", first);
++      text += word;
++      std::snprintf(word, sizeof(word), "%08X", second);
++      text += word;
++    }
++  }
++  return text;
++}
++
+ std::string DescriptorFingerprint(const ModernGekkoModuleDesc &descriptor) {
+   auto context = Common::SHA1::CreateContext();
+   HashU32(*context, descriptor.abi_version);
+@@ -147,6 +164,6 @@ std::string CompatibilityFingerprint(const RuntimeConfig &config,
+          std::to_string(MODERNGEKKO_MODULE_ABI_VERSION) + "|" +
+          std::to_string(MODERNGEKKO_CPU_ABI_VERSION) + "|" +
+          std::to_string(sizeof(CPUState)) + "|" + module + "|" +
+-         ModsFingerprint(config);
++         ModsFingerprint(config) + "|" + HacksFingerprint(config);
+ }
+ } // namespace moderngekko::frontend

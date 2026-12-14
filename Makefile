@@ -4,6 +4,7 @@
 #   make extract ROM=<disc>       extract your disc (ISO, RVZ, WBFS...) into game/RGLE7D
 #   make recompile                recompile main.dol into a native module
 #   make run                      run the game
+#   make launch                   open the launcher (settings, Hacks page, netplay)
 #
 # BACKEND=c|llvm (default c), TOOLCHAIN=auto|gcc|clang, RUN_ARGS="--graphics Vulkan"
 
@@ -24,10 +25,10 @@ GAME_DIR     := game/$(GAME_ID)
 MODULES_DIR  := modules
 USER_DIR     ?= user
 
-.PHONY: help submodules patches tools extract verify recompile user-settings run clean-modules clean
+.PHONY: help submodules patches tools extract verify recompile user-settings run launch clean-modules clean
 
 help:
-	@sed -n '2,9p' Makefile | sed 's/^# \{0,1\}//'
+	@sed -n '2,10p' Makefile | sed 's/^# \{0,1\}//'
 
 submodules:
 	git submodule update --init --depth 1 $(MG_DIR)
@@ -47,7 +48,7 @@ tools: patches
 	cmake -S $(MG_DIR) -B $(MG_BUILD) -G Ninja -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
 		-DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON \
 		-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON -DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp
-	cmake --build $(MG_BUILD) --target moderngekko-port moderngekko-run dolphin-tool -j$(JOBS)
+	cmake --build $(MG_BUILD) --target moderngekko-port moderngekko-run moderngekko-launcher dolphin-tool -j$(JOBS)
 	@# The window icon (X11 reads icon.png beside the program).
 	cp icons/app.png $(MG_BUILD)/icon.png
 
@@ -75,14 +76,25 @@ verify:
 recompile: verify
 	$(PORT_BIN) build $(GAME_DIR) --backend $(BACKEND) --toolchain $(TOOLCHAIN) --output $(MODULES_DIR)
 
-# Our default game settings (the Lambda unlock), unless the user has their own.
+# Our default game settings (the Lambda unlock) and code list (the Hacks
+# page), unless the user has their own.
 user-settings:
-	@mkdir -p $(USER_DIR)/GameSettings
+	@mkdir -p $(USER_DIR)/GameSettings $(USER_DIR)/Hacks
 	@[ -f $(USER_DIR)/GameSettings/$(GAME_ID).ini ] || cp config/GameSettings/$(GAME_ID).ini $(USER_DIR)/GameSettings/
+	@[ -f $(USER_DIR)/Hacks/$(GAME_ID).txt ] || cp config/Hacks/$(GAME_ID).txt $(USER_DIR)/Hacks/
 
 run: verify user-settings
 	$(PORT_BIN) run $(GAME_DIR) --backend $(BACKEND) --toolchain $(TOOLCHAIN) --output $(MODULES_DIR) \
 		-- --user-dir $(USER_DIR) $(RUN_ARGS)
+
+# The launcher keeps its settings in user/ beside it (portable mode), so it
+# gets the game, the default settings and the recompiled module there.
+launch: verify user-settings
+	@$(MAKE) --no-print-directory user-settings USER_DIR=$(MG_BUILD)/user
+	@[ -f $(MG_BUILD)/user/default-game.txt ] || echo "$(abspath $(GAME_DIR))" > $(MG_BUILD)/user/default-game.txt
+	@module=$$(ls $(MODULES_DIR)/$(GAME_ID)/*/g$(GAME_ID)_recomp.so 2>/dev/null | head -1); \
+	 if [ -z "$$module" ]; then echo "error: no module yet; run make recompile" >&2; exit 1; fi; \
+	 STATICRECOMP_MODULE="$$(realpath $$module)" $(MG_BUILD)/ModernGekko
 
 clean-modules:
 	rm -rf $(MODULES_DIR)

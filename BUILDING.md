@@ -179,6 +179,32 @@ for one run. `make run` and `build-windows.ps1 run` use the repository's
 Every setting can also be given on the command line for one run, without
 changing `config.ini`; see [COMMAND_LINE.md](COMMAND_LINE.md).
 
+## Hacks
+
+`make launch` (or `build-windows.ps1 launch`) opens the launcher. Its
+**Hacks** page lists the Gecko codes in `user/Hacks/RGLE7D.txt` with a
+checkbox each, and a menu for codes that take a value (the Weapon
+Modifier's weapon). The choices are saved in `config.ini` as `hacks=` and
+apply from the next Play:
+
+```ini
+[Hacks]
+hacks=Infinite Lives, Weapon Modifier=2
+```
+
+The list starts with Corey64's codes from GameHacking.org: Infinite Lives,
+Infinite Bombs and Weapon Modifier. To add more, put them in
+`user/Hacks/RGLE7D.txt` (the `.txt` download from GameHacking.org has the
+right format: a title line such as `Name [author]`, the code lines, then
+any notes; `0 = label` notes become the value menu). Codes run natively
+every frame. RAM writes, conditionals and pointer codes work; codes that
+run PowerPC code (C0/C2) can't work in a recompiled game and are shown
+greyed out. In netplay every player needs the same hacks.
+
+The launcher keeps its own settings in `build/moderngekko/user` (beside
+the program). With no gamepad connected, Play starts with keyboard and
+mouse.
+
 ## Lambda without a DS
 
 Lambda opens when you sync with the DS game. `make run` (and

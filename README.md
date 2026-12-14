@@ -18,6 +18,7 @@ Status: early work. Plays on Linux (built from source); Windows builds in CI but
 - Lambda unlocked without a DS (done)
 - Skip the safety and logo screens with a button press, or automatically (done)
 - Portable by default: settings and saves next to the program (done)
+- Hacks page with Gecko codes to toggle (infinite lives, infinite bombs, weapon modifier, or your own) (done)
 - Every setting on the command line too, see [COMMAND_LINE.md](COMMAND_LINE.md) (done)
 
 ## Game files

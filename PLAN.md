@@ -158,6 +158,26 @@ To do (Android unless noted):
 - To do: release packaging should ship `RGLE7D.ini` (Lambda) and `icon.png`
   next to the program; Android icon sizes from `icons/app-512.png`.
 
+## Hacks (2026-12-14)
+
+- **Gecko codes run natively** (`ModernGekko/0009`): Dolphin's Gecko
+  support injects the PowerPC code handler, which the recompiled game never
+  runs, so a small engine in the frame hook runs the common code types
+  (00-08 writes, 20-2E ifs, 40-4C base address/pointer, E0, E2, F0).
+  C0/C2 (PowerPC code) can't be supported; the Gecko registers (8x) and
+  jumps (6x) could be added if a code needs them.
+- Codes come from `user/Hacks/<id>.txt` in GameHacking.org's .txt format
+  (`config/Hacks/RGLE7D.txt` is copied there). Corey64's three codes all
+  write MEM2 (ba = 0x92000000): bombs 0x92249D9C, lives 0x92249DBC,
+  weapon 0x92249DC0; checked by reading them back in game.
+- Selection: `hacks=` in config.ini, `--hack`, `--no-hacks`, and the
+  launcher's Hacks page. The netplay compatibility fingerprint includes the
+  codes, so players with different hacks can't join each other.
+- The launcher now uses portable mode, and Play works without a gamepad in
+  this build (keyboard and mouse profiles). To do: an in-game page for
+  turning codes on and off while playing (they're applied every frame, so
+  the engine already allows it).
+
 ## Phases
 
 1. **Boot**: build ModernGekko, recompile `main.dol`, reach the title
