@@ -4,7 +4,8 @@
 #     (wii_*, nunchuk_*, classic_*: a, b, x, y, zl, zr, l, r, plus, minus, home,
 #      dpad_up..., lx, ly, rx, ry from -1 to 1)
 #   tools/automate.sh <dir> shot <file.png>
-#   tools/automate.sh <dir> read <address> <size> <file>
+#   tools/automate.sh <dir> read <address> <size> <file>   (16 MiB at most)
+#   tools/automate.sh <dir> write <address> <hex bytes>
 #   tools/automate.sh <dir> stop
 #   tools/automate.sh <dir> status
 set -euo pipefail
@@ -23,6 +24,8 @@ case "$cmd" in
     printf 'command=screenshot\npath=%s\n' "$(realpath -m "$1")" > "$tmp" ;;
   read)
     printf 'command=read_memory\naddress=%s\nsize=%s\npath=%s\n' "$1" "$2" "$(realpath -m "$3")" > "$tmp" ;;
+  write)
+    printf 'command=write_memory\naddress=%s\ndata=%s\n' "$1" "$2" > "$tmp" ;;
   stop)
     printf 'command=stop\n' > "$tmp" ;;
   status)
