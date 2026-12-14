@@ -122,6 +122,36 @@ On Windows, `backend=d3d11` and `backend=d3d12` are also offered. Try
 Direct3D 11 first on older Intel graphics, whose Vulkan drivers are often
 the problem.
 
+### Picture
+
+Under `[Video]` in `config.ini`, or on the command line (see
+[COMMAND_LINE.md](COMMAND_LINE.md)):
+
+| Key | Values | |
+|-|-|-|
+| `resolution` | `1920x1080` (default), `2560x1440`, `3840x2160`... | The internal render size (Dolphin's integer scales of the Wii's 640x528). `--scale 1`-`12` sets the multiple directly. |
+| `antialiasing` | `off`, `msaa2`, `msaa4` (default), `msaa8`, `ssaa2`, `ssaa4`, `ssaa8` | Smooths the game's thin vector lines. SSAA also shades every sample: sharper, much heavier. |
+| `fxaa` | `false` (default), `true` | Edge smoothing on the finished picture, for weak GPUs instead of MSAA. |
+| `anisotropy` | `1`, `2`, `4`, `8`, `16` (default) | Anisotropic texture filtering. |
+| `texture_filter` | `game` (default), `smooth`, `sharp` | Force smooth (linear) or sharp (nearest) texture filtering. |
+| `upscale_filter` | `default`, `bilinear`, `bicubic`, `bspline`, `mitchell`, `sharp`, `area` | How the picture is scaled to the window. `area` is the sharpest downscale from a render larger than the window; `sharp` keeps pixels crisp at low resolutions. |
+| `vsync` | `true` (default), `false` | Wait for the display; off can tear. |
+| `bloom` | `game` (default), `low`, `high` | `game` is the game's own glow, exactly as it draws it (it works at every resolution). `low` and `high` add more glow on top. |
+| `brightness`, `contrast`, `gamma` | `0.5` to `2` (default `1`) | Color correction. |
+| `saturation` | `0` to `2` (default `1`) | `0` is black and white. |
+| `crt` | `false` (default), `true` | A CRT's darker midtones. |
+
+`fxaa`, the extra bloom and the color settings run as one post-processing
+pass, which the program writes to `user/Shaders/moderngekko-picture.glsl` at
+start; with them all at their defaults it doesn't run.
+
+```ini
+[Video]
+resolution=2560x1440
+antialiasing=msaa8
+bloom=low
+```
+
 ### Screen shape
 
 The game draws for the Wii's 16:9 or 4:3 setting itself, with its menus and

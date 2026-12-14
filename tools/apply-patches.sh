@@ -4,7 +4,7 @@
 # Applies every lib-patches/<name>/*.patch to <repo> (a submodule), in order.
 # The applied set is recorded in the repo's git folder; when lib-patches
 # changes, the files the old and new sets touch are put back to the
-# submodule's committed state and the new set is applied from scratch.
+# submodule's committed state (files the patches add are removed) and the new set is applied from scratch.
 # (So don't keep your own edits in those files: they're reset then.)
 set -e
 patches=$1
@@ -22,6 +22,8 @@ files=$(cat "$record"/*.patch "$patches"/*.patch 2>/dev/null |
 for f in $files; do
   if git -C "$repo" ls-files --error-unmatch "$f" >/dev/null 2>&1; then
     git -C "$repo" checkout -- "$f"
+  else
+    rm -f "$repo/$f"  # a file a patch adds
   fi
 done
 

@@ -16,6 +16,17 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--fullscreen`, `--windowed` | `fullscreen` | `true`, `false` |
 | `--graphics <backend>` | `backend` | `Vulkan`, `OGL`; on Windows also `D3D11`, `D3D12` |
 | `--aspect <shape>` | `aspect` | `auto` (default: true widescreen at the window's shape), `21:9` or any shape of 16:9 or wider, `16:9`, `4:3`, `stretch` |
+| `--scale <1-12>` | `resolution` | the internal resolution as a multiple of the Wii's 640x528 |
+| `--antialiasing <mode>` | `antialiasing` | `off`, `msaa2`, `msaa4` (default), `msaa8`, `ssaa2`, `ssaa4`, `ssaa8` |
+| `--fxaa`, `--no-fxaa` | `fxaa` | `true`, `false` |
+| `--anisotropy <n>` | `anisotropy` | `1`, `2`, `4`, `8`, `16` (default) |
+| `--texture-filter <mode>` | `texture_filter` | `game` (default), `smooth`, `sharp` |
+| `--upscale-filter <filter>` | `upscale_filter` | `default`, `bilinear`, `bicubic`, `bspline`, `mitchell`, `sharp`, `area` |
+| `--vsync`, `--no-vsync` | `vsync` | `true` (default), `false` |
+| `--bloom <level>` | `bloom` | `game` (default: the game's own glow), `low`, `high` (more glow) |
+| `--brightness`, `--contrast`, `--gamma <n>` | `brightness`, `contrast`, `gamma` | `0.5` to `2`, default `1` |
+| `--saturation <n>` | `saturation` | `0` to `2`, default `1` |
+| `--crt`, `--no-crt` | `crt` | `true`, `false` |
 | `--sound <mode>` | `sound` | `stereo` (default), `surround`, `prologic` |
 | `--skip-intro <mode>` | `skip_intro` | `press` (default: any button skips the safety and logo screens), `auto` (skip without a press), `off` |
 | `--scheme <scheme>` | `scheme` | `twinstick` (default), `mouse` |

@@ -13,6 +13,8 @@ Status: early work. Plays on Linux (built from source); Windows builds in CI but
 ## Planned features
 - Windows, Linux and Steam Deck, Android later
 - Bloom/glow and anti-aliasing matching the console, plus higher resolutions and widescreen
+- Picture options: MSAA/SSAA, FXAA, anisotropic and forced texture filtering, upscaling filters, VSync, extra bloom, color correction and a CRT look (done)
+- Lossless Scaling frame generation (2x to 4x, 120 to 240 fps) with your own copy of Lossless Scaling (PC)
 - Gamepad twin-stick, keyboard and mouse, Wii Remote pointer, touch controls on Android
 - Netplay co-op
 - Lambda unlocked without a DS (done)

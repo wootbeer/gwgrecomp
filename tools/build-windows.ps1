@@ -64,6 +64,7 @@ function Install-Patches {
         foreach ($f in $files) {
             git -C $repo ls-files --error-unmatch $f 2>$null | Out-Null
             if ($LASTEXITCODE -eq 0) { Invoke-Checked git @('-C', $repo, 'checkout', '--', $f) }
+            else { Remove-Item -Force (Join-Path $repo $f) -ErrorAction SilentlyContinue }  # a file a patch adds
         }
         Remove-Item -Recurse -Force $record -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force $record | Out-Null
