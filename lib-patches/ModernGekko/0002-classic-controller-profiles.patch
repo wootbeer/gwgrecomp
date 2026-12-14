@@ -34,7 +34,7 @@ index 1cbef59..cebc9e2 100644
          target_compile_definitions(moderngekko-launcher PRIVATE
              MODERNGEKKO_USER_DIRECTORY_IN_DOCUMENTS=1)
 diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
-index 03740d4..7fdeec9 100644
+index 03740d4..1149c29 100644
 --- a/tools/frontend_config.cpp
 +++ b/tools/frontend_config.cpp
 @@ -10,6 +10,74 @@ namespace fs = std::filesystem;
@@ -61,8 +61,8 @@ index 03740d4..7fdeec9 100644
 +}
 +
 +// One Wii Remote with a Classic Controller: the game's twin-stick controls
-+// (left stick moves, right stick aims and fires). Player 1 also gets the
-+// keyboard: WASD moves, the arrow keys aim and fire.
++// (left stick moves, right stick aims and fires, L bombs). Player 1 also
++// gets the keyboard: WASD moves, the arrow keys aim and fire, Space bombs.
 +void WriteClassicController(std::ostream &output, std::string_view device,
 +                            bool keyboard) {
 +  const auto both = [&](std::string_view pad, std::string_view key) {
@@ -98,10 +98,10 @@ index 03740d4..7fdeec9 100644
 +         << "Classic/Right Stick/Left = " << both("`Right X-`", MG_KEY("LEFT", "Left", "Left Arrow")) << '\n'
 +         << "Classic/Right Stick/Right = " << both("`Right X+`", MG_KEY("RIGHT", "Right", "Right Arrow")) << '\n'
 +         << "Classic/Right Stick/Calibration = 100.00\n"
-+         << "Classic/Triggers/L = " << both("`Trigger L`", MG_KEY("LSHIFT", "Shift_L", "Left Shift")) << '\n'
-+         << "Classic/Triggers/R = " << both("`Trigger R`", MG_KEY("SPACE", "space", "Space")) << '\n'
-+         << "Classic/Triggers/L-Analog = " << both("`Trigger L`", MG_KEY("LSHIFT", "Shift_L", "Left Shift")) << '\n'
-+         << "Classic/Triggers/R-Analog = " << both("`Trigger R`", MG_KEY("SPACE", "space", "Space")) << '\n'
++         << "Classic/Triggers/L = " << both("`Trigger L`", MG_KEY("SPACE", "space", "Space")) << '\n'
++         << "Classic/Triggers/R = " << both("`Trigger R`", MG_KEY("LSHIFT", "Shift_L", "Left Shift")) << '\n'
++         << "Classic/Triggers/L-Analog = " << both("`Trigger L`", MG_KEY("SPACE", "space", "Space")) << '\n'
++         << "Classic/Triggers/R-Analog = " << both("`Trigger R`", MG_KEY("LSHIFT", "Shift_L", "Left Shift")) << '\n'
 +         << "Classic/D-Pad/Up = " << both("`Pad N`", MG_KEY("I", "i", "I")) << '\n'
 +         << "Classic/D-Pad/Down = " << both("`Pad S`", MG_KEY("K", "k", "K")) << '\n'
 +         << "Classic/D-Pad/Left = " << both("`Pad W`", MG_KEY("J", "j", "J")) << '\n'

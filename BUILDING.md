@@ -78,7 +78,8 @@ to get the defaults again.
 | Aim and fire | Right stick | Arrow keys |
 | A / B | A / B | Return / Backspace |
 | X / Y | X / Y | X / Y |
-| L / R | Triggers | Left Shift / Space |
+| Bomb (L) | Left trigger | Space |
+| R | Right trigger | Left Shift |
 | ZL / ZR | Shoulders | Q / E |
 | + / - | Start / Back | Esc / Tab |
 | D-pad | D-pad | I J K L |

@@ -77,8 +77,9 @@ Engine notes to verify:
    (`lib-patches/ModernGekko/0002`, built with
    `MODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON`). Gamepads map by label (Xbox A
    is Classic A). Player 1 also has the keyboard: WASD moves, arrows aim
-   and fire, Return/Backspace A/B, Space R, Shift L, Q/E ZL/ZR, Esc +, Tab
-   -, IJKL D-pad. To do: find which button bombs and confirm the bindings
+   and fire, Space bombs (Classic L, which the game bombs with; found
+   2026-12-14), Return/Backspace A/B, Shift R, Q/E ZL/ZR, Esc +, Tab -,
+   IJKL D-pad. To do: confirm the bindings
    on Windows (DInput key names) and with a real pad; mouse aim (the
    right stick pointed from the ship to the cursor, which needs the ship's
    screen position from the game); a real Wii Remote's pointer; a
