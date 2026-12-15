@@ -1,7 +1,7 @@
 # Android port: plan
 
-Status (2026-12-15): step 1 builds an APK (`assembleDebug`, 19 MB: libmain.so, the
-game module, Sys, our defaults); not yet run on a device.
+Status (2026-12-15): steps 1-3 build an APK (`assembleDebug`: libmain.so, the
+game module, Sys, our defaults, touch controls); not yet run on a device.
 Build steps are in [README.md](README.md).
 
 ## Decisions
@@ -49,8 +49,8 @@ Build steps are in [README.md](README.md).
   small stand-in for `AndroidCommon`/`IDCache` (no content URIs, which SDL
   handles before the core sees a path) avoids bringing in Dolphin's Java
   side. Input comes from SDL, sound from our native output (SDL3).
-- ModernGekko's CMake already skips one desktop-only file on Android
-  (`InputOverrider.cpp`); expect more such guards (X11, GTK, the launcher).
+- ModernGekko's CMake skipped `InputOverrider.cpp` on Android; it is now
+  always built (touch input goes through it).
 - Host tools are not cross-compiled: `moderngekko-port` (DolRecomp) and
   `dolphin-tool` run on the desktop. Gradle takes the generated module
   sources from the desktop checkout (`make recompile` first) and stops with
@@ -85,6 +85,23 @@ Build steps are in [README.md](README.md).
   `GameActivity` (SDLActivity; libmain.so only; the runner's arguments). APK
   check: no disc images, `.dol`/`.rel` or the game's sound and texture files,
   nothing that starts like a Wii disc.
+
+## Done in step 3 (touch controls)
+
+- descore's touch module (`android/jni/descore/touch`, from ortarecomp,
+  unchanged; built without its GL drawing) holds the layout and hit tests;
+  `TouchControlsView` (Java, from ortarecomp) draws it over SDL's surface and
+  passes touches in.
+- `android/jni/gwg_touch.cpp` feeds the Classic Controller of player 1
+  through Dolphin's `ciface::Touch` InputOverrider (the same hook Dolphin's
+  own Android touch overlay uses): left stick moves, right stick aims and
+  fires, BOMB is L, PAUSE is +, OK is A, BACK is B. An override only holds
+  while touched, so a gamepad or keyboard still works alongside.
+- Layout: sticks in the bottom corners, OK and BOMB above them, small BACK
+  and PAUSE in the top corners clear of the game's score line (checked by
+  rendering the layout over a 21:9 and a 16:9 gameplay frame).
+- Back opens the touch settings (auto/always/off, size, opacity), kept in
+  the app's preferences.
 
 ## Steps
 

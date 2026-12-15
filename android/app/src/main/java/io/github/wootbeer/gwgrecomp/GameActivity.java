@@ -1,15 +1,35 @@
 package io.github.wootbeer.gwgrecomp;
 
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.hardware.input.InputManager;
+import android.os.Bundle;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.SeekBar;
+import android.widget.TextView;
+
 import java.io.File;
 
 import org.libsdl.app.SDLActivity;
 
 /**
  * The game: ModernGekko's runner (libmain.so, with Dolphin's core and SDL linked in) through
- * SDL's SDLActivity. SetupActivity has put the game, Dolphin's Sys data and our default
- * settings in the app's storage before this starts.
+ * SDL's SDLActivity, with the touch controls (TouchControlsView) over it. SetupActivity has put
+ * the game, Dolphin's Sys data and our default settings in the app's storage before this starts.
+ * Back, the system bars and the overlay work as in ortarecomp's activity.
  */
-public class GameActivity extends SDLActivity {
+public class GameActivity extends SDLActivity implements InputManager.InputDeviceListener {
+    private static final String PREFS = "touch";
+
+    private TouchControlsView touchControls;
+
     /** SDL is linked into libmain.so, so that is the only library to load. */
     @Override
     protected String[] getLibraries() {
@@ -28,5 +48,187 @@ public class GameActivity extends SDLActivity {
             "--user-dir", new File(files, "user").getPath(),
             "--fullscreen",
         };
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        // SDL's layout holds the game's surface; the touch controls go over it.
+        if (mLayout != null && !mBrokenLibraries) {
+            touchControls = new TouchControlsView(this);
+            mLayout.addView(touchControls, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            applyTouchSettings();
+            InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+            if (inputManager != null) {
+                inputManager.registerInputDeviceListener(this, null);
+            }
+            touchControls.setGamepadConnected(anyGamepadConnected());
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+        if (inputManager != null && touchControls != null) {
+            inputManager.unregisterInputDeviceListener(this);
+        }
+        super.onDestroy();
+    }
+
+    // Touch controls settings: when they show (0 Auto: not while a gamepad is connected, 1 Always,
+    // 2 Off), their size (descore's nine steps) and opacity, kept in the app's preferences.
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE);
+    }
+
+    private void applyTouchSettings() {
+        if (touchControls != null) {
+            SharedPreferences p = prefs();
+            touchControls.setSettings(p.getInt("mode", 0), p.getInt("size", 2), p.getInt("opacity", 30));
+        }
+    }
+
+    private void showTouchSettings() {
+        SharedPreferences p = prefs();
+        int pad = Math.round(16 * getResources().getDisplayMetrics().density);
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(pad, pad, pad, 0);
+
+        RadioGroup mode = new RadioGroup(this);
+        String[] modes = {"Auto (hidden while a gamepad is connected)", "Always", "Off"};
+        for (int i = 0; i < modes.length; i++) {
+            RadioButton button = new RadioButton(this);
+            button.setId(View.generateViewId());
+            button.setText(modes[i]);
+            button.setTag(i);
+            mode.addView(button);
+            if (p.getInt("mode", 0) == i) {
+                mode.check(button.getId());
+            }
+        }
+        layout.addView(mode);
+
+        TextView sizeLabel = new TextView(this);
+        SeekBar size = new SeekBar(this);
+        size.setMax(8);
+        size.setProgress(p.getInt("size", 2));
+        TextView opacityLabel = new TextView(this);
+        SeekBar opacity = new SeekBar(this);
+        opacity.setMax(100);
+        opacity.setProgress(p.getInt("opacity", 30));
+        Runnable labels = () -> {
+            sizeLabel.setText("Size: " + (size.getProgress() + 1) + " of 9");
+            opacityLabel.setText("Opacity: " + opacity.getProgress() + "%");
+        };
+        labels.run();
+        layout.addView(sizeLabel);
+        layout.addView(size);
+        layout.addView(opacityLabel);
+        layout.addView(opacity);
+
+        Runnable save = () -> {
+            View checked = mode.findViewById(mode.getCheckedRadioButtonId());
+            p.edit()
+                    .putInt("mode", checked != null ? (int) checked.getTag() : 0)
+                    .putInt("size", size.getProgress())
+                    .putInt("opacity", opacity.getProgress())
+                    .apply();
+            labels.run();
+            applyTouchSettings();
+        };
+        mode.setOnCheckedChangeListener((group, id) -> save.run());
+        SeekBar.OnSeekBarChangeListener changed = new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                save.run();
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar bar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar bar) {
+            }
+        };
+        size.setOnSeekBarChangeListener(changed);
+        opacity.setOnSeekBarChangeListener(changed);
+
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Touch controls")
+                .setView(layout)
+                .setPositiveButton("Done", null)
+                .show();
+    }
+
+    // Back opens the touch controls' settings instead of closing the app (SDL's default), which on
+    // a phone is one press away in the middle of a game; the app closes from the recent apps.
+    // Not a gamepad's own Back (some controllers send B as one): SDL hands that to the game.
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && !isGamepadEvent(event.getSource())) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                showTouchSettings();
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    // On Auto the controls hide while a gamepad is connected, a handheld's built-in one included.
+    @Override
+    public void onInputDeviceAdded(int deviceId) {
+        if (touchControls != null) {
+            touchControls.setGamepadConnected(anyGamepadConnected());
+        }
+    }
+
+    @Override
+    public void onInputDeviceRemoved(int deviceId) {
+        if (touchControls != null) {
+            touchControls.setGamepadConnected(anyGamepadConnected());
+        }
+    }
+
+    @Override
+    public void onInputDeviceChanged(int deviceId) {
+    }
+
+    private static boolean isGamepadEvent(int source) {
+        return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+    }
+
+    private static boolean anyGamepadConnected() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device != null && !device.isVirtual() && isGamepadEvent(device.getSources())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // SDL hides the system bars once, when the game's window goes fullscreen. Hide them again
+    // whenever the window gets focus back (after the settings dialog, say).
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            int flags = View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+            // The window takes the system UI flags of all its views together: the overlay's too.
+            if (touchControls != null) {
+                touchControls.setSystemUiVisibility(flags);
+            }
+        }
     }
 }

@@ -1,0 +1,235 @@
+package io.github.wootbeer.gwgrecomp;
+
+import android.annotation.SuppressLint;
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.MotionEvent;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+
+/**
+ * The on-screen touch controls, laid over the game's surface. They live in native code
+ * (android/jni/gwg_touch.cpp, on top of descore's touch module; their settings in the Back
+ * dialog, GameActivity); this view forwards touches to it and draws the controls it reports, a
+ * flat translucent gray. From ortarecomp's Android build (and Sin and Punishment's before it), by
+ * the same author.
+ *
+ * While the game runs, every touch comes here, finger by finger, so the game window beneath never
+ * sees it (SDL would turn it into mouse clicks). The controls hide while a gamepad is connected,
+ * as the Touch controls setting says.
+ *
+ * A SurfaceView of its own, layered just above the game's (setZOrderMediaOverlay), rather than a
+ * plain view: in BattleTanx a drawing view over SDL's SurfaceView made the window composite over
+ * the whole game, and its navigation bar backdrop then showed as a black strip across the bottom.
+ */
+public class TouchControlsView extends SurfaceView implements SurfaceHolder.Callback {
+    private static final int FLOATS_PER_SHAPE = 7;
+    private static final int POLL_MS = 250;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final float[] shapes = new float[FLOATS_PER_SHAPE * 64];
+    private final String[] labels = new String[32];
+    /** The settings (GameActivity's Back dialog): mode 0 auto, 1 always, 2 off; size step; opacity %. */
+    private int mode;
+    private int sizeStep = 2;
+    private int opacity = 30;
+
+    private boolean active;
+    private boolean gamepadConnected;
+    private boolean laidOut;
+    private boolean surfaceReady;
+    /** The current gesture began while the game took input, so it is ours to the end. */
+    private boolean tracking;
+
+    private final Runnable poll = new Runnable() {
+        @Override
+        public void run() {
+            boolean nowActive = (nativePoll() & 1) != 0;
+            if (nowActive != active) {
+                if (active && !nowActive) {
+                    nativeReleaseAll(); // paused under a finger: nothing stays held
+                }
+                active = nowActive;
+                redraw();
+            }
+            handler.postDelayed(this, POLL_MS);
+        }
+    };
+
+    public TouchControlsView(Context context) {
+        super(context);
+        getHolder().setFormat(PixelFormat.TRANSLUCENT);
+        getHolder().addCallback(this);
+        setZOrderMediaOverlay(true);
+        fill.setStyle(Paint.Style.FILL);
+        label.setTextAlign(Paint.Align.CENTER);
+        label.setFakeBoldText(true);
+    }
+
+    /** New settings: lays the controls out again with them. */
+    void setSettings(int mode, int sizeStep, int opacity) {
+        this.mode = mode;
+        this.sizeStep = sizeStep;
+        this.opacity = opacity;
+        relayout();
+    }
+
+    /** Whether a gamepad is connected (a handheld's built-in one too). */
+    void setGamepadConnected(boolean connected) {
+        if (connected == gamepadConnected) {
+            return;
+        }
+        gamepadConnected = connected;
+        nativeSetGamepadConnected(connected);
+        redraw();
+    }
+
+    private void relayout() {
+        if (getWidth() <= 0 || getHeight() <= 0) {
+            return;
+        }
+        nativeLayout(getWidth(), getHeight(), getResources().getDisplayMetrics().density,
+                mode, sizeStep, opacity);
+        if (!laidOut) {
+            laidOut = true;
+            nativeSetGamepadConnected(gamepadConnected);
+        }
+        redraw();
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        handler.post(poll);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        handler.removeCallbacks(poll);
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        relayout();
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        Log.i("gwgrecomp", "overlay surface created");
+        surfaceReady = true;
+        redraw();
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        Log.i("gwgrecomp", "overlay surface changed to " + width + "x" + height);
+        redraw();
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        Log.i("gwgrecomp", "overlay surface destroyed");
+        surfaceReady = false;
+    }
+
+    /** Draws the buttons into this view's surface (cleared when they are hidden). */
+    private void redraw() {
+        if (!surfaceReady) {
+            return;
+        }
+        Canvas canvas = getHolder().lockCanvas();
+        if (canvas == null) {
+            Log.i("gwgrecomp", "overlay: no canvas to draw on");
+            return;
+        }
+        try {
+            canvas.drawColor(0, PorterDuff.Mode.CLEAR);
+            if (active && laidOut) {
+                drawControls(canvas);
+            }
+        } finally {
+            getHolder().unlockCanvasAndPost(canvas);
+        }
+    }
+
+    private void drawControls(Canvas canvas) {
+        int count = nativeGetShapes(shapes);
+        for (int i = 0; i < count; i++) {
+            int o = i * FLOATS_PER_SHAPE;
+            int kind = (int) shapes[o];
+            int button = (int) shapes[o + 1];
+            float x = shapes[o + 2], y = shapes[o + 3], w = shapes[o + 4], h = shapes[o + 5];
+            float alpha = shapes[o + 6];
+            fill.setARGB(Math.round(alpha * 255), 179, 179, 179);
+            if (kind == 1) {
+                canvas.drawCircle(x, y, w, fill);
+                continue;
+            }
+            canvas.drawRect(x, y, x + w, y + h, fill);
+            if (button >= 0 && button < labels.length) {
+                if (labels[button] == null) {
+                    labels[button] = nativeButtonLabel(button);
+                }
+                label.setARGB(Math.round(Math.min(1.0f, alpha * 2.0f) * 255), 255, 255, 255);
+                label.setTextSize(Math.min(h * 0.45f, w * 0.22f));
+                canvas.drawText(labels[button], x + w * 0.5f,
+                        y + h * 0.5f - (label.descent() + label.ascent()) * 0.5f, label);
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            tracking = active && laidOut;
+        }
+        if (!tracking) {
+            return false; // to the game beneath, for its menus
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            tracking = false;
+        }
+        if (!active) {
+            return true; // a menu opened during the gesture; its fingers were let go
+        }
+
+        boolean buttons = false;
+        if (action == MotionEvent.ACTION_CANCEL) {
+            nativeReleaseAll();
+            buttons = true;
+        } else {
+            int first = (action == MotionEvent.ACTION_POINTER_DOWN
+                    || action == MotionEvent.ACTION_POINTER_UP) ? event.getActionIndex() : 0;
+            int count = (action == MotionEvent.ACTION_MOVE) ? event.getPointerCount() : 1;
+            for (int i = first; i < count + first; i++) {
+                int result = nativeTouch(action, event.getPointerId(i), event.getX(i), event.getY(i));
+                buttons |= (result & 4) != 0;
+            }
+        }
+        if (buttons) {
+            redraw();
+        }
+        return true;
+    }
+
+    private static native void nativeLayout(int width, int height, float density, int mode,
+            int sizeStep, int opacity);
+    private static native int nativeTouch(int action, int pointerId, float x, float y);
+    private static native void nativeReleaseAll();
+    private static native void nativeSetGamepadConnected(boolean connected);
+    private static native int nativeGetShapes(float[] out);
+    private static native String nativeButtonLabel(int button);
+    private static native int nativePoll();
+}

@@ -120,6 +120,9 @@ connected at that run. Delete the file to get the defaults again.
 | + / - | Start / Back | Esc / Tab |
 | D-pad | D-pad | I J K L |
 
+On Android, touch controls stand in for a gamepad: see
+[android/README.md](android/README.md#controls).
+
 ### Mouse aim
 
 For keyboard and mouse, add this to `user/config.ini`:

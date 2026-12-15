@@ -41,7 +41,18 @@ picker. The app reads it in place (no copy of the image), extracts the game part
 Settings and saves are in the app's storage (`user/`, the same files as on the desktop:
 `config.ini`, `Config/`, `GameSettings/`, `Hacks/`).
 
+## Controls
+
+Gamepads work through SDL (the same mapping as on desktop). Touch controls appear over the
+game while no gamepad is connected:
+
+- left stick: move; right stick: aim and fire
+- **BOMB** (above the right stick), **OK** (above the left stick, menus' A)
+- **BACK** and **PAUSE**, small, in the top corners
+
+Press the phone's Back button for the touch settings: show them automatically (hidden while
+a gamepad is connected), always or never; size; opacity.
+
 ## Status
 
-See [PLAN.md](PLAN.md): builds; not yet run on a device. Gamepads work through SDL; touch
-controls and a settings screen come next.
+See [PLAN.md](PLAN.md): builds; not yet run on a device. A settings screen comes next.

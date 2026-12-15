@@ -37,6 +37,13 @@ add_subdirectory("${_mg}/vendor/dolphin/module-template" module)
 # Android installs only lib*.so from the APK.
 set_target_properties(gRGLE7D_recomp PROPERTIES PREFIX "lib")
 
-# The Java side's calls into libmain (disc extraction for the first start).
-target_sources(moderngekko-run PRIVATE jni/gwg_jni.cpp)
-target_include_directories(moderngekko-run PRIVATE "${_mg}/tools")
+# The Java side's calls into libmain: disc extraction for the first start, and
+# the touch controls (descore's touch module, drawn by TouchControlsView).
+target_sources(moderngekko-run PRIVATE
+    jni/gwg_jni.cpp
+    jni/gwg_touch.cpp
+    jni/descore/touch/descore_touch.c)
+set_source_files_properties(jni/descore/touch/descore_touch.c
+    TARGET_DIRECTORY moderngekko-run PROPERTIES
+    COMPILE_DEFINITIONS DESCORE_TOUCH_NO_GL)
+target_include_directories(moderngekko-run PRIVATE "${_mg}/tools" jni)
