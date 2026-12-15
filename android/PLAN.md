@@ -125,6 +125,23 @@ Build steps are in [README.md](README.md).
   Android's launcher built for Linux at a phone's scale (2400x1080, 2.75x):
   layout, pages, Play handing over to the runner.
 
+## Step 5 so far (performance, not yet measured on a device)
+
+- Frame pacing hints from warecomp (`src/game/perf.cpp`, measured there on
+  an Adreno 619 Motorola): ModernGekko `src/runtime/android_perf.cpp`, run
+  once a game frame from the runtime's frame hook. It tells Android, through
+  the Performance Hint API (Android 13+), which threads the 60 fps frames
+  depend on (those over 2% of a core: the game's CPU thread, Dolphin's GPU
+  and audio threads) and how long each frame took, so they get faster cores
+  or clocks when frames run late. Where a phone takes no hint sessions,
+  those threads are kept on its fastest cores (highest top clock).
+- Every 10 seconds of play, logcat (tag `moderngekko`) has the frame rate,
+  the longest frame, how many took over 50 ms, and the busiest threads: the
+  numbers to look at on a slow phone.
+- The game's surface asks for 60 Hz (`ANativeWindow_setFrameRate`, fixed
+  source), so a 90 or 120 Hz screen can run at 60 or a multiple instead of
+  juddering.
+
 ## Steps
 
 1. **Builds and boots**: the Android CMake path (`libmain.so` with SDL,

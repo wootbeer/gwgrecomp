@@ -61,6 +61,12 @@ Hacks), with touch, a gamepad or a keyboard. Back goes back a page, or quits on 
 Settings are saved in `user/config.ini` as on the desktop; the touch controls' are there too
 (`[Touch]`), shared with the in-game Back dialog.
 
+## Logs
+
+`adb logcat -s moderngekko` shows the game's log, with a line every 10 seconds of play: the
+frame rate, the longest frame, how many took over 50 ms and the busiest threads. That is what
+to share if a phone runs the game slowly.
+
 ## Status
 
 See [PLAN.md](PLAN.md): builds; not yet run on a device.
