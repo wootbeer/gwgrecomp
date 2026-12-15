@@ -166,4 +166,5 @@ Build steps are in [README.md](README.md).
 6. Netplay and leaderboards later. Leaderboards: done (2026-12-15).
    Netplay (2026-12-15): the launcher's Netplay page is shared with the
    desktop and the lobby runs in the app's window (ModernGekko/0022); a
-   session doesn't yet reach the game's first picture (PLAN.md).
+   session now reaches the game and stays in step, single core
+   (ModernGekko/0023; PLAN.md); not yet tried on phones.

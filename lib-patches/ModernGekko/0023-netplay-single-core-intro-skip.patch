@@ -1,0 +1,69 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 4e5cb1b..0fc3374 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1118,6 +1118,9 @@ struct Runtime::Impl {
+   RuntimeAutomationState automation_state;
+   Common::EventHook present_hook;
+   bool automation_registered = false;
++  // The intro skip taps A through player 1's input overrider (registered here
++  // when automation hasn't already).
++  bool intro_overrider = false;
+   std::jthread automation_thread;
+   // GraphicsSettings::gpu_driver_guard is there, until pictures are shown.
+   std::atomic<bool> gpu_driver_guard_set{false};
+@@ -1317,6 +1320,12 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+     }
+     impl->automation_registered = true;
+   }
++  else if (!impl->config.intro_skip.empty() && impl->config.intro_skip != "off")
++  {
++    // Before boot, as above: registered later, the taps don't reach the game.
++    ciface::Touch::RegisterWiiInputOverrider(0);
++    impl->intro_overrider = true;
++  }
+   impl->platform->SetTitle(impl->title);
+ 
+   Config::SetBase(Config::MAIN_CPU_CORE, SelectCPUCore());
+@@ -1512,6 +1521,11 @@ Runtime::~Runtime() {
+     }
+     m_impl->automation_registered = false;
+   }
++#ifndef __ANDROID__  // there the touch controls keep player 1's overrider
++  if (m_impl->intro_overrider)
++    ciface::Touch::UnregisterWiiInputOverrider(0);
++#endif
++  m_impl->intro_overrider = false;
+   m_impl->state_hook = {};
+   if (m_impl->controllers_initialized)
+     UICommon::ShutdownControllers();
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 8c8e717..16346f9 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -761,6 +761,9 @@ int RunMain(int argc, char **argv) {
+       std::cerr << "configuration: " << save_error << '\n';
+       return 2;
+     }
++    // No intro skip in netplay: it writes the logo timer straight into the
++    // game's memory, so two players with different settings would desync.
++    config.intro_skip = "off";
+     std::cerr << "netplay: runner started\n";
+ #ifdef __ANDROID__
+     // No launcher process to tell the player what went wrong: say it here.
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index 8bb9c36..b01b6fa 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -623,7 +623,10 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+   UICommon::Init();
+   detail::SetExternalUICommon(true);
+ 
+-  Config::SetBase(Config::MAIN_CPU_THREAD, true);
++  // Single core: with dual core, netplay's deterministic GPU mode leaves the
++  // game idling in the OS scheduler before its first frame (the video thread
++  // waits too). One core is plenty for this game.
++  Config::SetBase(Config::MAIN_CPU_THREAD, false);
+   Config::SetBase(Config::MAIN_CPU_CORE, PowerPC::CPUCore::StaticRecomp);
+   Config::SetBase(Config::NETPLAY_SAVEDATA_LOAD, true);
+   Config::SetBase(Config::NETPLAY_SAVEDATA_WRITE, true);

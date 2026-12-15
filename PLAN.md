@@ -288,11 +288,17 @@ To do (Android unless noted):
      (the app's window and style, Back/Leave, background, error messages;
      `ModernGekko/0022`). Tested on the desktop over localhost: host and
      join connect, both lobbies list both players, Ready and Start boot
-     both games. **But neither game gets to its first picture** (0 frames
-     after 8 minutes, the CPU thread busy in game code; a solo game draws
-     within 40 s on the same machine), and the processes ignore SIGTERM.
-     Not yet looked into. Next: either find what the game waits on under
-     Dolphin netplay, or move to btgarecomp's session layer as planned.
+     both games. At first neither game got to its first picture: with dual
+     core, netplay's deterministic GPU mode left the CPU thread idling in the
+     Wii OS scheduler (0x800a0f34) and the video thread waiting. Netplay now
+     runs single core (`ModernGekko/0023`), and both games draw and stay in
+     step (localhost, about 8 minutes, no desync; one player's A press moves
+     both past the safety screens). The intro skip is off in netplay (its
+     logo-timer writes would desync players with different settings), and
+     it now works without automation (it only tapped A when automation had
+     registered the input overrider). Still to do: a game played through
+     over a real network and on phones; the processes ignore SIGTERM. Later,
+     maybe: btgarecomp's session layer as planned.
 7. **Android**: arm64 ModernGekko, DesCore launcher and touch controls.
 
 ## Stereoscopic 3D depth (done: layered)

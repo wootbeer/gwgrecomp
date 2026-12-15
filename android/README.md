@@ -70,8 +70,8 @@ buffer, then **Host** or **Join**. Hosting shows your addresses in the lobby; th
 **Leave** or Back leaves the lobby, which closes the app (as the end of a game does); a host or
 join that fails says why first.
 
-Not working yet: the game doesn't get to its first picture in a netplay session (desktop
-too); see PLAN.md, "Netplay".
+Sessions start and stay in step (tested on a PC over localhost); not yet tried on phones. The
+intro skip is off in netplay: press A on the safety screens. See PLAN.md, "Netplay".
 
 ## GPU drivers (Snapdragon)
 
