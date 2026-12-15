@@ -1,0 +1,472 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 30a70e8..4431f11 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -417,6 +417,10 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     else()
+         message(FATAL_ERROR "No usable SDL3 target is available for the frontend")
+     endif()
++    # The port's own sound output (src/runtime/native_audio.cpp) plays through SDL3 too.
++    target_sources(moderngekko PRIVATE src/runtime/native_audio.cpp)
++    target_link_libraries(moderngekko PRIVATE ${_moderngekko_sdl_target})
++    target_compile_definitions(moderngekko PRIVATE MODERNGEKKO_NATIVE_AUDIO=1)
+     add_executable(moderngekko-run
+         tools/moderngekko_run.cpp
+         tools/netplay_compatibility.cpp
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index dce1871..45b0ceb 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -78,6 +78,15 @@ struct AudioSettings
+   std::optional<int> sound_mode;
+   // Decode a game's Pro Logic II output to 5.1.
+   bool surround_decoder = false;
++  // Play the sound through the port's own output (SDL3) instead of Dolphin's mixer and audio
++  // backends; falls back to Dolphin's if the device can't be opened. `backend` then names
++  // Dolphin's null backend, and `native_driver` the SDL driver in use.
++  bool native_output = true;
++  std::string native_driver;
++  // Percent. Music and effects only apply to the native output.
++  int volume = 100;
++  int music_volume = 100;
++  int effects_volume = 100;
+ };
+ 
+ struct InputSettings
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 6baee3c..b7e7026 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1,5 +1,9 @@
+ #include "moderngekko/runtime.hpp"
+ 
++#if MODERNGEKKO_NATIVE_AUDIO
++#include "native_audio.hpp"
++#endif
++
+ #include "AudioCommon/AudioCommon.h"
+ #include "Common/Config/Config.h"
+ #include "Common/HookableEvent.h"
+@@ -1374,9 +1378,30 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+     impl->config.audio.backend =
+         preferred != preferred_backends.end() ? *preferred : BACKEND_NULLSOUND;
+   }
++#if MODERNGEKKO_NATIVE_AUDIO
++  native_audio::Stop();
++  impl->config.audio.native_driver.clear();
++  if (impl->config.audio.native_output && !impl->config.headless) {
++    native_audio::Options options;
++    options.volume = impl->config.audio.mute ? 0 : impl->config.audio.volume;
++    options.music_volume = impl->config.audio.music_volume;
++    options.effects_volume = impl->config.audio.effects_volume;
++    options.surround = impl->config.audio.surround_decoder;
++    std::string driver, error;
++    if (native_audio::Start(options, &driver, &error)) {
++      impl->config.audio.native_driver = driver.empty() ? "default" : driver;
++      impl->config.audio.backend = BACKEND_NULLSOUND;
++    } else {
++      std::fprintf(stderr, "native audio output unavailable (%s); using Dolphin's\n",
++                   error.c_str());
++    }
++  }
++#endif
+   Config::SetBase(Config::MAIN_AUDIO_BACKEND, impl->config.audio.backend);
+   if (impl->config.audio.mute)
+     Config::SetBase(Config::MAIN_AUDIO_VOLUME, 0);
++  else
++    Config::SetBase(Config::MAIN_AUDIO_VOLUME, std::clamp(impl->config.audio.volume, 0, 100));
+   Config::SetBase(Config::MAIN_INPUT_BACKGROUND_INPUT,
+                   impl->config.input.background_input);
+ 
+@@ -1410,6 +1435,9 @@ Runtime::~Runtime() {
+     Core::Stop(Core::System::GetInstance());
+     Core::Shutdown(Core::System::GetInstance());
+   }
++#if MODERNGEKKO_NATIVE_AUDIO
++  native_audio::Stop();
++#endif
+   if (m_impl->automation_registered) {
+     for (int port = 0; port < 4; ++port)
+     {
+@@ -1516,6 +1544,9 @@ RuntimeRunResult Runtime::Run() {
+   StopAutomation();
+   Core::Stop(Core::System::GetInstance());
+   Core::Shutdown(Core::System::GetInstance());
++#if MODERNGEKKO_NATIVE_AUDIO
++  native_audio::Stop();
++#endif
+   m_impl->booted = false;
+   m_impl->running = false;
+   return {};
+diff --git a/src/runtime/native_audio.cpp b/src/runtime/native_audio.cpp
+new file mode 100644
+index 0000000..c4e459b
+--- /dev/null
++++ b/src/runtime/native_audio.cpp
+@@ -0,0 +1,177 @@
++#include "native_audio.hpp"
++
++#include <SDL3/SDL.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <memory>
++#include <vector>
++
++#include "AudioCommon/NativeOutput.h"
++#include "AudioCommon/SurroundDecoder.h"
++#include "Common/CommonTypes.h"
++
++namespace moderngekko::native_audio
++{
++namespace
++{
++// How much sound to keep queued ahead of the device, and the most before frames are dropped.
++constexpr double kTargetMs = 60.0;
++constexpr double kMaxMs = 250.0;
++// Decoder block for Pro Logic II, in frames: 16 ms at the AX rate.
++constexpr u32 kSurroundBlock = 512;
++
++struct State
++{
++  SDL_AudioStream* stream = nullptr;
++  int rate = 0;
++  int channels = 2;
++  float volume = 1, music = 1, effects = 1;
++  std::unique_ptr<AudioCommon::SurroundDecoder> decoder;
++  std::vector<s16> pending;     // stereo frames waiting for a full decoder block
++  std::vector<float> mixed;     // this frame, stereo
++  std::vector<float> decoded;   // a decoded block, 5.1
++  float ratio = 1;
++};
++
++State* g_state = nullptr;
++
++float Percent(int value)
++{
++  return std::clamp(value, 0, 100) / 100.0f;
++}
++
++s16 ToS16(float v)
++{
++  return static_cast<s16>(std::clamp(std::lround(v * 32767.0f), -32768L, 32767L));
++}
++
++bool Open(State& s, int rate)
++{
++  const SDL_AudioSpec spec{SDL_AUDIO_F32, s.channels, rate};
++  s.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
++  if (!s.stream)
++    return false;
++  s.rate = rate;
++  SDL_ResumeAudioStreamDevice(s.stream);
++  return true;
++}
++
++// Keeps the queue near kTargetMs by playing a little faster or slower (at most 2%, which
++// nobody hears), the way Dolphin's own mixer stretches; returns false when the queue is so long
++// that this frame should be dropped instead.
++bool Pace(State& s)
++{
++  const int queued = SDL_GetAudioStreamQueued(s.stream);
++  if (queued < 0)
++    return true;
++  const double ms = queued / double(s.channels * sizeof(float)) * 1000.0 / s.rate;
++  if (ms > kMaxMs)
++    return false;
++  const float target = 1.0f + std::clamp(float((ms - kTargetMs) / 2000.0), -0.02f, 0.02f);
++  const float next = s.ratio + (target - s.ratio) * 0.05f;
++  if (std::fabs(next - s.ratio) > 0.0005f)
++  {
++    s.ratio = next;
++    SDL_SetAudioStreamFrequencyRatio(s.stream, s.ratio);
++  }
++  return true;
++}
++
++void OnFrame(const float* effects, const float* music, int frames, int rate)
++{
++  State* sp = g_state;
++  if (!sp || frames <= 0)
++    return;
++  State& s = *sp;
++  if (rate != s.rate)
++  {
++    // AX always runs at 32 kHz; follow it anyway rather than play at the wrong speed.
++    SDL_AudioSpec spec{SDL_AUDIO_F32, s.channels, rate};
++    SDL_SetAudioStreamFormat(s.stream, &spec, nullptr);
++    s.rate = rate;
++  }
++
++  s.mixed.resize(static_cast<size_t>(frames) * 2);
++  for (size_t i = 0; i < s.mixed.size(); ++i)
++    s.mixed[i] = (effects[i] * s.effects + music[i] * s.music) * s.volume;
++
++  if (!Pace(s))
++    return;
++
++  if (!s.decoder)
++  {
++    SDL_PutAudioStreamData(s.stream, s.mixed.data(),
++                           static_cast<int>(s.mixed.size() * sizeof(float)));
++    return;
++  }
++
++  for (float v : s.mixed)
++    s.pending.push_back(ToS16(v));
++  size_t used = 0;
++  while (s.pending.size() - used >= kSurroundBlock * 2)
++  {
++    s.decoder->PutFrames(s.pending.data() + used, kSurroundBlock);
++    s.decoded.resize(kSurroundBlock * 6);
++    s.decoder->ReceiveFrames(s.decoded.data(), kSurroundBlock);
++    SDL_PutAudioStreamData(s.stream, s.decoded.data(),
++                           static_cast<int>(s.decoded.size() * sizeof(float)));
++    used += kSurroundBlock * 2;
++  }
++  s.pending.erase(s.pending.begin(), s.pending.begin() + static_cast<std::ptrdiff_t>(used));
++}
++}  // namespace
++
++bool Start(const Options& options, std::string* driver, std::string* error)
++{
++  Stop();
++  if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
++  {
++    if (error)
++      *error = SDL_GetError();
++    return false;
++  }
++  auto state = std::make_unique<State>();
++  state->volume = Percent(options.volume);
++  state->music = Percent(options.music_volume);
++  state->effects = Percent(options.effects_volume);
++  if (options.surround)
++  {
++    state->channels = 6;
++    state->decoder = std::make_unique<AudioCommon::SurroundDecoder>(32000, kSurroundBlock);
++  }
++  if (!Open(*state, 32000))
++  {
++    if (error)
++      *error = SDL_GetError();
++    SDL_QuitSubSystem(SDL_INIT_AUDIO);
++    return false;
++  }
++  const char* name = SDL_GetCurrentAudioDriver();
++  if (driver)
++    *driver = name ? name : "";
++  SDL_AudioSpec device{};
++  int device_frames = 0;
++  if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(state->stream), &device, &device_frames))
++  {
++    std::fprintf(stderr, "native audio: %s, device %d Hz, %d channels, %d-frame buffer\n",
++                 name ? name : "?", device.freq, device.channels, device_frames);
++  }
++  g_state = state.release();
++  AudioCommon::NativeOutput::g_frame_callback = OnFrame;
++  return true;
++}
++
++void Stop()
++{
++  AudioCommon::NativeOutput::g_frame_callback = nullptr;
++  State* s = g_state;
++  g_state = nullptr;
++  if (!s)
++    return;
++  SDL_DestroyAudioStream(s->stream);
++  delete s;
++  SDL_QuitSubSystem(SDL_INIT_AUDIO);
++}
++}  // namespace moderngekko::native_audio
+diff --git a/src/runtime/native_audio.hpp b/src/runtime/native_audio.hpp
+new file mode 100644
+index 0000000..df71508
+--- /dev/null
++++ b/src/runtime/native_audio.hpp
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <string>
++
++// The port's own sound output: what ortarecomp's mixer does for the Xbox, here on top of
++// Dolphin's AX code. Dolphin still mixes the game's voices; this takes the music and effects
++// stems it hands over each AX frame (AudioCommon::NativeOutput), mixes them in float with the
++// player's volumes, optionally decodes the game's Pro Logic II to 5.1, and plays the result
++// through SDL3, paced so the delay stays short.
++namespace moderngekko::native_audio
++{
++struct Options
++{
++  int volume = 100;          // percent, all of it
++  int music_volume = 100;    // percent, the music
++  int effects_volume = 100;  // percent, everything else
++  bool surround = false;     // decode Pro Logic II to 5.1
++};
++
++// Opens the default output device and starts taking the game's sound. On success, `driver` is
++// the SDL audio driver in use.
++bool Start(const Options& options, std::string* driver, std::string* error);
++// Stops taking the game's sound and closes the device. Call once emulation has stopped.
++void Stop();
++}  // namespace moderngekko::native_audio
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index d8ee107..96244a4 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -271,6 +271,20 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+         { error = "sound must be stereo, surround or prologic"; return false; }
+       config.sound = value;
+     }
++    else if (key == "audio_output") {
++      if (value != "native" && value != "dolphin")
++        { error = "audio_output must be native or dolphin"; return false; }
++      config.audio_output = value;
++    }
++    else if (key == "volume" || key == "music_volume" || key == "effects_volume") {
++      int level = -1;
++      const auto parsed = std::from_chars(value.data(), value.data() + value.size(), level);
++      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || level < 0 ||
++          level > 100)
++        { error = key + " must be from 0 to 100"; return false; }
++      (key == "volume" ? config.volume : key == "music_volume" ? config.music_volume
++                                                               : config.effects_volume) = level;
++    }
+     else if (key == "scheme") {
+       if (value != "twinstick" && value != "mouse")
+         { error = "scheme must be twinstick or mouse"; return false; }
+@@ -452,6 +466,22 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+ 
+ namespace {
+ // The picture settings that differ from their defaults, for config.ini.
++std::string AudioLines(const ConfigResult &config) {
++  std::ostringstream out;
++  if (config.sound != "stereo")
++    out << "sound=" << config.sound << '\n';
++  if (config.audio_output != "native")
++    out << "audio_output=" << config.audio_output << '\n';
++  if (config.volume != 100)
++    out << "volume=" << config.volume << '\n';
++  if (config.music_volume != 100)
++    out << "music_volume=" << config.music_volume << '\n';
++  if (config.effects_volume != 100)
++    out << "effects_volume=" << config.effects_volume << '\n';
++  const std::string lines = out.str();
++  return lines.empty() ? lines : "[Audio]\n" + lines;
++}
++
+ std::string PictureLines(const ConfigResult &config) {
+   const ConfigResult defaults;
+   std::ostringstream out;
+@@ -550,7 +580,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << (config.aspect != "auto" ? "aspect=" + config.aspect + "\n" : std::string())
+        << (config.skip_intro != "press" ? "skip_intro=" + config.skip_intro + "\n" : std::string())
+        << PictureLines(config)
+-       << (config.sound != "stereo" ? "[Audio]\nsound=" + config.sound + "\n" : std::string())
++       << AudioLines(config)
+        << (!config.hacks.empty() ? "[Hacks]\nhacks=" + config.hacks + "\n" : std::string())
+        << "[Input]\n";
+   for (std::size_t i = 0; i < config.controllers.size() && i < 4; ++i) {
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index fca55cb..de018a7 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -37,6 +37,13 @@ struct ConfigResult {
+   // "stereo", "surround" (the game's Dolby Pro Logic II decoded to 5.1) or
+   // "prologic" (Pro Logic II left encoded in stereo, for a receiver).
+   std::string sound = "stereo";
++  // "native" (the port's own output: SDL3, with music and effects volumes) or
++  // "dolphin" (Dolphin's mixer and audio backends).
++  std::string audio_output = "native";
++  // Percent, 0-100. Music and effects apply to the native output only.
++  int volume = 100;
++  int music_volume = 100;
++  int effects_volume = 100;
+   // The safety and logo screens at boot: "press" (any button skips them),
+   // "auto" (skipped without a press) or "off".
+   std::string skip_intro = "press";
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index 9e36234..0bc2044 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -1123,6 +1123,25 @@ int main(int argc, char** argv)
+       }
+     }
+     ImGui::Spacing();
++    ImGui::TextUnformatted("Volume");
++    const auto volume_slider = [&](const char* label, int& value) {
++      ImGui::SliderInt(label, &value, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
++      if (ImGui::IsItemDeactivatedAfterEdit())
++      {
++        std::string error;
++        if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
++        {
++          std::lock_guard lock(dialog.mutex);
++          dialog.error = std::move(error);
++        }
++      }
++    };
++    volume_slider("All", config.volume);
++    volume_slider("Music", config.music_volume);
++    volume_slider("Effects", config.effects_volume);
++    if (config.audio_output != "native")
++      ImGui::TextDisabled("Music and effects apply with audio_output=native.");
++    ImGui::Spacing();
+     ImGui::TextUnformatted("Controller profile");
+     const char* controller_preview = controller_index >= 0
+                                          ? controllers[controller_index].label.c_str()
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 1cd17fa..71ae063 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -57,6 +57,8 @@ void Usage() {
+                "       Settings for this run (config.ini is not changed):\n"
+                "       [--resolution <WxH>] [--fullscreen | --windowed]\n"
+                "       [--aspect <auto|16:9|4:3|stretch|W:H>] [--sound <stereo|surround|prologic>]\n"
++               "       [--audio-output <native|dolphin>] [--volume <0-100>]\n"
++               "       [--music-volume <0-100>] [--effects-volume <0-100>]\n"
+                "       [--skip-intro <press|auto|off>] [--scheme <twinstick|mouse>]\n"
+                "       [--show-fps | --hide-fps] [--set <key>=<value>]...\n"
+                "       [--scale <1-12>] [--antialiasing <off|msaa2|msaa4|msaa8|ssaa2|ssaa4|ssaa8>]\n"
+@@ -211,6 +213,14 @@ int RunMain(int argc, char **argv) {
+       overrides.emplace_back("aspect", value("--aspect"));
+     else if (arg == "--sound")
+       overrides.emplace_back("sound", value("--sound"));
++    else if (arg == "--audio-output")
++      overrides.emplace_back("audio_output", value("--audio-output"));
++    else if (arg == "--volume")
++      overrides.emplace_back("volume", value("--volume"));
++    else if (arg == "--music-volume")
++      overrides.emplace_back("music_volume", value("--music-volume"));
++    else if (arg == "--effects-volume")
++      overrides.emplace_back("effects_volume", value("--effects-volume"));
+     else if (arg == "--hack")
+       extra_hacks.push_back(value("--hack"));
+     else if (arg == "--no-hacks")
+@@ -419,6 +429,10 @@ int RunMain(int argc, char **argv) {
+   }
+   config.audio.sound_mode = frontend_config.sound == "stereo" ? 1 : 2;
+   config.audio.surround_decoder = frontend_config.sound == "surround";
++  config.audio.native_output = frontend_config.audio_output == "native";
++  config.audio.volume = frontend_config.volume;
++  config.audio.music_volume = frontend_config.music_volume;
++  config.audio.effects_volume = frontend_config.effects_volume;
+   config.intro_skip = frontend_config.skip_intro;
+   config.fullscreen = frontend_config.fullscreen;
+   config.show_fps_in_title = frontend_config.show_fps_in_title;
+@@ -608,8 +622,11 @@ int RunMain(int argc, char **argv) {
+     std::cerr << "initialization failed: " << created.error->message << '\n';
+     return 1;
+   }
+-  std::cout << "audio backend: " << created.runtime->GetConfig().audio.backend
+-            << '\n';
++  if (!created.runtime->GetConfig().audio.native_driver.empty())
++    std::cout << "audio output: native (SDL " << created.runtime->GetConfig().audio.native_driver
++              << ")\n";
++  else
++    std::cout << "audio backend: " << created.runtime->GetConfig().audio.backend << '\n';
+ 
+   std::signal(SIGINT, HandleStopSignal);
+   std::signal(SIGTERM, HandleStopSignal);

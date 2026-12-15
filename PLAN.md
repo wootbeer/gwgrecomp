@@ -306,3 +306,27 @@ Done (2026-12-14) as layered 3D:
   dispatch at that address.
 - Possible: per-star depth from each star's z (offset 8 of its 16-byte
   record) would need a marker per star (about 1000 flushes a frame).
+
+## Native sound output (done, 2026-12-15)
+
+The game's sound (RGLE7D): sound effects are DSP-ADPCM one-shots from the SDK
+sample pack (GameAudioDataWii.spt/.spd) at 32 kHz, linear SRC at ratio 1,
+sent to main L/R and aux A/B/C (the CPU-side AXFX reverb); the music is two
+looping PCM16 voices at 32 kHz (the _Left/_Right .kRAW files, no SRC) on
+main L/R only. Stereo mode, no surround, filters, envelopes or Wii Remote
+speaker in play. Dolphin's AX HLE already mixes those in C++, so rather than
+replace it (risky for no change in sound), the port took over the output:
+- dolphin/0009: with AudioCommon::NativeOutput set, AXWii mixes the music
+  voices (looping PCM16, no aux sends) into a stem of their own and hands
+  effects and music to the callback at output, after the master volume; the
+  game's own output is still the sum. SDL3 is built with audio.
+- ModernGekko/0014: src/runtime/native_audio.cpp (after ortarecomp's mixer)
+  mixes the stems with the volumes, decodes Pro Logic II to 5.1 with
+  Dolphin's SurroundDecoder for sound=surround, and pushes to an SDL3 audio
+  stream, nudging its rate by up to 2% to stay about 60 ms ahead (drops a
+  frame past 250 ms). Dolphin's own backend is set to null meanwhile.
+- Checked with SDL's disk driver: music-only output matched the playing
+  .kRAW track (Loop4 Classic) at 0.9 correlation on both channels; 5.1 has
+  sound in the front, centre and rears.
+Possible next steps: a native AX voice mixer (the full replacement), output
+device choice, headphone virtual surround.

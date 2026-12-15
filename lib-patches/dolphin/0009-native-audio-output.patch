@@ -1,0 +1,140 @@
+diff --git a/Externals/SDL/CMakeLists.txt b/Externals/SDL/CMakeLists.txt
+index 1eb21b4..56c44a4 100644
+--- a/Externals/SDL/CMakeLists.txt
++++ b/Externals/SDL/CMakeLists.txt
+@@ -10,7 +10,8 @@ set(SDL_DISABLE_INSTALL_DOCS ON)
+ set(SDL_INSTALL_TESTS OFF)
+ set(SDL_UNIX_CONSOLE_BUILD ON)
+ 
+-set(SDL_AUDIO OFF)
++# The port plays its sound through SDL (ModernGekko src/runtime/native_audio.cpp).
++set(SDL_AUDIO ON)
+ set(SDL_GPU OFF)
+ set(SDL_CAMERA OFF)
+ set(SDL_TRAY OFF)
+diff --git a/Source/Core/AudioCommon/CMakeLists.txt b/Source/Core/AudioCommon/CMakeLists.txt
+index 2564448..7bede33 100644
+--- a/Source/Core/AudioCommon/CMakeLists.txt
++++ b/Source/Core/AudioCommon/CMakeLists.txt
+@@ -9,6 +9,7 @@ add_library(audiocommon
+   SurroundDecoder.h
+   NullSoundStream.cpp
+   NullSoundStream.h
++  NativeOutput.h
+   WaveFile.cpp
+   WaveFile.h
+ )
+diff --git a/Source/Core/AudioCommon/NativeOutput.h b/Source/Core/AudioCommon/NativeOutput.h
+new file mode 100644
+index 0000000..b2f8339
+--- /dev/null
++++ b/Source/Core/AudioCommon/NativeOutput.h
+@@ -0,0 +1,18 @@
++// Copyright 2026 gwgrecomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++// A host that plays the game's sound itself (instead of through Dolphin's mixer and audio
++// backends) sets this. Dolphin's Wii AX code then mixes the game's music voices into a stem of
++// their own and hands both stems over once per AX frame, on the CPU thread. The game still gets
++// the usual combined output, so its timing and behaviour don't change.
++namespace AudioCommon::NativeOutput
++{
++// Interleaved stereo floats, full scale 1.0, at `rate` Hz (32000 for AX), after the game's master
++// volume. `effects` is everything but the music, Pro Logic II encoding included when the game
++// uses it.
++using FrameCallback = void (*)(const float* effects, const float* music, int frames, int rate);
++
++inline FrameCallback g_frame_callback = nullptr;
++}  // namespace AudioCommon::NativeOutput
+diff --git a/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.cpp b/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.cpp
+index e8b5496..866072d 100644
+--- a/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.cpp
++++ b/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include "Core/HW/DSPHLE/UCodes/AXWii.h"
+ 
++#include "AudioCommon/NativeOutput.h"
++
+ #include <array>
+ 
+ #include "Common/ChunkFile.h"
+@@ -269,6 +271,19 @@ void AXWiiUCode::SetupProcessing(u32 init_addr)
+       {m_samples_wm3, 6},        {m_samples_aux3, 6},
+   }};
+   InitMixingBuffers<3 /*ms*/>(init_addr, buffers);
++  std::fill(std::begin(m_samples_music_left), std::end(m_samples_music_left), 0);
++  std::fill(std::begin(m_samples_music_right), std::end(m_samples_music_right), 0);
++}
++
++// Music, for the native output's music stem: a looping 16-bit PCM voice with no effect sends.
++// (Geometry Wars: Galaxies streams its music that way; its sound effects are ADPCM.)
++static bool IsMusicVoice(const AXPBWii& pb)
++{
++  const auto off = [](const VolumeData& v) { return v.volume == 0 && v.volume_delta == 0; };
++  return pb.audio_addr.sample_format == AUDIOFORMAT_PCM16 && pb.audio_addr.looping &&
++         off(pb.mixer.auxA_left) && off(pb.mixer.auxA_right) && off(pb.mixer.auxA_surround) &&
++         off(pb.mixer.auxB_left) && off(pb.mixer.auxB_right) && off(pb.mixer.auxB_surround) &&
++         off(pb.mixer.auxC_left) && off(pb.mixer.auxC_right) && off(pb.mixer.auxC_surround);
+ }
+ 
+ void AXWiiUCode::AddToLR(u32 val_addr, bool neg)
+@@ -452,6 +467,12 @@ void AXWiiUCode::ProcessPBList(u32 pb_addr)
+ 
+     ReadPB(memory, pb_addr, pb);
+ 
++    if (AudioCommon::NativeOutput::g_frame_callback && IsMusicVoice(pb))
++    {
++      buffers.main_left = m_samples_music_left;
++      buffers.main_right = m_samples_music_right;
++    }
++
+     if (m_old_axwii &&
+         (pb.updates.num_updates[0] | pb.updates.num_updates[1] | pb.updates.num_updates[2]))
+     {
+@@ -595,6 +616,28 @@ void AXWiiUCode::OutputSamples(u32 lr_addr, u32 surround_addr, u16 volume, bool
+                             3 * 32 * sizeof(int));
+   }
+ 
++  if (const auto callback = AudioCommon::NativeOutput::g_frame_callback)
++  {
++    std::array<float, 3 * 32 * 2> effects, music;
++    constexpr float scale = 1.0f / (32768.0f * 32768.0f);
++    for (size_t i = 0; i < volume_ramp.size(); ++i)
++    {
++      const float gain = volume_ramp[i] * scale;  // the ramp is 1.15 fixed point
++      effects[2 * i] = m_samples_main_left[i] * gain;
++      effects[2 * i + 1] = m_samples_main_right[i] * gain;
++      music[2 * i] = m_samples_music_left[i] * gain;
++      music[2 * i + 1] = m_samples_music_right[i] * gain;
++    }
++    callback(effects.data(), music.data(), static_cast<int>(volume_ramp.size()), 32000);
++
++    // The game's own output is the sum, as without the split.
++    for (size_t i = 0; i < volume_ramp.size(); ++i)
++    {
++      m_samples_main_left[i] += m_samples_music_left[i];
++      m_samples_main_right[i] += m_samples_music_right[i];
++    }
++  }
++
+   // Clamp internal buffers to 16 bits.
+   for (size_t i = 0; i < volume_ramp.size(); ++i)
+   {
+diff --git a/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.h b/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.h
+index b3c43b8..92f4ebc 100644
+--- a/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.h
++++ b/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.h
+@@ -26,6 +26,10 @@ protected:
+   int m_samples_auxC_surround[32 * 3]{};
+ 
+   // Wiimote buffers
++  // The music voices' own stem, for AudioCommon::NativeOutput.
++  int m_samples_music_left[32 * 3]{};
++  int m_samples_music_right[32 * 3]{};
++
+   int m_samples_wm0[6 * 3]{};
+   int m_samples_aux0[6 * 3]{};
+   int m_samples_wm1[6 * 3]{};

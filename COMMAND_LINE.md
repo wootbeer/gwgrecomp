@@ -35,6 +35,10 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--stereo-convergence <n>` | `stereo_convergence` | `0` to `200`, default `100` |
 | `--stereo-swap` | `stereo_swap` | `true`, `false` |
 | `--sound <mode>` | `sound` | `stereo` (default), `surround`, `prologic` |
+| `--audio-output <output>` | `audio_output` | `native` (default), `dolphin` |
+| `--volume <n>` | `volume` | `0` to `100`, default `100` |
+| `--music-volume <n>` | `music_volume` | `0` to `100`, default `100` |
+| `--effects-volume <n>` | `effects_volume` | `0` to `100`, default `100` |
 | `--skip-intro <mode>` | `skip_intro` | `press` (default: any button skips the safety and logo screens), `auto` (skip without a press), `off` |
 | `--scheme <scheme>` | `scheme` | `twinstick` (default), `mouse` |
 | `--show-fps`, `--hide-fps` | `show_fps_in_title` | `true`, `false` |
@@ -80,7 +84,7 @@ the program's folder can't be written to, the profile folder is used.
 
 | Option | |
 |-|-|
-| `--audio <backend>` | Dolphin's audio backend, e.g. `Cubeb`, `Pulse`, `ALSA` |
+| `--audio <backend>` | Dolphin's audio backend with `audio_output=dolphin`, e.g. `Cubeb`, `Pulse`, `ALSA` |
 | `--title <text>` | window title |
 | `--wayland`, `-X11` | Linux window system (X11 by default) |
 | `--headless` | no window and no sound (for automated tests) |

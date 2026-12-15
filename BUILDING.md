@@ -240,6 +240,22 @@ aspect=4:3
 sound=surround
 ```
 
+The sound plays through the port's own output (`audio_output=native`, the
+default): the game's voices are still mixed by Dolphin's AX code, but the
+music and the effects come out as separate parts, are mixed in float with
+your volumes and play through SDL3, kept about 60 ms ahead of the speakers.
+`audio_output=dolphin` uses Dolphin's mixer and backends instead (`--audio`
+picks the backend); the port falls back to that by itself if no sound device
+opens.
+
+| Key | |
+|-|-|
+| `volume=` | 0-100, everything (default 100) |
+| `music_volume=` | 0-100, the music (native output) |
+| `effects_volume=` | 0-100, everything but the music (native output) |
+
+The launcher has the three as sliders.
+
 Compiled shaders are kept in `user/Cache/Shaders`, so the stutter while new
 effects first show up only happens once. Delete that folder if a graphics
 driver update makes things look wrong.
