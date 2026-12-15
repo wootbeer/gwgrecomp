@@ -1,0 +1,78 @@
+# Android port: plan
+
+Status: planned, nothing built yet (2026-12-15). Written so the work can start
+without re-deciding anything. The first step needs the Android SDK and NDK
+(their licences are the owner's to accept).
+
+## Decisions
+
+- **Same app shell as the owner's other Android ports** (ortarecomp, warecomp,
+  snprecomp, btgarecomp): `android/` here, opened in Android Studio, Run
+  installs a debug APK. ortarecomp is the closest model: it is on SDL3, as we
+  are (Dolphin's `Externals/SDL`), so SDL's own Android pieces do the work:
+  `SDLActivity` hosts the game, SDL's file dialog is the document picker,
+  SDL reads `content://` files, SDL's gamepads.
+- **Touch controls from descore** (the owner's, as in snprecomp and
+  ortarecomp): `TouchControlsView` over SDL's surface, fed into player 1.
+  Auto hides them while a gamepad is connected.
+- **Your own disc, no game data in the repo.** The game code is recompiled
+  from your `main.dol` on your computer and cross-compiled for arm64 into the
+  APK you build, as the desktop builds compile it on your computer. The app
+  asks for your disc image on first start, checks `main.dol`'s SHA-1 and
+  extracts it into app storage. A packaging check fails the build if disc
+  files (`*.iso`, `*.rvz`, `*.wbfs`, `*.dol`, `game/`) end up in the APK.
+  Release APKs that contain the compiled game code need the owner's say first
+  (btgarecomp's choice was to ship it; ask before doing the same here).
+- arm64-v8a only. Match ortarecomp: compileSdk/targetSdk 35, minSdk 30,
+  NDK 28.2.13676358, AGP and Gradle wrapper as there (Gradle 9.5.0).
+- Renderer: Vulkan (Dolphin's backend already has the Android surface path,
+  `WindowSystemType::Android` with an `ANativeWindow`). OpenGL ES as fallback
+  later if a device needs it.
+
+## Found so far (by reading the code)
+
+- **The game code is portable.** DolRecomp's C output
+  (`modules/RGLE7D/*/dolrecomp-output/generated`) and ModernGekko's runtime
+  use no x86 intrinsics. The module is built by a small CMake project
+  (`module-build/`), so the NDK's toolchain file is enough to build it for
+  arm64. It is loaded with Dolphin's `Common::DynamicLibrary` (dlopen), which
+  works from the APK's native library folder.
+- **Window**: ModernGekko opens its window through Dolphin's NoGUI
+  `Platform` (X11, Win32, macOS, headless); there is no Android one. Add a
+  `PlatformAndroid` that takes the `ANativeWindow` from SDL's window
+  (`SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER`) and handles surface loss on
+  pause/resume.
+- **Dolphin's Android core calls Java** through `Source/Android/jni`
+  (`IDCache`, `AndroidCommon`) for `content://` files (Common/FileUtil,
+  IOFile, FileSearch), its input, OpenSL audio and more. Those expect
+  Dolphin's own Java app. We keep files as plain paths in app storage, so a
+  small stand-in for `AndroidCommon`/`IDCache` (no content URIs, which SDL
+  handles before the core sees a path) avoids bringing in Dolphin's Java
+  side. Input comes from SDL, sound from our native output (SDL3).
+- ModernGekko's CMake already skips one desktop-only file on Android
+  (`InputOverrider.cpp`); expect more such guards (X11, GTK, the launcher).
+- Host tools are not cross-compiled: `moderngekko-port` (DolRecomp) and
+  `dolphin-tool` run on the desktop. Gradle takes the generated module
+  sources from the desktop checkout (`make recompile` first) and stops with
+  a clear message if they are missing.
+
+## Steps
+
+1. **Builds and boots**: the Android CMake path (`libmain.so` with SDL,
+   ModernGekko and Dolphin's core; the module `libgRGLE7D_recomp.so`),
+   `PlatformAndroid`, the `AndroidCommon` stand-in, app storage paths,
+   logcat logging. Settings from `config.ini` as on desktop. Try on the
+   owner's Retroid Pocket 6 with its built-in controller.
+2. **First-start setup**: disc image picker, extraction with Dolphin's
+   DiscIO (the code behind `dolphin-tool extract`), SHA-1 check, our default
+   GameSettings and Hacks list.
+3. **Touch controls** (descore): left stick moves, right stick aims and
+   fires (the game's twin-stick Classic Controller), bomb, pause/menu, A/B
+   for menus. Size and opacity options.
+4. **Settings on Android**: a small settings screen in place of the desktop
+   launcher (graphics, sound, controls, Hacks page).
+5. **Performance and GPUs**: frame pacing, bloom on Adreno and Mali, the
+   lessons from snprecomp/warecomp (Mali, Samsung) and ortarecomp (custom
+   Turnip driver picker). Lossless Scaling stays off on Android (ortarecomp
+   measured it too slow on Adreno).
+6. Netplay and leaderboards later.
