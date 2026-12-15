@@ -164,7 +164,6 @@ Build steps are in [README.md](README.md).
    and its "didn't start last time" fallback; not yet tried on a device). Lossless Scaling stays off on Android (ortarecomp
    measured it too slow on Adreno).
 6. Netplay and leaderboards later. Leaderboards: done (2026-12-15).
-   Netplay (2026-12-15): the launcher's Netplay page is shared with the
-   desktop and the lobby runs in the app's window (ModernGekko/0022); a
-   session now reaches the game and stays in step, single core
-   (ModernGekko/0023; PLAN.md); not yet tried on phones.
+   Netplay (2026-12-15): btgarecomp's session layer (PLAN.md, "Netplay"),
+   dual core; the touch controls drive this phone's own port; not yet
+   tried on phones.

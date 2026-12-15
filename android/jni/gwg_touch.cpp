@@ -17,6 +17,7 @@ extern "C" {
 }
 
 #include "frontend_config.hpp"
+#include "moderngekko/lockstep.hpp"
 
 #include "Core/Core.h"
 #include "Core/System.h"
@@ -44,7 +45,9 @@ const ControlID kControls[BUTTON_COUNT][2] = {
     {ControlID::CLASSIC_L_DIGITAL, ControlID::CLASSIC_L_ANALOG},
     {ControlID::CLASSIC_PLUS_BUTTON, ControlID::CLASSIC_PLUS_BUTTON},
 };
-constexpr int kPlayer = 0;
+// The Wii Remote the touch controls drive: player 1's, or online this
+// phone's own player's.
+int Player() { return moderngekko::lockstep::LocalPort(); }
 constexpr int kMoveStick = 0, kAimStick = 1;
 
 bool initialized, gamepad_connected, overrider_registered;
@@ -66,9 +69,9 @@ void OnKey(unsigned char key, int down) {
     return;
   for (const ControlID control : kControls[key]) {
     if (down)
-      ciface::Touch::SetControlState(kPlayer, control, 1.0);
+      ciface::Touch::SetControlState(Player(), control, 1.0);
     else
-      ciface::Touch::ClearControlState(kPlayer, control);
+      ciface::Touch::ClearControlState(Player(), control);
   }
 }
 
@@ -81,12 +84,12 @@ void OnStick(int index, float x, float y) {
   const ControlID cx = move ? ControlID::CLASSIC_LEFT_STICK_X : ControlID::CLASSIC_RIGHT_STICK_X;
   const ControlID cy = move ? ControlID::CLASSIC_LEFT_STICK_Y : ControlID::CLASSIC_RIGHT_STICK_Y;
   if (x == 0.0f && y == 0.0f) {
-    ciface::Touch::ClearControlState(kPlayer, cx);
-    ciface::Touch::ClearControlState(kPlayer, cy);
+    ciface::Touch::ClearControlState(Player(), cx);
+    ciface::Touch::ClearControlState(Player(), cy);
     return;
   }
-  ciface::Touch::SetControlState(kPlayer, cx, std::clamp(x, -1.0f, 1.0f));
-  ciface::Touch::SetControlState(kPlayer, cy, std::clamp(-y, -1.0f, 1.0f));
+  ciface::Touch::SetControlState(Player(), cx, std::clamp(x, -1.0f, 1.0f));
+  ciface::Touch::SetControlState(Player(), cy, std::clamp(-y, -1.0f, 1.0f));
 }
 
 void ReleaseAll() {
@@ -95,7 +98,7 @@ void ReleaseAll() {
   if (!overrider_registered)
     return;
   for (int i = ControlID::FIRST_WII_CONTROL; i <= ControlID::LAST_WII_CONTROL; ++i)
-    ciface::Touch::ClearControlState(kPlayer, static_cast<ControlID>(i));
+    ciface::Touch::ClearControlState(Player(), static_cast<ControlID>(i));
 }
 
 // Both sticks low in the corners, where thumbs rest; BOMB just above the aim
@@ -230,14 +233,14 @@ JNIEXPORT jstring JNICALL TOUCH_JNI(nativeButtonLabel)(JNIEnv *env, jclass, jint
 
 // Bit 0: the game is running, so touch is for the controls (before that, and
 // while it is paused in the background, touches are let through). The first
-// time, hooks the controls into player 1's emulated Wii Remote and Classic
+// time, hooks the controls into this player's (player 1's offline) emulated Wii Remote and Classic
 // Controller (they exist once the game has booted).
 JNIEXPORT jint JNICALL TOUCH_JNI(nativePoll)(JNIEnv *, jclass) {
   const bool running = Core::GetState(Core::System::GetInstance()) == Core::State::Running;
   if (running && !overrider_registered) {
-    ciface::Touch::RegisterWiiInputOverrider(kPlayer);
+    ciface::Touch::RegisterWiiInputOverrider(Player());
     overrider_registered = true;
-    SDL_Log("touch: controls hooked into player 1");
+    SDL_Log("touch: controls hooked into player %d", Player() + 1);
   }
   return running ? 1 : 0;
 }

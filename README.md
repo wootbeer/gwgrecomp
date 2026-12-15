@@ -18,7 +18,7 @@ Status: early work. Plays on Linux (built from source); Windows builds in CI but
 - Stereoscopic 3D with depth by layer (stars behind, playfield on the screen, HUD in front): side by side for 3D TVs, full side by side for VR headsets and viewers, top and bottom, red/cyan, passive
 - Native sound output (SDL3, float) with separate music and effects volume, and 5.1 from the game's surround mix (done)
 - Gamepad twin-stick, keyboard and mouse, Wii Remote pointer, touch controls on Android
-- Netplay co-op
+- Netplay for up to 4 players: lockstep input exchange at the game's controller update, join by address or code, UPnP, the host's save shared ([tools/matchmaker/](tools/matchmaker/README.md) for codes; not deployed yet)
 - Online leaderboards on a free Cloudflare Worker, opt-in, never with hacks on ([leaderboard/](leaderboard/README.md); code done, server not deployed yet)
 - Lambda unlocked without a DS (done)
 - True widescreen and ultrawide (more of the playfield, nothing stretched), and 4:3 (done)

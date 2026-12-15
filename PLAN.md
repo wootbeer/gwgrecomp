@@ -279,26 +279,38 @@ To do (Android unless noted):
      post while it was down was retried, and the bests sent are kept in
      `user/leaderboard.ini`. Not yet seen: a real game-over insert into a
      table (no run here scored over 10,000).
-6. **Netplay**: btgarecomp's session layer; inputs exchanged at
-   `WPADRead`; deterministic seeds (RNG/time) across PCs.
-   - **State (2026-12-15).** What runs today is ModernGekko's own netplay
-     (Dolphin's NetPlayClient/Server, direct IP; `tools/netplay_session.cpp`),
-     not btgarecomp's. Its launcher page is now shared by the desktop and
-     Android launchers (`ui::DrawNetplay`), and its lobby runs on Android
-     (the app's window and style, Back/Leave, background, error messages;
-     `ModernGekko/0022`). Tested on the desktop over localhost: host and
-     join connect, both lobbies list both players, Ready and Start boot
-     both games. At first neither game got to its first picture: with dual
-     core, netplay's deterministic GPU mode left the CPU thread idling in the
-     Wii OS scheduler (0x800a0f34) and the video thread waiting. Netplay now
-     runs single core (`ModernGekko/0023`), and both games draw and stay in
-     step (localhost, about 8 minutes, no desync; one player's A press moves
-     both past the safety screens). The intro skip is off in netplay (its
-     logo-timer writes would desync players with different settings), and
-     it now works without automation (it only tapped A when automation had
-     registered the input overrider). Still to do: a game played through
-     over a real network and on phones; the processes ignore SIGTERM. Later,
-     maybe: btgarecomp's session layer as planned.
+6. **Netplay**: btgarecomp's session layer (`tools/netplay/`, namespace
+   `mgnet`): lockstep UDP through the host, join codes and public games
+   through the matchmaker Worker (`tools/matchmaker/`), UPnP, chat. Dolphin's
+   NetPlayClient/Server is no longer used.
+   - **Where input is exchanged.** `src/runtime/lockstep.cpp` hooks the
+     game's update-all-controllers function (0x80052D30). On entry it hashes
+     the four controller objects and the rand seed; on return it sends this
+     PC's player's read (probe result, extension type, mode, flag and the
+     54/50-byte status, Home masked) and writes every port's object from the
+     exchanged reads, as the game's own update would. WPADProbe (0x800E891C)
+     is replaced: the update's call for this PC's channel asks the real Wii
+     Remote, every other call answers from the exchanged reads, so menus
+     that probe channels directly agree on every PC. srand gets a fixed seed.
+     Each PC's own controls drive its own port's emulated Wii Remote, so
+     rumble and the speaker stay local.
+   - **Dual core stays on.** A sync test (`GWG_SYNCTEST=record:<file>` /
+     `replay:<file>`) recorded a full planet game (score 6,600) with dual
+     core on software Vulkan at about 2 FPS, and replayed it dual core
+     headless at full speed: the rand state matched on all 7,936 frames and
+     the replay ended on the same 6,600 results screen. The game's state
+     only depends on the controller reads, not on CPU/GPU timing.
+   - **Session.** The host's settings (widescreen, aspect) and its save
+     (gwgsave.dat, sent in 1 KiB chunks) go to every player; each PC plays
+     from a session Wii root (`user/NetplaySession`) so its own save is not
+     changed. Intro skip and Gecko codes are off online; the widescreen
+     camera patch runs at the exchange point.
+   - **Tested (2026-12-15).** Two games over localhost, dual core, Null
+     graphics: lobby, save transfer, Ready/Start, 12,600 read sweeps at
+     input delay 1 with scripted input from both players and no state
+     mismatch. Not yet: a real network, phones, a public matchmaker (the
+     Worker isn't deployed; `MATCHMAKER_URL` / `-PmatchmakerUrl` builds it
+     in, `GWG_MATCHMAKER` sets one for a launch), sending chat from the game.
 7. **Android**: arm64 ModernGekko, DesCore launcher and touch controls.
 
 ## Stereoscopic 3D depth (done: layered)

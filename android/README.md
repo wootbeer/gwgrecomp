@@ -63,15 +63,16 @@ Settings are saved in `user/config.ini` as on the desktop; the touch controls' a
 
 ## Netplay
 
-The launcher's **Netplay** page is the desktop's: nickname, host address, UDP port and input
-buffer, then **Host** or **Join**. Hosting shows your addresses in the lobby; the other player
-(on a phone or a PC) joins one of them, everyone presses **Ready**, and the host presses
-**Start**. Player 1 on each device is the first gamepad, or the touch controls without one.
-**Leave** or Back leaves the lobby, which closes the app (as the end of a game does); a host or
-join that fails says why first.
+The launcher's **Netplay** page is the desktop's: nickname, join code or host address, UDP port
+and input buffer, then **Host** or **Join**. The host's lobby shows its addresses (and a join
+code when a matchmaker is built in); the other player (on a phone or a PC) enters one, presses
+**Ready**, and the host presses **Start**. Each device's player is its first gamepad, or the
+touch controls without one; the touch controls drive that player's own Wii Remote. The host's
+settings and save are used for the session (your own save isn't changed). **Leave** or Back
+leaves the lobby.
 
-Sessions start and stay in step (tested on a PC over localhost); not yet tried on phones. The
-intro skip is off in netplay: press A on the safety screens. See PLAN.md, "Netplay".
+Tested on a PC over localhost; not yet tried on phones. The intro skip is off in netplay: press
+A on the safety screens. See PLAN.md, "Netplay".
 
 ## GPU drivers (Snapdragon)
 

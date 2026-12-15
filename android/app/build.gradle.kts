@@ -57,6 +57,10 @@ android {
                 (project.findProperty("leaderboardUrl") as String?)?.let {
                     arguments += "-DMODERNGEKKO_LEADERBOARD_URL=$it"
                 }
+                // The netplay join-code server built in: -PmatchmakerUrl=https://...
+                (project.findProperty("matchmakerUrl") as String?)?.let {
+                    arguments += "-DMODERNGEKKO_MATCHMAKER_URL=$it"
+                }
                 if (generatedDir != null) {
                     arguments += "-DGWG_GENERATED_DIR=${generatedDir.absolutePath.replace('\\', '/')}"
                 }
