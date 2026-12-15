@@ -281,6 +281,18 @@ To do (Android unless noted):
      table (no run here scored over 10,000).
 6. **Netplay**: btgarecomp's session layer; inputs exchanged at
    `WPADRead`; deterministic seeds (RNG/time) across PCs.
+   - **State (2026-12-15).** What runs today is ModernGekko's own netplay
+     (Dolphin's NetPlayClient/Server, direct IP; `tools/netplay_session.cpp`),
+     not btgarecomp's. Its launcher page is now shared by the desktop and
+     Android launchers (`ui::DrawNetplay`), and its lobby runs on Android
+     (the app's window and style, Back/Leave, background, error messages;
+     `ModernGekko/0022`). Tested on the desktop over localhost: host and
+     join connect, both lobbies list both players, Ready and Start boot
+     both games. **But neither game gets to its first picture** (0 frames
+     after 8 minutes, the CPU thread busy in game code; a solo game draws
+     within 40 s on the same machine), and the processes ignore SIGTERM.
+     Not yet looked into. Next: either find what the game waits on under
+     Dolphin netplay, or move to btgarecomp's session layer as planned.
 7. **Android**: arm64 ModernGekko, DesCore launcher and touch controls.
 
 ## Stereoscopic 3D depth (done: layered)

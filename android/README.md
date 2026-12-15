@@ -57,9 +57,21 @@ In the game, press the phone's Back button for the touch settings: show them aut
 
 Each start opens the launcher, the same as the desktop one: **Play** (from a savestate if you
 pick one), **Quit**, and the settings pages (Display, Picture, 3D, Sound, Controls, Gameplay,
-Advanced, Hacks, Online), with touch, a gamepad or a keyboard. Back goes back a page, or quits on the first.
+Advanced, Hacks, Online, Netplay), with touch, a gamepad or a keyboard. Back goes back a page, or quits on the first.
 Settings are saved in `user/config.ini` as on the desktop; the touch controls' are there too
 (`[Touch]`), shared with the in-game Back dialog.
+
+## Netplay
+
+The launcher's **Netplay** page is the desktop's: nickname, host address, UDP port and input
+buffer, then **Host** or **Join**. Hosting shows your addresses in the lobby; the other player
+(on a phone or a PC) joins one of them, everyone presses **Ready**, and the host presses
+**Start**. Player 1 on each device is the first gamepad, or the touch controls without one.
+**Leave** or Back leaves the lobby, which closes the app (as the end of a game does); a host or
+join that fails says why first.
+
+Not working yet: the game doesn't get to its first picture in a netplay session (desktop
+too); see PLAN.md, "Netplay".
 
 ## GPU drivers (Snapdragon)
 

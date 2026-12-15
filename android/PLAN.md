@@ -163,4 +163,7 @@ Build steps are in [README.md](README.md).
    through Dolphin's own libadrenotools loader, with ortarecomp's installer
    and its "didn't start last time" fallback; not yet tried on a device). Lossless Scaling stays off on Android (ortarecomp
    measured it too slow on Adreno).
-6. Netplay and leaderboards later.
+6. Netplay and leaderboards later. Leaderboards: done (2026-12-15).
+   Netplay (2026-12-15): the launcher's Netplay page is shared with the
+   desktop and the lobby runs in the app's window (ModernGekko/0022); a
+   session doesn't yet reach the game's first picture (PLAN.md).

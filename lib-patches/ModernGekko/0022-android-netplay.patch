@@ -1,0 +1,718 @@
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 74690db..37b3745 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -945,6 +945,8 @@ void DiscardProfileForOtherScheme(const fs::path &user_directory) {
+   fs::remove(path, ec);
+ }
+ 
++std::string KeyboardDevice() { return std::string(kKeyboardDevice); }
++
+ bool EnsureKeyboardControllerConfig(const fs::path &user_directory,
+                                     std::string *message) {
+   if (ControllerConfigExists(user_directory)) {
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index 65c0c92..b315d4c 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -129,6 +129,9 @@ bool EnsureControllerConfig(const std::filesystem::path &user_directory,
+ bool EnsureControllerConfig(const std::filesystem::path &user_directory,
+                             std::string_view controller, std::string *message);
+ #ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++// Dolphin's name for the keyboard and mouse here (on Android, a device that
++// isn't there: the touch controls drive player 1 without one).
++std::string KeyboardDevice();
+ // No gamepad chosen: a profile for the keyboard alone, if there is none.
+ bool EnsureKeyboardControllerConfig(const std::filesystem::path &user_directory,
+                                     std::string *message);
+diff --git a/tools/launcher_android.cpp b/tools/launcher_android.cpp
+index 9a9f06b..f6e371a 100644
+--- a/tools/launcher_android.cpp
++++ b/tools/launcher_android.cpp
+@@ -115,6 +115,7 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+   int selected_savestate = -1;
+   ui::SettingsState settings;
+   enum class Result { None, Play, Quit } result = Result::None;
++  ui::NetplayAction netplay = ui::NetplayAction::None;
+   bool background = false;
+ 
+   while (result == Result::None) {
+@@ -152,6 +153,12 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+                      ImGuiWindowFlags_NoSavedSettings);
+     ui::DrawHeader(settings, MODERNGEKKO_DEFAULT_WINDOW_TITLE);
+     if (ui::DrawPage(settings, config, user_directory, game_id, scale)) {
++      if (settings.page == ui::Page::Netplay) {
++        netplay = ui::DrawNetplay(settings, config, user_directory, scale,
++                                  game_id.empty() ? "No game found." : "");
++        if (netplay != ui::NetplayAction::None)
++          result = Result::Play;
++      }
+       ui::DrawBackButton(settings, scale);
+     } else {
+       if (!config_error.empty())
+@@ -217,6 +224,20 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+   if (result != Result::Play)
+     return std::nullopt;
+   std::vector<std::string> arguments;
++  if (netplay != ui::NetplayAction::None) {
++    // The lobby, then the game (moderngekko_run.cpp, netplay_session.cpp).
++    // Every player starts from the same boot, so no savestate.
++    if (netplay == ui::NetplayAction::Host) {
++      arguments.emplace_back("--netplay-host");
++    } else {
++      arguments.emplace_back("--netplay-join");
++      arguments.emplace_back(config.netplay_address);
++    }
++    arguments.insert(arguments.end(),
++                     {"--netplay-port", std::to_string(config.netplay_port), "--nickname",
++                      config.netplay_nickname, "--buffer", config.netplay_buffer});
++    return arguments;
++  }
+   if (selected_savestate >= 0) {
+     arguments.emplace_back("--load-state");
+     arguments.emplace_back(
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index 55437d3..f9f237f 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -598,15 +598,6 @@ int main(int argc, char** argv)
+   // Display, Picture, 3D, Sound, Controls, Gameplay, Advanced and Hacks.
+   namespace ui = moderngekko::frontend::ui;
+   ui::SettingsState settings;
+-  std::array<char, 31> netplay_nickname{};
+-  std::array<char, 256> netplay_address{};
+-  std::snprintf(netplay_nickname.data(), netplay_nickname.size(), "%s",
+-                config.netplay_nickname.c_str());
+-  std::snprintf(netplay_address.data(), netplay_address.size(), "%s",
+-                config.netplay_address.c_str());
+-  int netplay_port = config.netplay_port;
+-  bool automatic_buffer = config.netplay_buffer == "auto";
+-  int manual_buffer = automatic_buffer ? 5 : std::stoi(config.netplay_buffer);
+ 
+   // StateSaves is Dolphin's own state directory, so states written in-game land
+   // here without any extra configuration and show up on the next launch.
+@@ -850,87 +841,25 @@ int main(int argc, char** argv)
+     };
+     const auto draw_netplay = [&]
+     {
+-      if (ui::BeginRows("netplay"))
+-      {
+-        ui::Row("Nickname");
+-        ImGui::InputText("##nickname", netplay_nickname.data(), netplay_nickname.size());
+-        ui::RowHelp("");
+-        ui::Row("Host address");
+-        ImGui::InputText("##address", netplay_address.data(), netplay_address.size());
+-        ui::RowHelp("To join: the host's IP address or name.");
+-        ui::Row("UDP port");
+-        ImGui::InputInt("##port", &netplay_port);
+-        netplay_port = std::clamp(netplay_port, 1, 65535);
+-        ui::RowHelp("The host forwards it on their router.");
+-        ui::Row("Automatic input buffer");
+-        ImGui::Checkbox("##auto_buffer", &automatic_buffer);
+-        ui::RowHelp("Picked from the connection.");
+-        if (!automatic_buffer)
+-        {
+-          ui::Row("Buffer frames");
+-          ImGui::SliderInt("##buffer", &manual_buffer, 1, 20);
+-          ui::RowHelp("More is smoother on a slow connection, with more delay.");
+-        }
+-        ui::EndRows();
+-      }
+-      ui::RowHelp("Every player needs the same disc, release and hacks.");
+-      ImGui::Spacing();
+-      if (!current_metadata)
+-      {
+-        ImGui::TextDisabled("Choose your disc first (Game disc).");
++      const ui::NetplayAction action =
++          ui::DrawNetplay(settings, config, user_directory, scale,
++                          current_metadata ? std::string() : "Choose your disc first (Game disc).");
++      if (action == ui::NetplayAction::None || !ensure_controller())
+         return;
+-      }
+-      if (ImGui::Button("Host", ImVec2(180 * scale, 42 * scale)))
++      config.controllers = configured_controllers.empty()
++                               ? std::vector<std::string>{selected_controller}
++                               : configured_controllers;
++      config.controller = config.controllers.front();
++      std::string error;
++      if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
+       {
+-        if (ensure_controller())
+-        {
+-          config.netplay_nickname = netplay_nickname.data();
+-          config.netplay_address = netplay_address.data();
+-          config.netplay_port = static_cast<std::uint16_t>(netplay_port);
+-          config.netplay_buffer = automatic_buffer ? "auto" : std::to_string(manual_buffer);
+-          config.controllers = configured_controllers.empty()
+-                                   ? std::vector<std::string>{selected_controller}
+-                                   : configured_controllers;
+-          config.controller = config.controllers.front();
+-          std::string error;
+-          if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
+-          {
+-            launch_mode = LaunchMode::Host;
+-            done = true;
+-          }
+-          else
+-          {
+-            std::lock_guard lock(dialog.mutex);
+-            dialog.error = std::move(error);
+-          }
+-        }
++        launch_mode = action == ui::NetplayAction::Host ? LaunchMode::Host : LaunchMode::Join;
++        done = true;
+       }
+-      ImGui::SameLine();
+-      ImGui::SameLine();
+-      if (ImGui::Button("Join", ImVec2(180 * scale, 42 * scale)))
++      else
+       {
+-        if (ensure_controller())
+-        {
+-          config.netplay_nickname = netplay_nickname.data();
+-          config.netplay_address = netplay_address.data();
+-          config.netplay_port = static_cast<std::uint16_t>(netplay_port);
+-          config.netplay_buffer = automatic_buffer ? "auto" : std::to_string(manual_buffer);
+-          config.controllers = configured_controllers.empty()
+-                                   ? std::vector<std::string>{selected_controller}
+-                                   : configured_controllers;
+-          config.controller = config.controllers.front();
+-          std::string error;
+-          if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
+-          {
+-            launch_mode = LaunchMode::Join;
+-            done = true;
+-          }
+-          else
+-          {
+-            std::lock_guard lock(dialog.mutex);
+-            dialog.error = std::move(error);
+-          }
+-        }
++        std::lock_guard lock(dialog.mutex);
++        dialog.error = std::move(error);
+       }
+     };
+ 
+@@ -1171,41 +1100,12 @@ int main(int argc, char** argv)
+             launch_error =
+                 "The game process could not be monitored: " + std::string(SDL_GetError());
+           }
+-          else if (launch_mode == LaunchMode::Join)
+-          {
+-            switch (static_cast<moderngekko::frontend::NetplayExitCode>(exit_code))
+-            {
+-            case moderngekko::frontend::NetplayExitCode::VersionMismatch:
+-              launch_error = "The host is running an incompatible netplay build. Both "
+-                             "players must use the same release.";
+-              break;
+-            case moderngekko::frontend::NetplayExitCode::CompatibilityMismatch:
+-              launch_error = "The extracted game or recomp module does not match the "
+-                             "host. Both players need the same game revision and "
+-                             "release.";
+-              break;
+-            case moderngekko::frontend::NetplayExitCode::RoomFull:
+-              launch_error = "All four controller slots are already occupied.";
+-              break;
+-            case moderngekko::frontend::NetplayExitCode::GameRunning:
+-              launch_error = "The host has already started the game.";
+-              break;
+-            case moderngekko::frontend::NetplayExitCode::ServerFull:
+-              launch_error = "The netplay server is full.";
+-              break;
+-            case moderngekko::frontend::NetplayExitCode::NicknameRejected:
+-              launch_error = "The nickname was rejected by the host.";
+-              break;
+-            default:
+-              launch_error = "Could not reach the netplay host. Check the host name, UDP "
+-                             "port, and firewall.";
+-              break;
+-            }
+-          }
+-          else if (launch_mode == LaunchMode::Host)
++          else if (launch_mode == LaunchMode::Join || launch_mode == LaunchMode::Host)
+           {
+-            launch_error = "Could not create the netplay session. Check the UDP port "
+-                           "and firewall settings.";
++            launch_error = moderngekko::frontend::NetplayExitMessage(
++                launch_mode == LaunchMode::Host ? moderngekko::frontend::NetplayRole::Host
++                                                : moderngekko::frontend::NetplayRole::Join,
++                exit_code);
+           }
+           else
+           {
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 6fd2c6f..8c8e717 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -31,6 +31,7 @@
+ #ifdef __ANDROID__
+ // SDLActivity calls SDL_main; SDL_main.h renames main to it.
+ #include <SDL3/SDL_main.h>
++#include <SDL3/SDL_messagebox.h>
+ #include <android/log.h>
+ #include <unistd.h>
+ #endif
+@@ -717,6 +718,15 @@ int RunMain(int argc, char **argv) {
+             : netplay_controllers;
+     if (options.controllers.empty() && !frontend_config.controller.empty())
+       options.controllers.push_back(frontend_config.controller);
++#if defined(__ANDROID__) && defined(MODERNGEKKO_WII_CLASSIC_CONTROLLERS)
++    // Nothing chosen (Android has no controller picker): the first gamepad,
++    // or none and the touch controls, as a game on its own starts.
++    if (options.controllers.empty()) {
++      const std::string gamepad = moderngekko::frontend::FirstGamepadDevice();
++      options.controllers.push_back(gamepad.empty() ? moderngekko::frontend::KeyboardDevice()
++                                                    : gamepad);
++    }
++#endif
+     if (options.controllers.empty()) {
+       std::cerr << "netplay requires at least one selected controller\n";
+       return 2;
+@@ -752,8 +762,22 @@ int RunMain(int argc, char **argv) {
+       return 2;
+     }
+     std::cerr << "netplay: runner started\n";
++#ifdef __ANDROID__
++    // No launcher process to tell the player what went wrong: say it here.
++    const moderngekko::frontend::NetplayRole role = options.role;
++    const int netplay_result = moderngekko::frontend::RunNetplayLobby(
++        std::move(config), std::move(frontend_config), std::move(options));
++    if (netplay_result != 0) {
++      const std::string message =
++          moderngekko::frontend::NetplayExitMessage(role, netplay_result);
++      std::cerr << "netplay: " << message << '\n';
++      SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Netplay", message.c_str(), nullptr);
++    }
++    return netplay_result;
++#else
+     return moderngekko::frontend::RunNetplayLobby(
+         std::move(config), std::move(frontend_config), std::move(options));
++#endif
+   }
+ 
+   auto created = moderngekko::Runtime::Create(std::move(config));
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index f672201..8bb9c36 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -15,6 +15,10 @@
+ 
+ #include <SDL3/SDL.h>
+ #include <imgui.h>
++#ifdef __ANDROID__
++#include "Common/FileUtil.h"
++#include "settings_ui.hpp"
++#endif
+ #include <imgui_impl_sdl3.h>
+ #include <imgui_impl_sdlrenderer3.h>
+ 
+@@ -278,63 +282,103 @@ private:
+ class LobbyWindow {
+ public:
+   bool Open(WindowSystem window_system) {
+-#if defined(__linux__)
++#if defined(__linux__) && !defined(__ANDROID__)
+     SDL_SetHint(SDL_HINT_VIDEO_DRIVER,
+                 window_system == WindowSystem::Wayland ? "wayland" : "x11");
++#else
++    (void)window_system;
+ #endif
+     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
+       return false;
+-    const float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
++#ifdef __ANDROID__
++    // The app's one window, as the launcher's (launcher_android.cpp): its
++    // look and sizes, Back to leave, touch to scroll.
++    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
++    m_window = SDL_CreateWindow(NetplayTitle(" Lobby").c_str(), 0, 0,
++                                SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
++    if (!m_window)
++      return false;
++    const float density = SDL_GetWindowPixelDensity(m_window);
++    m_scale = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(m_window));
++    if (m_scale <= 0)
++      m_scale = 1;
++    if (density > 0)
++      m_scale /= density;
++#else
++    m_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+     m_window = SDL_CreateWindow(
+-        NetplayTitle(" Lobby").c_str(), static_cast<int>(820 * scale),
+-        static_cast<int>(600 * scale),
++        NetplayTitle(" Lobby").c_str(), static_cast<int>(820 * m_scale),
++        static_cast<int>(600 * m_scale),
+         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+     if (!m_window)
+       return false;
+-    m_renderer = SDL_CreateRenderer(m_window, "vulkan");
+-    if (!m_renderer)
+-      m_renderer = SDL_CreateRenderer(m_window, nullptr);
+-    if (!m_renderer)
+-      return false;
+-    SDL_SetRenderVSync(m_renderer, 1);
++#endif
+     IMGUI_CHECKVERSION();
+     ImGui::CreateContext();
+     ImGuiIO &io = ImGui::GetIO();
+-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
++    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+     io.IniFilename = nullptr;
++#ifdef __ANDROID__
++    ui::ApplyStyle(m_scale, fs::path(File::GetSysDirectory()) / "Resources" / "OSD_Font.ttf");
++#else
+     ImGui::StyleColorsDark();
+-    ImGui::GetStyle().ScaleAllSizes(scale);
+-    ImGui::GetStyle().FontScaleDpi = scale;
+-    ImGui_ImplSDL3_InitForSDLRenderer(m_window, m_renderer);
+-    ImGui_ImplSDLRenderer3_Init(m_renderer);
++    ImGui::GetStyle().ScaleAllSizes(m_scale);
++    ImGui::GetStyle().FontScaleDpi = m_scale;
++#endif
++    ImGui_ImplSDL3_InitForSDLRenderer(m_window, nullptr);
+     m_open = true;
+-    return true;
++    return OpenRenderer();
+   }
+ 
++  float Scale() const { return m_scale; }
++
+   ~LobbyWindow() { Close(); }
+ 
+   void Close() {
+     if (!m_open)
+       return;
+-    ImGui_ImplSDLRenderer3_Shutdown();
++    CloseRenderer();
+     ImGui_ImplSDL3_Shutdown();
+     ImGui::DestroyContext();
+-    SDL_DestroyRenderer(m_renderer);
+     SDL_DestroyWindow(m_window);
++#ifdef __ANDROID__
++    // SDL stays up for the game's window, as after the launcher.
++    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "0");
++#else
+     SDL_Quit();
+-    m_renderer = nullptr;
++#endif
+     m_window = nullptr;
+     m_open = false;
+   }
+ 
+-  bool Frame() {
++  // One frame's events; false when the window closed. *draw is false while
++  // the app is in the background (Android): no surface to draw on, so the
++  // lobby goes on without a picture.
++  bool Frame(bool *draw) {
+     SDL_Event event;
+-    while (SDL_PollEvent(&event)) {
+-      ImGui_ImplSDL3_ProcessEvent(&event);
+-      if (event.type == SDL_EVENT_QUIT ||
+-          event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
++    const auto handle = [&](const SDL_Event &e) {
++      if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_TERMINATING ||
++          e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+         return false;
+-    }
++      if (e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
++        m_background = true;
++        CloseRenderer();
++      } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
++        m_background = false;
++        if (!OpenRenderer())
++          return false;
++      }
++      ImGui_ImplSDL3_ProcessEvent(&e);
++      return true;
++    };
++    if (m_background && SDL_WaitEventTimeout(&event, 100) && !handle(event))
++      return false;
++    while (SDL_PollEvent(&event))
++      if (!handle(event))
++        return false;
++    *draw = !m_background && m_renderer;
++    if (!*draw)
++      return true;
+     ImGui_ImplSDLRenderer3_NewFrame();
+     ImGui_ImplSDL3_NewFrame();
+     ImGui::NewFrame();
+@@ -353,9 +397,30 @@ public:
+   }
+ 
+ private:
++  bool OpenRenderer() {
++    m_renderer = SDL_CreateRenderer(m_window, "vulkan");
++    if (!m_renderer)
++      m_renderer = SDL_CreateRenderer(m_window, nullptr);
++    if (!m_renderer)
++      return false;
++    SDL_SetRenderVSync(m_renderer, 1);
++    ImGui_ImplSDLRenderer3_Init(m_renderer);
++    return true;
++  }
++
++  void CloseRenderer() {
++    if (!m_renderer)
++      return;
++    ImGui_ImplSDLRenderer3_Shutdown();
++    SDL_DestroyRenderer(m_renderer);
++    m_renderer = nullptr;
++  }
++
+   SDL_Window *m_window = nullptr;
+   SDL_Renderer *m_renderer = nullptr;
++  float m_scale = 1;
+   bool m_open = false;
++  bool m_background = false;
+ };
+ 
+ bool RunLobbyWindow(RuntimeConfig &runtime_config,
+@@ -363,14 +428,18 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
+                     SessionUI &ui, NetPlay::NetPlayClient &client,
+                     NetPlay::NetPlayServer *server) {
+   LobbyWindow window;
+-  if (!window.Open(runtime_config.window_system))
++  if (!window.Open(runtime_config.window_system)) {
++    std::cerr << "netplay: the lobby window could not open: " << SDL_GetError() << '\n';
+     return false;
++  }
+ 
+   std::vector<ControllerOption> available = EnumerateControllers();
+   auto last_refresh = std::chrono::steady_clock::now();
+   bool running = true;
++  const float scale = window.Scale();
+   while (running) {
+-    if (!window.Frame())
++    bool draw = true;
++    if (!window.Frame(&draw))
+       break;
+ 
+     const auto now = std::chrono::steady_clock::now();
+@@ -399,6 +468,10 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
+       window.Close();
+       return true;
+     }
++    if (ui.ConnectionLost())
++      break;
++    if (!draw)
++      continue;
+ 
+     const ImGuiViewport *viewport = ImGui::GetMainViewport();
+     ImGui::SetNextWindowPos(viewport->WorkPos);
+@@ -493,20 +566,22 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
+         });
+     const bool local_ready =
+         local_player != players.end() && local_player->ready;
+-    if (ImGui::Button(local_ready ? "Not Ready" : "Ready", ImVec2(140, 38)))
++    const ImVec2 button(140 * scale, 38 * scale);
++    if (ImGui::Button(local_ready ? "Not Ready" : "Ready", button))
+       client.SetReady(!local_ready);
+ 
+     if (server) {
+       ImGui::SameLine();
+       const bool can_start = server->CanStart();
+       ImGui::BeginDisabled(!can_start);
+-      if (ImGui::Button("Start", ImVec2(140, 38)))
++      if (ImGui::Button("Start", button))
+         server->RequestStartGame();
+       ImGui::EndDisabled();
+-      if (!can_start)
+-        ImGui::TextDisabled(
+-            "Two controller slots and every machine ready are required");
+     }
++    ImGui::SameLine();
++    bool leave = ImGui::Button("Leave", button);
++    if (server && !server->CanStart())
++      ImGui::TextDisabled("Two controller slots and every machine ready are required");
+ 
+     const std::string status = ui.Status();
+     const std::string error = ui.Error();
+@@ -514,10 +589,14 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
+       ImGui::TextWrapped("%s", status.c_str());
+     if (!error.empty())
+       ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", error.c_str());
++#ifdef __ANDROID__
++    ui::TouchScroll();
++#endif
++    leave |= ImGui::IsKeyPressed(ImGuiKey_AppBack, false) && !ImGui::GetIO().WantTextInput;
+     ImGui::End();
+     window.Present();
+ 
+-    if (ui.ConnectionLost())
++    if (leave)
+       running = false;
+   }
+   return false;
+diff --git a/tools/netplay_session.hpp b/tools/netplay_session.hpp
+index 41c5114..8c95cce 100644
+--- a/tools/netplay_session.hpp
++++ b/tools/netplay_session.hpp
+@@ -40,4 +40,30 @@ std::string FirstGamepadDevice();
+ 
+ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+                     NetplayOptions options);
++
++// What went wrong, for the player, when RunNetplayLobby returned exit_code
++// (not 0).
++inline std::string NetplayExitMessage(NetplayRole role, int exit_code) {
++  if (role == NetplayRole::Host)
++    return "Could not create the netplay session. Check the UDP port and firewall settings.";
++  switch (static_cast<NetplayExitCode>(exit_code)) {
++  case NetplayExitCode::VersionMismatch:
++    return "The host is running an incompatible netplay build. Both players must use the "
++           "same release.";
++  case NetplayExitCode::CompatibilityMismatch:
++    return "The extracted game or recomp module does not match the host. Both players need "
++           "the same game revision and release.";
++  case NetplayExitCode::RoomFull:
++    return "All four controller slots are already occupied.";
++  case NetplayExitCode::GameRunning:
++    return "The host has already started the game.";
++  case NetplayExitCode::ServerFull:
++    return "The netplay server is full.";
++  case NetplayExitCode::NicknameRejected:
++    return "The nickname was rejected by the host.";
++  default:
++    return "Could not reach the netplay host. Check the host name, UDP port, and firewall.";
++  }
++}
++
+ } // namespace moderngekko::frontend
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 62a0895..f72a471 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -15,6 +15,7 @@
+ #include <cctype>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <mutex>
+ #include <string_view>
+ 
+@@ -277,7 +278,9 @@ bool Offered(const Setting &setting) {
+ bool PageOffered(Page page) {
+   if (page == Page::Hacks)
+     return true;
+-  if (page == Page::Netplay || page == Page::Disc)
++  if (page == Page::Netplay)
++    return true;
++  if (page == Page::Disc)
+     return kHere == kDesktop;
+   const auto &settings = PageSettings(page);
+   return std::any_of(settings.begin(), settings.end(), Offered);
+@@ -497,6 +500,70 @@ void RowHelp(const char *help) {
+ 
+ void EndRows() { ImGui::EndTable(); }
+ 
++NetplayAction DrawNetplay(SettingsState &state, ConfigResult &config, const fs::path &user_directory,
++                          float scale, const std::string &why_not) {
++  if (!state.netplay_loaded) {
++    state.netplay_loaded = true;
++    std::snprintf(state.netplay_nickname.data(), state.netplay_nickname.size(), "%s",
++                  config.netplay_nickname.c_str());
++    std::snprintf(state.netplay_address.data(), state.netplay_address.size(), "%s",
++                  config.netplay_address.c_str());
++  }
++  bool changed = false;
++  if (BeginRows("netplay")) {
++    Row("Nickname");
++    if (ImGui::InputText("##nickname", state.netplay_nickname.data(),
++                         state.netplay_nickname.size()))
++      config.netplay_nickname = state.netplay_nickname.data();
++    changed |= ImGui::IsItemDeactivatedAfterEdit();
++    RowHelp("");
++    Row("Host address");
++    if (ImGui::InputText("##address", state.netplay_address.data(), state.netplay_address.size()))
++      config.netplay_address = state.netplay_address.data();
++    changed |= ImGui::IsItemDeactivatedAfterEdit();
++    RowHelp("To join: the host's IP address or name.");
++    Row("UDP port");
++    int port = config.netplay_port;
++    if (ImGui::InputInt("##port", &port))
++      config.netplay_port = static_cast<std::uint16_t>(std::clamp(port, 1, 65535));
++    changed |= ImGui::IsItemDeactivatedAfterEdit();
++    RowHelp("The host forwards it on their router.");
++    Row("Automatic input buffer");
++    bool automatic = config.netplay_buffer == "auto";
++    if (ImGui::Checkbox("##auto_buffer", &automatic)) {
++      config.netplay_buffer = automatic ? "auto" : "5";
++      changed = true;
++    }
++    RowHelp("Picked from the connection.");
++    if (!automatic) {
++      Row("Buffer frames");
++      int frames = std::atoi(config.netplay_buffer.c_str());
++      if (ImGui::SliderInt("##buffer", &frames, 1, 20, "%d", ImGuiSliderFlags_AlwaysClamp))
++        config.netplay_buffer = std::to_string(frames);
++      changed |= ImGui::IsItemDeactivatedAfterEdit();
++      RowHelp("More is smoother on a slow connection, with more delay.");
++    }
++    EndRows();
++  }
++  if (changed)
++    Save(state, user_directory, config);
++  RowHelp("Every player needs the same disc, release and hacks.");
++  ImGui::Spacing();
++  NetplayAction action = NetplayAction::None;
++  ImGui::BeginDisabled(!why_not.empty());
++  if (ImGui::Button("Host", ImVec2(180 * scale, 42 * scale)))
++    action = NetplayAction::Host;
++  ImGui::SameLine();
++  if (ImGui::Button("Join", ImVec2(180 * scale, 42 * scale)))
++    action = NetplayAction::Join;
++  ImGui::EndDisabled();
++  if (!why_not.empty())
++    ImGui::TextDisabled("%s", why_not.c_str());
++  if (!state.save_error.empty())
++    ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", state.save_error.c_str());
++  return action;
++}
++
+ const std::string &GpuDriverNotice(SettingsState &state, const fs::path &user_directory) {
+ #ifdef __ANDROID__
+   if (!state.gpu_driver_notice_read) {
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+index 6571c92..911b6f0 100644
+--- a/tools/settings_ui.hpp
++++ b/tools/settings_ui.hpp
+@@ -15,8 +15,8 @@
+ 
+ namespace moderngekko::frontend::ui {
+ 
+-// Netplay and Disc are the desktop launcher's own pages: listed with the
+-// others, their content drawn by the launcher.
++// Disc is the desktop launcher's own page; Netplay's rows are DrawNetplay,
++// drawn by each launcher, which starts the session.
+ enum class Page {
+   Home, Display, Picture, Stereo3D, Sound, Controls, Gameplay, Advanced, Hacks, Online, Netplay,
+   Disc
+@@ -39,8 +39,14 @@ struct SettingsState {
+   std::string gpu_driver_message;
+   std::string gpu_driver_notice;
+   bool gpu_driver_notice_read = false;
++  // Netplay page: the text fields, filled from config once.
++  bool netplay_loaded = false;
++  std::array<char, 31> netplay_nickname{};
++  std::array<char, 256> netplay_address{};
+ };
+ 
++enum class NetplayAction { None, Host, Join };
++
+ // The look and sizes of the launchers: dark, with the game's neon blue and
+ // green, scaled for the display. font_file is a TrueType font (Dolphin's
+ // Sys/Resources/OSD_Font.ttf); Dear ImGui's own is used without one.
+@@ -63,6 +69,13 @@ void Row(const char *label);
+ void RowHelp(const char *help);
+ void EndRows();
+ 
++// The Netplay page: nickname, host address, port and input buffer (saved to
++// config.ini as they change), then Host and Join; those are disabled, with
++// why_not shown, when why_not isn't empty. Returns the button pressed.
++NetplayAction DrawNetplay(SettingsState &state, ConfigResult &config,
++                          const std::filesystem::path &user_directory, float scale,
++                          const std::string &why_not = {});
++
+ // Android: "the GPU driver X didn't start last time" when it is so, for the
+ // launcher's first screen; empty otherwise.
+ const std::string &GpuDriverNotice(SettingsState &state,
