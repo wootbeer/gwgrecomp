@@ -57,9 +57,23 @@ In the game, press the phone's Back button for the touch settings: show them aut
 
 Each start opens the launcher, the same as the desktop one: **Play** (from a savestate if you
 pick one), **Quit**, and the settings pages (Display, Picture, 3D, Sound, Controls, Gameplay,
-Hacks, Online), with touch, a gamepad or a keyboard. Back goes back a page, or quits on the first.
+Advanced, Hacks, Online), with touch, a gamepad or a keyboard. Back goes back a page, or quits on the first.
 Settings are saved in `user/config.ini` as on the desktop; the touch controls' are there too
 (`[Touch]`), shared with the in-game Back dialog.
+
+## GPU drivers (Snapdragon)
+
+On phones and handhelds with an Adreno GPU (Snapdragon), **Advanced > GPU driver** can load a
+custom Vulkan driver, such as a Turnip build, in place of the phone's own; newer drivers often
+run Dolphin better, especially on older Adreno chips. Download one (a `.zip` with `meta.json`,
+as Turnip releases and AdrenoTools packages come, or a lone `.so`), press **Add a driver...**,
+pick the file, then press Play. The driver is unpacked into `user/GpuDrivers/` and loaded
+through libadrenotools, as in Dolphin's own app.
+
+If the game shows no picture with it (the app closes, or the screen stays black and you close
+it), the next start goes back to the phone's own driver and the launcher says so. **Remove**
+deletes the chosen driver. The row isn't shown on other GPUs (Mali and others), which can't
+load custom drivers. It needs the Vulkan backend.
 
 ## Logs
 

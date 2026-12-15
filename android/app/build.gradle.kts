@@ -61,7 +61,12 @@ android {
                     arguments += "-DGWG_GENERATED_DIR=${generatedDir.absolutePath.replace('\\', '/')}"
                 }
                 // libmain.so (the runner, Dolphin's core, SDL) and the game's module.
-                targets += listOf("moderngekko-run", "gRGLE7D_recomp")
+                // The hooks: libadrenotools loads them from the app's native libraries to
+                // open a custom GPU driver (Advanced > GPU driver), as Dolphin's app does.
+                targets += listOf(
+                    "moderngekko-run", "gRGLE7D_recomp",
+                    "hook_impl", "main_hook", "file_redirect_hook", "gsl_alloc_hook",
+                )
             }
         }
     }

@@ -29,6 +29,25 @@ import org.libsdl.app.SDLActivity;
 public class GameActivity extends SDLActivity implements InputManager.InputDeviceListener {
     private TouchControlsView touchControls;
 
+    /**
+     * Called by the launcher (ModernGekko's tools/gpu_driver.cpp) with a file the player picked
+     * for Advanced > GPU driver: installs it into driversDir (GpuDriverInstaller). Answers
+     * "ok:NAME" or "error:WHY".
+     */
+    public static String gpuDriverInstall(String driversDir, String uri) {
+        try {
+            if (mSingleton == null) {
+                return "error:the app is not ready";
+            }
+            return "ok:" + GpuDriverInstaller.install(mSingleton, new File(driversDir),
+                    android.net.Uri.parse(uri));
+        } catch (Exception e) {
+            android.util.Log.w("gwgrecomp", "GPU driver not installed", e);
+            String why = e.getMessage();
+            return "error:" + (why != null ? why : e.toString());
+        }
+    }
+
     /** SDL is linked into libmain.so, so that is the only library to load. */
     @Override
     protected String[] getLibraries() {

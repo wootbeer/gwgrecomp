@@ -90,8 +90,15 @@ Done:
 To do (Android unless noted):
 - **Unsupported GPU message** instead of a black screen (snprecomp, Mali-G52):
   say which Vulkan feature is missing and fall back to OpenGL ES.
-- **Turnip** custom driver for older Adreno (ortarecomp): Dolphin supports it
-  through libadrenotools, which `make submodules` leaves out for now.
+- **Turnip** custom driver for older Adreno (ortarecomp): done (2026-12-15).
+  Advanced > GPU driver, Adreno only (libadrenotools needs `/dev/kgsl-3d0`).
+  The Java side (GpuDriverInstaller, from ortarecomp) unpacks a picked zip
+  or .so into `user/GpuDrivers/<name>/Extracted/` with `library.txt`; the
+  runner sets Dolphin's driver folders and `DriverLibName`, and Dolphin's
+  VulkanLoader opens it with the hook libraries the APK now packs
+  (`ModernGekko/0021`). A guard file made before the GPU starts and removed
+  after 60 pictures turns the driver off at the next start if it never
+  showed one. Not yet tried on a device.
 - **Fast cores / performance hints** for the CPU and GPU threads (warecomp:
   36-55 fps to 51-59 on a Moto G 5G 2024).
 - **Lighter defaults on phones** (warecomp): 1x or 2x resolution, no MSAA;

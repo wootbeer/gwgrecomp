@@ -159,6 +159,8 @@ Build steps are in [README.md](README.md).
    launcher (graphics, sound, controls, Hacks page).
 5. **Performance and GPUs**: frame pacing, bloom on Adreno and Mali, the
    lessons from snprecomp/warecomp (Mali, Samsung) and ortarecomp (custom
-   Turnip driver picker). Lossless Scaling stays off on Android (ortarecomp
+   Turnip driver picker: done 2026-12-15, Advanced > GPU driver on Adreno,
+   through Dolphin's own libadrenotools loader, with ortarecomp's installer
+   and its "didn't start last time" fallback; not yet tried on a device). Lossless Scaling stays off on Android (ortarecomp
    measured it too slow on Adreno).
 6. Netplay and leaderboards later.

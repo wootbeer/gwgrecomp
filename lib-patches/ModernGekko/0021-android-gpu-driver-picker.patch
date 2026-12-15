@@ -1,0 +1,681 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index dc14de8..043e95c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -522,7 +522,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         set_target_properties(moderngekko-run PROPERTIES OUTPUT_NAME main)
+         # The launcher's settings pages before the game (as the desktop launcher).
+         target_sources(moderngekko-run PRIVATE
+-            tools/launcher_android.cpp tools/settings_ui.cpp)
++            tools/launcher_android.cpp tools/settings_ui.cpp tools/gpu_driver.cpp)
+         target_include_directories(moderngekko-run PRIVATE
+             "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Android")
+         target_link_libraries(moderngekko-run PRIVATE android log)
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index cda8ce6..4653386 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -68,6 +68,18 @@ struct GraphicsSettings
+   int framegen = 1;
+   bool framegen_performance = false;
+   std::filesystem::path lossless_dll;
++  // Android (Adreno): a custom Vulkan driver (Turnip...) loaded through
++  // Dolphin's libadrenotools support in place of the phone's. Its folder, in
++  // Dolphin's layout (the driver's files in Extracted/), its library's file
++  // name there, and the folder of the app's native libraries (libadrenotools'
++  // hooks). Empty library: the phone's own driver. gpu_driver_guard, if set,
++  // is a file made before the GPU starts and removed once pictures have been
++  // shown (or on a clean exit): one still there at the next start means the
++  // driver failed, so the frontend can go back to the phone's.
++  std::filesystem::path gpu_driver_dir;
++  std::string gpu_driver_library;
++  std::filesystem::path gpu_driver_hooks;
++  std::filesystem::path gpu_driver_guard;
+ };
+ 
+ struct AudioSettings
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 8a550da..4e5cb1b 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1119,8 +1119,49 @@ struct Runtime::Impl {
+   Common::EventHook present_hook;
+   bool automation_registered = false;
+   std::jthread automation_thread;
++  // GraphicsSettings::gpu_driver_guard is there, until pictures are shown.
++  std::atomic<bool> gpu_driver_guard_set{false};
+ };
+ 
++namespace {
++void RemoveGpuDriverGuard(std::atomic<bool> &set, const GraphicsSettings &g) {
++  if (set.exchange(false)) {
++    std::error_code ec;
++    std::filesystem::remove(g.gpu_driver_guard, ec);
++  }
++}
++
++#ifdef __ANDROID__
++// A custom Vulkan driver (GraphicsSettings::gpu_driver_*), loaded by
++// Dolphin's VulkanLoader through libadrenotools when the backend starts.
++void SetUpGpuDriver(const GraphicsSettings &g, std::atomic<bool> &guard_set) {
++  if (g.gpu_driver_library.empty())
++    return;
++  // Dolphin takes the folders once per process.
++  static std::string s_dir;
++  const std::string dir = g.gpu_driver_dir.string();
++  if (s_dir.empty()) {
++    File::SetGpuDriverDirectories(dir, g.gpu_driver_hooks.string() + "/");
++    s_dir = dir;
++  } else if (s_dir != dir) {
++    std::fprintf(stderr, "gpu driver: %s needs the app restarted; the phone's own for now\n",
++                 g.gpu_driver_library.c_str());
++    return;
++  }
++  for (const unsigned int index : {D_GPU_DRIVERS_TMP, D_GPU_DRIVERS_FILE_REDIRECT})
++    File::CreateFullPath(File::GetGpuDriverDirectory(index));
++  Config::SetBase(Config::GFX_DRIVER_LIB_NAME, g.gpu_driver_library);
++  std::fprintf(stderr, "gpu driver: %s from %s\n", g.gpu_driver_library.c_str(), dir.c_str());
++  if (!g.gpu_driver_guard.empty()) {
++    std::error_code ec;
++    std::filesystem::create_directories(g.gpu_driver_guard.parent_path(), ec);
++    std::ofstream(g.gpu_driver_guard) << g.gpu_driver_dir.filename().string() << '\n';
++    guard_set = true;
++  }
++}
++#endif
++} // namespace
++
+ namespace detail {
+ void SetExternalUICommon(bool external) {
+   std::lock_guard lock(s_runtime_mutex);
+@@ -1283,6 +1324,9 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+     Config::SetBase(Config::MAIN_GFX_BACKEND, impl->config.graphics.backend);
+   else if (impl->config.headless)
+     Config::SetBase(Config::MAIN_GFX_BACKEND, std::string("Null"));
++#ifdef __ANDROID__
++  SetUpGpuDriver(impl->config.graphics, impl->gpu_driver_guard_set);
++#endif
+   if (impl->config.graphics.internal_resolution_scale)
+     Config::SetBase(Config::GFX_EFB_SCALE,
+                     *impl->config.graphics.internal_resolution_scale);
+@@ -1456,6 +1500,7 @@ Runtime::~Runtime() {
+     Core::Stop(Core::System::GetInstance());
+     Core::Shutdown(Core::System::GetInstance());
+   }
++  RemoveGpuDriverGuard(m_impl->gpu_driver_guard_set, m_impl->config.graphics);
+ #if MODERNGEKKO_NATIVE_AUDIO
+   native_audio::Stop();
+ #endif
+@@ -1554,6 +1599,9 @@ RuntimeRunResult Runtime::Run() {
+                                                    std::memory_order_relaxed);
+         m_impl->automation_state.present_count.store(info.present_count,
+                                                      std::memory_order_relaxed);
++        // About a second of pictures: the GPU driver works.
++        if (info.present_count >= 60 && m_impl->gpu_driver_guard_set.load(std::memory_order_relaxed))
++          RemoveGpuDriverGuard(m_impl->gpu_driver_guard_set, m_impl->config.graphics);
+       });
+   if (!m_impl->config.automation.directory.empty()) {
+     m_impl->automation_thread =
+@@ -1579,6 +1627,7 @@ RuntimeRunResult Runtime::Run() {
+   StopAutomation();
+   Core::Stop(Core::System::GetInstance());
+   Core::Shutdown(Core::System::GetInstance());
++  RemoveGpuDriverGuard(m_impl->gpu_driver_guard_set, m_impl->config.graphics);
+   g_leaderboard = false;
+   runtime::leaderboard::Shutdown();
+ #if MODERNGEKKO_NATIVE_AUDIO
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 75fb62b..74690db 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -421,6 +421,11 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       config.leaderboard_name = raw_value;
+     } else if (key == "lossless_dll") {
+       config.lossless_dll = raw_value;
++    } else if (key == "gpu_driver") {
++      if (raw_value.find_first_of("/\\") != std::string::npos || raw_value == "." ||
++          raw_value == "..")
++        { error = "gpu_driver must be a driver's folder name in GpuDrivers"; return false; }
++      config.gpu_driver = raw_value;
+     } else if (key == "nickname")
+       config.netplay_nickname = raw_value;
+     else if (key == "address")
+@@ -592,6 +597,8 @@ std::string PictureLines(const ConfigResult &config) {
+   if (!config.lossless_dll.empty() &&
+       config.lossless_dll.find_first_of("\r\n") == std::string::npos)
+     out << "lossless_dll=" << config.lossless_dll << '\n';
++  if (!config.gpu_driver.empty() && config.gpu_driver.find_first_of("\r\n") == std::string::npos)
++    out << "gpu_driver=" << config.gpu_driver << '\n';
+   return out.str();
+ }
+ } // namespace
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index e3e6f55..65c0c92 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -75,6 +75,9 @@ struct ConfigResult {
+   std::string framegen = "off";
+   std::string framegen_mode = "quality";
+   std::string lossless_dll;
++  // Android (Adreno): a custom Vulkan driver's folder name in
++  // <user>/GpuDrivers (gpu_driver.hpp); "" is the phone's own driver.
++  std::string gpu_driver;
+   bool fullscreen = false;
+   // Android's touch controls: "auto" (hidden while a gamepad is connected),
+   // "always" or "off"; size step 0-8 (descore's nine sizes); opacity 0-100.
+diff --git a/tools/gpu_driver.cpp b/tools/gpu_driver.cpp
+new file mode 100644
+index 0000000..9fc4a5c
+--- /dev/null
++++ b/tools/gpu_driver.cpp
+@@ -0,0 +1,162 @@
++#include "gpu_driver.hpp"
++
++#include <algorithm>
++#include <fstream>
++#include <iterator>
++#include <system_error>
++
++#ifdef __ANDROID__
++#include <SDL3/SDL_system.h>
++#include <android/api-level.h>
++#include <jni.h>
++#include <unistd.h>
++#endif
++
++namespace moderngekko::frontend::gpu_driver {
++namespace fs = std::filesystem;
++
++namespace {
++std::string ReadLine(const fs::path &path) {
++  std::ifstream in(path);
++  std::string line;
++  std::getline(in, line);
++  while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
++    line.pop_back();
++  return line;
++}
++
++fs::path FailedFile(const fs::path &user_directory) {
++  return Directory(user_directory) / "failed.txt";
++}
++
++// A driver's name is a folder name the Java side made: nothing that leaves
++// the folder.
++bool SafeName(const std::string &name) {
++  return !name.empty() && name != "." && name != ".." &&
++         name.find_first_of("/\\") == std::string::npos;
++}
++} // namespace
++
++bool Supported() {
++#ifdef __ANDROID__
++  return android_get_device_api_level() >= 28 && access("/dev/kgsl-3d0", F_OK) == 0;
++#else
++  return false;
++#endif
++}
++
++fs::path Directory(const fs::path &user_directory) { return user_directory / "GpuDrivers"; }
++
++std::vector<std::string> Installed(const fs::path &user_directory) {
++  std::vector<std::string> names;
++  std::error_code ec;
++  for (const auto &entry : fs::directory_iterator(Directory(user_directory), ec)) {
++    const std::string name = entry.path().filename().string();
++    if (entry.is_directory(ec) && !Library(user_directory, name).empty())
++      names.push_back(name);
++  }
++  std::sort(names.begin(), names.end());
++  return names;
++}
++
++std::string Library(const fs::path &user_directory, const std::string &name) {
++  if (!SafeName(name))
++    return {};
++  const fs::path folder = Directory(user_directory) / name;
++  const std::string library = ReadLine(folder / "library.txt");
++  std::error_code ec;
++  if (!SafeName(library) || !fs::is_regular_file(folder / "Extracted" / library, ec))
++    return {};
++  return library;
++}
++
++bool Install(const fs::path &user_directory, const std::string &uri, std::string *name,
++             std::string *error) {
++#ifdef __ANDROID__
++  // GameActivity.gpuDriverInstall(driversDir, uri): "ok:<name>" or "error:<why>".
++  JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
++  jobject activity = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
++  if (!activity) {
++    *error = "the app could not be asked";
++    return false;
++  }
++  jclass cls = env->GetObjectClass(activity);
++  jmethodID method = env->GetStaticMethodID(
++      cls, "gpuDriverInstall", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
++  std::string answer;
++  if (method) {
++    jstring dir = env->NewStringUTF(Directory(user_directory).string().c_str());
++    jstring file = env->NewStringUTF(uri.c_str());
++    auto result = static_cast<jstring>(env->CallStaticObjectMethod(cls, method, dir, file));
++    if (!env->ExceptionCheck() && result) {
++      const char *chars = env->GetStringUTFChars(result, nullptr);
++      answer = chars ? chars : "";
++      if (chars)
++        env->ReleaseStringUTFChars(result, chars);
++    }
++    if (result)
++      env->DeleteLocalRef(result);
++    env->DeleteLocalRef(dir);
++    env->DeleteLocalRef(file);
++  }
++  if (env->ExceptionCheck())
++    env->ExceptionClear();
++  env->DeleteLocalRef(cls);
++  env->DeleteLocalRef(activity);
++  if (answer.rfind("ok:", 0) == 0 && SafeName(answer.substr(3))) {
++    *name = answer.substr(3);
++    return true;
++  }
++  *error = answer.rfind("error:", 0) == 0 ? answer.substr(6)
++           : answer.empty()                ? "the app could not install it"
++                                           : answer;
++  return false;
++#else
++  (void)user_directory;
++  (void)uri;
++  (void)name;
++  *error = "custom GPU drivers are for Android";
++  return false;
++#endif
++}
++
++bool Remove(const fs::path &user_directory, const std::string &name) {
++  if (!SafeName(name))
++    return false;
++  std::error_code ec;
++  fs::remove_all(Directory(user_directory) / name, ec);
++  return !ec;
++}
++
++fs::path GuardFile(const fs::path &user_directory) {
++  return Directory(user_directory) / "starting.txt";
++}
++
++void RecoverFromFailedStart(const fs::path &user_directory) {
++  const fs::path guard = GuardFile(user_directory);
++  std::error_code ec;
++  if (!fs::exists(guard, ec))
++    return;
++  std::string name = ReadLine(guard);
++  fs::remove(guard, ec);
++  ConfigResult config = LoadConfig(user_directory, false);
++  if (!config || config.gpu_driver.empty())
++    return;
++  if (name.empty())
++    name = config.gpu_driver;
++  config.gpu_driver.clear();
++  std::string error;
++  SaveConfig(user_directory, config, &error);
++  std::ofstream(FailedFile(user_directory)) << name << '\n';
++}
++
++std::string FailedNotice(const fs::path &user_directory) {
++  return ReadLine(FailedFile(user_directory));
++}
++
++void ClearFailedNotice(const fs::path &user_directory) {
++  std::error_code ec;
++  fs::remove(FailedFile(user_directory), ec);
++}
++
++} // namespace moderngekko::frontend::gpu_driver
+diff --git a/tools/gpu_driver.hpp b/tools/gpu_driver.hpp
+new file mode 100644
+index 0000000..38128b3
+--- /dev/null
++++ b/tools/gpu_driver.hpp
+@@ -0,0 +1,51 @@
++#pragma once
++
++// Android: custom Vulkan drivers (Turnip and other Adreno builds) the player
++// adds in the launcher (Advanced > GPU driver), loaded by Dolphin through
++// libadrenotools in place of the phone's own. Adreno only: libadrenotools
++// needs Qualcomm's kernel driver (/dev/kgsl-3d0) and Android 9 or newer.
++//
++// Each driver is a folder of <user>/GpuDrivers in Dolphin's layout:
++//   <name>/Extracted/   the driver's files (from its zip, or a lone .so)
++//   <name>/library.txt  the library in Extracted/ to load
++//   <name>/Tmp/, <name>/FileRedirect/   libadrenotools' own (made at start)
++// The app's Java side unpacks a picked file into it (GameActivity's
++// gpuDriverInstall, see Install).
++
++#include "frontend_config.hpp"
++
++#include <filesystem>
++#include <string>
++#include <vector>
++
++namespace moderngekko::frontend::gpu_driver {
++
++// libadrenotools can load a driver here.
++bool Supported();
++
++std::filesystem::path Directory(const std::filesystem::path &user_directory);
++// The installed drivers' names, sorted.
++std::vector<std::string> Installed(const std::filesystem::path &user_directory);
++// The library a driver loads (library.txt), or "" when it isn't installed.
++std::string Library(const std::filesystem::path &user_directory, const std::string &name);
++
++// Unpacks a file the player picked (a content:// address from the file
++// picker: a driver zip with meta.json, as Turnip releases come, or a .so)
++// into a new driver folder. Its name in *name, or false and why in *error.
++bool Install(const std::filesystem::path &user_directory, const std::string &uri,
++             std::string *name, std::string *error);
++bool Remove(const std::filesystem::path &user_directory, const std::string &name);
++
++// The crash guard: made before the GPU starts with a custom driver, removed
++// once pictures are shown (RuntimeConfig's gpu_driver_guard).
++std::filesystem::path GuardFile(const std::filesystem::path &user_directory);
++
++// Before the launcher: a guard left from the last start means the game never
++// showed a picture with config.gpu_driver, so it goes back to the phone's
++// driver (config.ini saved) and the driver's name is kept for FailedNotice.
++void RecoverFromFailedStart(const std::filesystem::path &user_directory);
++// The driver that failed (RecoverFromFailedStart), until ClearFailedNotice.
++std::string FailedNotice(const std::filesystem::path &user_directory);
++void ClearFailedNotice(const std::filesystem::path &user_directory);
++
++} // namespace moderngekko::frontend::gpu_driver
+diff --git a/tools/launcher_android.cpp b/tools/launcher_android.cpp
+index 965d970..9a9f06b 100644
+--- a/tools/launcher_android.cpp
++++ b/tools/launcher_android.cpp
+@@ -157,6 +157,9 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+       if (!config_error.empty())
+         ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "config.ini: %s",
+                            config_error.c_str());
++      if (const std::string &notice = ui::GpuDriverNotice(settings, user_directory);
++          !notice.empty())
++        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", notice.c_str());
+       if (game_id.empty())
+         ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "No game found at %s",
+                            PathText(game_root).c_str());
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 03a34f3..6fd2c6f 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -2,6 +2,7 @@
+ #include "frontend_config.hpp"
+ #include "disc_extract.hpp"
+ #ifdef __ANDROID__
++#include "gpu_driver.hpp"
+ #include "launcher_android.hpp"
+ #endif
+ #include "dol_patch.hpp"
+@@ -211,6 +212,10 @@ int RunMain(int argc, char **argv) {
+         (arg == "--game" ? game_root : user_directory) = StringToPath(argv[i + 1]);
+       launcher_arguments.emplace_back(argv[i]);
+     }
++    // The last game start with a custom GPU driver never showed a picture:
++    // back to the phone's driver, and the launcher says so.
++    if (!user_directory.empty())
++      moderngekko::frontend::gpu_driver::RecoverFromFailedStart(user_directory);
+     const auto extra = moderngekko::frontend::RunAndroidLauncher(user_directory, game_root);
+     if (!extra)
+       return 0;
+@@ -470,6 +475,9 @@ int RunMain(int argc, char **argv) {
+     return 2;
+   }
+ 
++#ifdef __ANDROID__
++  moderngekko::frontend::gpu_driver::RecoverFromFailedStart(config.user_directory);
++#endif
+   auto frontend_config =
+       moderngekko::frontend::LoadConfig(config.user_directory, true, overrides);
+   if (!frontend_config) {
+@@ -663,6 +671,32 @@ int RunMain(int argc, char **argv) {
+     config.graphics.backend = "Vulkan";
+ #endif
+ 
++#ifdef __ANDROID__
++  // A custom Vulkan driver (gpu_driver.hpp). libadrenotools' hooks are with
++  // the app's other native libraries, where the game module is.
++  if (!frontend_config.gpu_driver.empty()) {
++    namespace gpu = moderngekko::frontend::gpu_driver;
++    const std::string library = gpu::Library(config.user_directory, frontend_config.gpu_driver);
++    if (!gpu::Supported())
++      std::cerr << "gpu driver: " << frontend_config.gpu_driver
++                << ": this GPU can't load custom drivers; the phone's own\n";
++    else if (library.empty())
++      std::cerr << "gpu driver: " << frontend_config.gpu_driver
++                << " is not installed; the phone's own\n";
++    else if (config.graphics.backend != "Vulkan")
++      std::cerr << "gpu driver: " << frontend_config.gpu_driver << " needs Vulkan\n";
++    else if (config.module.path.empty())
++      std::cerr << "gpu driver: no module path for the hooks; the phone's own\n";
++    else {
++      auto &g = config.graphics;
++      g.gpu_driver_dir = gpu::Directory(config.user_directory) / frontend_config.gpu_driver;
++      g.gpu_driver_library = library;
++      g.gpu_driver_hooks = config.module.path.parent_path();
++      g.gpu_driver_guard = gpu::GuardFile(config.user_directory);
++    }
++  }
++#endif
++
+   if (netplay_role) {
+     moderngekko::frontend::NetplayOptions options;
+     options.role = *netplay_role;
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 48f6a0c..62a0895 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -5,12 +5,17 @@
+ #include <imgui.h>
+ #include <imgui_internal.h>
+ 
++#include <SDL3/SDL_dialog.h>
+ #include <SDL3/SDL_misc.h>
++#ifdef __ANDROID__
++#include "gpu_driver.hpp"
++#endif
+ 
+ #include <algorithm>
+ #include <cctype>
+ #include <cmath>
+ #include <cstdio>
++#include <mutex>
+ #include <string_view>
+ 
+ namespace moderngekko::frontend::ui {
+@@ -34,7 +39,9 @@ struct Choice {
+ // One row of a settings page: a config.ini key (as a member of ConfigResult),
+ // how it is chosen, its label and a line of help.
+ struct Setting {
+-  enum class Kind { Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend };
++  enum class Kind {
++    Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend, GpuDriver
++  };
+   Kind kind;
+   const char *label;
+   const char *help;
+@@ -205,6 +212,10 @@ const std::vector<Setting> &PageSettings(Page page) {
+            "Performance is lighter and rougher in fast motion.", kDesktop),
+       FilePath("Lossless.dll", &C::lossless_dll,
+                "Empty: found in Steam or a lossless_scaling folder.", kDesktop),
++      {Setting::Kind::GpuDriver, "GPU driver",
++       "Turnip and other Adreno Vulkan drivers, as a .zip or .so. Used from the next game "
++       "start; if one fails, the phone's own comes back.",
++       kAndroid},
+   };
+   static const std::vector<Setting> online = {
+       Toggle("Online leaderboards", &C::leaderboard,
+@@ -255,7 +266,13 @@ const char *Title(Page page) {
+   return "";
+ }
+ 
+-bool Offered(const Setting &setting) { return (setting.on & kHere) != 0; }
++bool Offered(const Setting &setting) {
++#ifdef __ANDROID__
++  if (setting.kind == Setting::Kind::GpuDriver && !gpu_driver::Supported())
++    return false;
++#endif
++  return (setting.on & kHere) != 0;
++}
+ 
+ bool PageOffered(Page page) {
+   if (page == Page::Hacks)
+@@ -367,10 +384,89 @@ bool DrawControl(const Setting &setting, ConfigResult &config) {
+         config.graphics_backend = option.value;
+     return true;
+   }
++  case Setting::Kind::GpuDriver:
++    return false; // DrawGpuDriver, which needs the page's state
+   }
+   return false;
+ }
+ 
++#ifdef __ANDROID__
++// The file picker answers on Android's UI thread; the next frame installs it.
++std::mutex g_picked_mutex;
++std::string g_picked_driver;
++
++void SDLCALL OnDriverPicked(void *, const char *const *files, int) {
++  if (files && files[0]) {
++    std::lock_guard lock(g_picked_mutex);
++    g_picked_driver = files[0];
++  }
++}
++
++// The GPU driver row: the phone's own or an installed one, Add and Remove.
++bool DrawGpuDriver(SettingsState &state, ConfigResult &config, const fs::path &user_directory) {
++  bool changed = false;
++  std::string picked;
++  {
++    std::lock_guard lock(g_picked_mutex);
++    picked.swap(g_picked_driver);
++  }
++  if (!picked.empty()) {
++    std::string name, error;
++    if (gpu_driver::Install(user_directory, picked, &name, &error)) {
++      config.gpu_driver = name;
++      changed = true;
++      state.gpu_driver_message = "Added " + name + ".";
++      gpu_driver::ClearFailedNotice(user_directory);
++      state.gpu_driver_notice.clear();
++    } else {
++      state.gpu_driver_message = "Couldn't add it: " + error;
++    }
++  }
++  const char *const kPhone = "The phone's own";
++  const std::vector<std::string> installed = gpu_driver::Installed(user_directory);
++  if (ImGui::BeginCombo("##value", config.gpu_driver.empty() ? kPhone : config.gpu_driver.c_str())) {
++    if (ImGui::Selectable(kPhone, config.gpu_driver.empty()) && !config.gpu_driver.empty()) {
++      config.gpu_driver.clear();
++      changed = true;
++    }
++    for (const std::string &name : installed) {
++      const bool selected = name == config.gpu_driver;
++      if (ImGui::Selectable(name.c_str(), selected) && !selected) {
++        config.gpu_driver = name;
++        changed = true;
++        gpu_driver::ClearFailedNotice(user_directory);
++        state.gpu_driver_notice.clear();
++      }
++    }
++    ImGui::EndCombo();
++  }
++  if (ImGui::Button("Add a driver..."))
++    SDL_ShowOpenFileDialog(OnDriverPicked, nullptr, nullptr, nullptr, 0, nullptr, false);
++  if (!config.gpu_driver.empty()) {
++    ImGui::SameLine();
++    if (ImGui::Button("Remove")) {
++      const std::string name = config.gpu_driver;
++      state.gpu_driver_message = gpu_driver::Remove(user_directory, name)
++                                     ? "Removed " + name + "."
++                                     : "Couldn't remove " + name + ".";
++      config.gpu_driver.clear();
++      changed = true;
++    }
++  }
++  if (!state.gpu_driver_message.empty())
++    ImGui::TextWrapped("%s", state.gpu_driver_message.c_str());
++  if (!GpuDriverNotice(state, user_directory).empty()) {
++    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", state.gpu_driver_notice.c_str());
++    ImGui::SameLine();
++    if (ImGui::SmallButton("OK")) {
++      gpu_driver::ClearFailedNotice(user_directory);
++      state.gpu_driver_notice.clear();
++    }
++  }
++  return changed;
++}
++#endif
++
+ } // namespace
+ 
+ bool BeginRows(const char *id) {
+@@ -401,6 +497,22 @@ void RowHelp(const char *help) {
+ 
+ void EndRows() { ImGui::EndTable(); }
+ 
++const std::string &GpuDriverNotice(SettingsState &state, const fs::path &user_directory) {
++#ifdef __ANDROID__
++  if (!state.gpu_driver_notice_read) {
++    state.gpu_driver_notice_read = true;
++    const std::string name = gpu_driver::FailedNotice(user_directory);
++    if (!name.empty())
++      state.gpu_driver_notice = "The GPU driver " + name +
++                                " didn't start last time, so the phone's own is back "
++                                "(Advanced > GPU driver).";
++  }
++#else
++  (void)user_directory;
++#endif
++  return state.gpu_driver_notice;
++}
++
+ namespace {
+ void DrawSettings(SettingsState &state, ConfigResult &config, const fs::path &user_directory,
+                   float scale) {
+@@ -413,6 +525,10 @@ void DrawSettings(SettingsState &state, ConfigResult &config, const fs::path &us
+       continue;
+     ImGui::PushID(row++);
+     Row(setting.label);
++#ifdef __ANDROID__
++    if (setting.kind == Setting::Kind::GpuDriver && DrawGpuDriver(state, config, user_directory))
++      Save(state, user_directory, config);
++#endif
+     if (DrawControl(setting, config))
+       Save(state, user_directory, config);
+     RowHelp(setting.help);
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+index f2f4c63..6571c92 100644
+--- a/tools/settings_ui.hpp
++++ b/tools/settings_ui.hpp
+@@ -34,6 +34,11 @@ struct SettingsState {
+   std::vector<HackDefinition> hacks;
+   std::string hacks_error;
+   std::vector<std::array<char, 9>> hack_values;
++  // Android's GPU driver row: what the last add or remove did, and the
++  // driver that failed at the last start (gpu_driver.hpp), read once.
++  std::string gpu_driver_message;
++  std::string gpu_driver_notice;
++  bool gpu_driver_notice_read = false;
+ };
+ 
+ // The look and sizes of the launchers: dark, with the game's neon blue and
+@@ -58,6 +63,11 @@ void Row(const char *label);
+ void RowHelp(const char *help);
+ void EndRows();
+ 
++// Android: "the GPU driver X didn't start last time" when it is so, for the
++// launcher's first screen; empty otherwise.
++const std::string &GpuDriverNotice(SettingsState &state,
++                                   const std::filesystem::path &user_directory);
++
+ // The buttons that open each settings page, wrapped to the window's width.
+ void DrawPageButtons(SettingsState &state, float scale);
+ 
