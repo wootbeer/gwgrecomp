@@ -18,6 +18,7 @@ JOBS         ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || ec
 RUN_ARGS     ?=
 
 MG_DIR       := lib/ModernGekko
+GAME_NAME    := Geometry Wars: Galaxies
 MG_BUILD     := build/moderngekko
 PORT_BIN     := $(MG_BUILD)/moderngekko-port
 DISC_TOOL    := $(MG_BUILD)/Binaries/dolphin-tool
@@ -52,6 +53,7 @@ tools: patches
 	cmake -S $(MG_DIR) -B $(MG_BUILD) -G Ninja -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
 		-DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON \
 		-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON -DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp \
+		-DMODERNGEKKO_FRONTEND_NAME="$(GAME_NAME)" -DMODERNGEKKO_DEFAULT_WINDOW_TITLE="$(GAME_NAME)" \
 		-DGWG_LSFG_DIR=$(CURDIR)/lib/lsfg -DGWG_SPIRV_HEADERS=$(CURDIR)/external/SPIRV-Headers/include
 	cmake --build $(MG_BUILD) --target moderngekko-port moderngekko-run moderngekko-launcher dolphin-tool -j$(JOBS)
 	@# The window icon (X11 reads icon.png beside the program).

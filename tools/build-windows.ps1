@@ -116,6 +116,8 @@ switch ($Step) {
         Invoke-Checked cmake @('-S', $MgDir, '-B', $MgBuild, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
             '-DBUILD_TESTING=OFF', '-DMODERNGEKKO_ENABLE_DISC_TOOL=ON', '-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON',
             '-DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp',
+            '-DMODERNGEKKO_FRONTEND_NAME=Geometry Wars: Galaxies',
+            '-DMODERNGEKKO_DEFAULT_WINDOW_TITLE=Geometry Wars: Galaxies',
             # Lossless Scaling frame generation (lib/lsfg, with SPIR-V's headers).
             "-DGWG_LSFG_DIR=$((Resolve-Path 'lib/lsfg').Path -replace '\\', '/')",
             "-DGWG_SPIRV_HEADERS=$((Resolve-Path 'external/SPIRV-Headers/include').Path -replace '\\', '/')",

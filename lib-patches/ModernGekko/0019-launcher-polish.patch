@@ -1,0 +1,712 @@
+diff --git a/tools/launcher_android.cpp b/tools/launcher_android.cpp
+index 40d1336..965d970 100644
+--- a/tools/launcher_android.cpp
++++ b/tools/launcher_android.cpp
+@@ -4,6 +4,8 @@
+ #include "launcher_savestates.hpp"
+ #include "settings_ui.hpp"
+ 
++#include "Common/FileUtil.h"
++
+ #include <SDL3/SDL.h>
+ #include <imgui.h>
+ #include <imgui_impl_sdl3.h>
+@@ -98,7 +100,8 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+   ImGuiIO &io = ImGui::GetIO();
+   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+   io.IniFilename = nullptr;
+-  ui::ApplyStyle(scale);
++  // Dolphin's on-screen display font, from the Sys folder (--sys-dir).
++  ui::ApplyStyle(scale, fs::path(File::GetSysDirectory()) / "Resources" / "OSD_Font.ttf");
+   ImGui_ImplSDL3_InitForSDLRenderer(renderer.window, nullptr);
+   if (!renderer.Open()) {
+     ImGui_ImplSDL3_Shutdown();
+@@ -147,8 +150,7 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+     ImGui::Begin("Launcher", nullptr,
+                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                      ImGuiWindowFlags_NoSavedSettings);
+-    ImGui::TextUnformatted(MODERNGEKKO_DEFAULT_WINDOW_TITLE);
+-    ImGui::Separator();
++    ui::DrawHeader(settings, MODERNGEKKO_DEFAULT_WINDOW_TITLE);
+     if (ui::DrawPage(settings, config, user_directory, game_id, scale)) {
+       ui::DrawBackButton(settings, scale);
+     } else {
+@@ -159,7 +161,7 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+         ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "No game found at %s",
+                            PathText(game_root).c_str());
+       else
+-        ImGui::Text("Ready: [%s]", game_id.c_str());
++        ImGui::TextDisabled("Disc %s ready", game_id.c_str());
+       if (!savestates.empty()) {
+         ImGui::TextUnformatted("Start from savestate");
+         const std::string preview =
+@@ -180,14 +182,13 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+       }
+       ImGui::Spacing();
+       ImGui::BeginDisabled(game_id.empty());
+-      if (ImGui::Button("Play", ImVec2(180 * scale, 42 * scale)))
++      if (ui::PrimaryButton("Play", 240 * scale, 56 * scale))
+         result = Result::Play;
+       ImGui::EndDisabled();
+       ImGui::SameLine();
+-      if (ImGui::Button("Quit", ImVec2(120 * scale, 42 * scale)))
++      if (ImGui::Button("Quit", ImVec2(120 * scale, 56 * scale)))
+         result = Result::Quit;
+-      ImGui::Spacing();
+-      ImGui::TextUnformatted("Settings");
++      ui::Heading("Settings");
+       ui::DrawPageButtons(settings, scale);
+       if (ui::BackPressed(settings))
+         result = Result::Quit;
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index 56455b1..55437d3 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -576,7 +576,9 @@ int main(int argc, char** argv)
+   ImGuiIO& io = ImGui::GetIO();
+   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+   io.IniFilename = nullptr;
+-  moderngekko::frontend::ui::ApplyStyle(scale);
++  // Dolphin's on-screen display font, in the Sys folder beside the program.
++  moderngekko::frontend::ui::ApplyStyle(
++      scale, release_directory / "Sys" / "Resources" / "OSD_Font.ttf");
+   ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+   ImGui_ImplSDLRenderer3_Init(renderer);
+ 
+@@ -702,7 +704,11 @@ int main(int argc, char** argv)
+       if (controller_index >= 0)
+         select_controller(controller_index);
+       else
++#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++        controller_status = "No gamepad connected: keyboard and mouse";
++#else
+         controller_status = "No SDL gamepad detected";
++#endif
+     }
+     else
+     {
+@@ -773,10 +779,161 @@ int main(int argc, char** argv)
+     ImGui::Begin(MODERNGEKKO_FRONTEND_NAME " Launcher", nullptr,
+                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                      ImGuiWindowFlags_NoSavedSettings);
+-    ImGui::TextUnformatted(MODERNGEKKO_FRONTEND_NAME);
+-    ImGui::Separator();
++    ui::DrawHeader(settings, MODERNGEKKO_FRONTEND_NAME);
+ 
+     const std::string game_id = current_metadata ? current_metadata.metadata->disc_id : "";
++    // The desktop's own pages (ui::Page::Netplay and Disc) and the messages
++    // shown on them and Home.
++    const auto draw_messages = [&]
++    {
++      {
++        std::lock_guard lock(extraction.mutex);
++        if (!extraction.status.empty())
++          ImGui::TextWrapped("%s", extraction.status.c_str());
++        if (!extraction.error.empty())
++          ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", extraction.error.c_str());
++      }
++      {
++        std::lock_guard lock(dialog.mutex);
++        if (!dialog.error.empty())
++          ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", dialog.error.c_str());
++      }
++    };
++    const auto draw_disc = [&]
++    {
++      if (selected_image)
++        ImGui::TextWrapped("%s", selected_image->string().c_str());
++      else
++        ImGui::TextDisabled("No ISO, WBFS, or RVZ selected");
++
++      if (!extraction.running)
++      {
++        if (ImGui::Button("Browse for ISO / WBFS / RVZ"))
++        {
++          static constexpr SDL_DialogFileFilter filters[] = {
++              {"Disc images", "iso;wbfs;rvz"},
++              {"ISO", "iso"},
++              {"WBFS", "wbfs"},
++              {"RVZ", "rvz"}};
++          const std::string documents = DocumentsDirectory().string();
++          SDL_ShowOpenFileDialog(FileDialogCallback, &dialog, window, filters,
++                                 static_cast<int>(std::size(filters)), documents.c_str(), false);
++        }
++        if (selected_image)
++        {
++          ImGui::SameLine();
++          if (ImGui::Button("Extract and Play"))
++          {
++            extraction.completed = 0;
++            extraction.total = 1;
++            extraction.running = true;
++            {
++              std::lock_guard lock(extraction.mutex);
++              extraction.error.clear();
++              extraction.finished_game.reset();
++            }
++            const fs::path image = *selected_image;
++            extraction_thread = std::jthread([image, user_directory, release_directory, &extraction]
++                                             {
++                                               ExtractDisc(image, user_directory,
++                                                           release_directory, &extraction);
++                                             });
++          }
++        }
++      }
++      else
++      {
++        const float progress =
++            std::min(1.0f, static_cast<float>(extraction.completed.load()) / extraction.total.load());
++        ImGui::ProgressBar(progress, ImVec2(-1, 0));
++      }
++    };
++    const auto draw_netplay = [&]
++    {
++      if (ui::BeginRows("netplay"))
++      {
++        ui::Row("Nickname");
++        ImGui::InputText("##nickname", netplay_nickname.data(), netplay_nickname.size());
++        ui::RowHelp("");
++        ui::Row("Host address");
++        ImGui::InputText("##address", netplay_address.data(), netplay_address.size());
++        ui::RowHelp("To join: the host's IP address or name.");
++        ui::Row("UDP port");
++        ImGui::InputInt("##port", &netplay_port);
++        netplay_port = std::clamp(netplay_port, 1, 65535);
++        ui::RowHelp("The host forwards it on their router.");
++        ui::Row("Automatic input buffer");
++        ImGui::Checkbox("##auto_buffer", &automatic_buffer);
++        ui::RowHelp("Picked from the connection.");
++        if (!automatic_buffer)
++        {
++          ui::Row("Buffer frames");
++          ImGui::SliderInt("##buffer", &manual_buffer, 1, 20);
++          ui::RowHelp("More is smoother on a slow connection, with more delay.");
++        }
++        ui::EndRows();
++      }
++      ui::RowHelp("Every player needs the same disc, release and hacks.");
++      ImGui::Spacing();
++      if (!current_metadata)
++      {
++        ImGui::TextDisabled("Choose your disc first (Game disc).");
++        return;
++      }
++      if (ImGui::Button("Host", ImVec2(180 * scale, 42 * scale)))
++      {
++        if (ensure_controller())
++        {
++          config.netplay_nickname = netplay_nickname.data();
++          config.netplay_address = netplay_address.data();
++          config.netplay_port = static_cast<std::uint16_t>(netplay_port);
++          config.netplay_buffer = automatic_buffer ? "auto" : std::to_string(manual_buffer);
++          config.controllers = configured_controllers.empty()
++                                   ? std::vector<std::string>{selected_controller}
++                                   : configured_controllers;
++          config.controller = config.controllers.front();
++          std::string error;
++          if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
++          {
++            launch_mode = LaunchMode::Host;
++            done = true;
++          }
++          else
++          {
++            std::lock_guard lock(dialog.mutex);
++            dialog.error = std::move(error);
++          }
++        }
++      }
++      ImGui::SameLine();
++      ImGui::SameLine();
++      if (ImGui::Button("Join", ImVec2(180 * scale, 42 * scale)))
++      {
++        if (ensure_controller())
++        {
++          config.netplay_nickname = netplay_nickname.data();
++          config.netplay_address = netplay_address.data();
++          config.netplay_port = static_cast<std::uint16_t>(netplay_port);
++          config.netplay_buffer = automatic_buffer ? "auto" : std::to_string(manual_buffer);
++          config.controllers = configured_controllers.empty()
++                                   ? std::vector<std::string>{selected_controller}
++                                   : configured_controllers;
++          config.controller = config.controllers.front();
++          std::string error;
++          if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
++          {
++            launch_mode = LaunchMode::Join;
++            done = true;
++          }
++          else
++          {
++            std::lock_guard lock(dialog.mutex);
++            dialog.error = std::move(error);
++          }
++        }
++      }
++    };
++
+     if (ui::DrawPage(settings, config, user_directory, game_id, scale))
+     {
+       if (settings.page == ui::Page::Controls)
+@@ -815,14 +972,20 @@ int main(int argc, char** argv)
+         ImGui::EndDisabled();
+         ImGui::TextWrapped("Controller: %s", controller_status.c_str());
+       }
++      if (settings.page == ui::Page::Netplay)
++        draw_netplay();
++      if (settings.page == ui::Page::Disc)
++      {
++        draw_disc();
++        draw_messages();
++      }
+       ui::DrawBackButton(settings, scale);
+     }
+     else
+     {
+     if (current_metadata)
+     {
+-      ImGui::Text("Ready: %s [%s]", current_metadata.metadata->game_name.c_str(),
+-                  current_metadata.metadata->disc_id.c_str());
++      ImGui::TextDisabled("Disc %s ready", current_metadata.metadata->disc_id.c_str());
+       if (!launcher_savestates.empty())
+       {
+         ImGui::TextUnformatted("Start from savestate");
+@@ -857,7 +1020,7 @@ int main(int argc, char** argv)
+         ImGui::TextDisabled("Solo play only.");
+         ImGui::Spacing();
+       }
+-      if (ImGui::Button("Play", ImVec2(180 * scale, 42 * scale)))
++      if (ui::PrimaryButton("Play", 240 * scale, 56 * scale))
+       {
+         if (ensure_controller())
+         {
+@@ -865,146 +1028,23 @@ int main(int argc, char** argv)
+           done = true;
+         }
+       }
+-      ImGui::SameLine();
+-      if (ImGui::Button("Host Netplay", ImVec2(180 * scale, 42 * scale)))
+-      {
+-        if (ensure_controller())
+-        {
+-          config.netplay_nickname = netplay_nickname.data();
+-          config.netplay_address = netplay_address.data();
+-          config.netplay_port = static_cast<std::uint16_t>(netplay_port);
+-          config.netplay_buffer = automatic_buffer ? "auto" : std::to_string(manual_buffer);
+-          config.controllers = configured_controllers.empty()
+-                                   ? std::vector<std::string>{selected_controller}
+-                                   : configured_controllers;
+-          config.controller = config.controllers.front();
+-          std::string error;
+-          if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
+-          {
+-            launch_mode = LaunchMode::Host;
+-            done = true;
+-          }
+-          else
+-          {
+-            std::lock_guard lock(dialog.mutex);
+-            dialog.error = std::move(error);
+-          }
+-        }
+-      }
+-      ImGui::SameLine();
+-      if (ImGui::Button("Join Netplay", ImVec2(180 * scale, 42 * scale)))
+-      {
+-        if (ensure_controller())
+-        {
+-          config.netplay_nickname = netplay_nickname.data();
+-          config.netplay_address = netplay_address.data();
+-          config.netplay_port = static_cast<std::uint16_t>(netplay_port);
+-          config.netplay_buffer = automatic_buffer ? "auto" : std::to_string(manual_buffer);
+-          config.controllers = configured_controllers.empty()
+-                                   ? std::vector<std::string>{selected_controller}
+-                                   : configured_controllers;
+-          config.controller = config.controllers.front();
+-          std::string error;
+-          if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
+-          {
+-            launch_mode = LaunchMode::Join;
+-            done = true;
+-          }
+-          else
+-          {
+-            std::lock_guard lock(dialog.mutex);
+-            dialog.error = std::move(error);
+-          }
+-        }
+-      }
+     }
+     else
+     {
+-      ImGui::TextUnformatted("No extracted game is configured yet.");
++      ImGui::TextWrapped("Choose your disc image (ISO, WBFS or RVZ): the game is extracted "
++                         "from it once, then Play starts it.");
++      ImGui::Spacing();
++      draw_disc();
+     }
+ 
+-    ImGui::Spacing();
+-    ImGui::TextUnformatted("Settings");
++    ui::Heading("Settings");
+     ui::DrawPageButtons(settings, scale);
+     ImGui::Spacing();
+-    ImGui::TextUnformatted("Netplay");
+-    ImGui::SetNextItemWidth(220 * scale);
+-    ImGui::InputText("Nickname", netplay_nickname.data(), netplay_nickname.size());
+-    ImGui::SetNextItemWidth(220 * scale);
+-    ImGui::InputText("Host / IP", netplay_address.data(), netplay_address.size());
+-    ImGui::SetNextItemWidth(120 * scale);
+-    ImGui::InputInt("UDP port", &netplay_port);
+-    netplay_port = std::clamp(netplay_port, 1, 65535);
+-    ImGui::Checkbox("Automatic input buffer", &automatic_buffer);
+-    if (!automatic_buffer)
+-    {
+-      ImGui::SetNextItemWidth(180 * scale);
+-      ImGui::SliderInt("Buffer frames", &manual_buffer, 1, 20);
+-    }
+-    ImGui::Spacing();
+-    ImGui::TextUnformatted("Game disc image");
+-    if (selected_image)
+-      ImGui::TextWrapped("%s", selected_image->string().c_str());
+-    else
+-      ImGui::TextDisabled("No ISO, WBFS, or RVZ selected");
+-
+-    if (!extraction.running)
+-    {
+-      if (ImGui::Button("Browse for ISO / WBFS / RVZ"))
+-      {
+-        static constexpr SDL_DialogFileFilter filters[] = {
+-            {"Disc images", "iso;wbfs;rvz"},
+-            {"ISO", "iso"},
+-            {"WBFS", "wbfs"},
+-            {"RVZ", "rvz"}};
+-        const std::string documents = DocumentsDirectory().string();
+-        SDL_ShowOpenFileDialog(FileDialogCallback, &dialog, window, filters,
+-                               static_cast<int>(std::size(filters)), documents.c_str(), false);
+-      }
+-      if (selected_image)
+-      {
+-        ImGui::SameLine();
+-        if (ImGui::Button("Extract and Play"))
+-        {
+-          extraction.completed = 0;
+-          extraction.total = 1;
+-          extraction.running = true;
+-          {
+-            std::lock_guard lock(extraction.mutex);
+-            extraction.error.clear();
+-            extraction.finished_game.reset();
+-          }
+-          const fs::path image = *selected_image;
+-          extraction_thread = std::jthread([image, user_directory, release_directory, &extraction]
+-                                           {
+-                                             ExtractDisc(image, user_directory,
+-                                                         release_directory, &extraction);
+-                                           });
+-        }
+-      }
+-    }
+-    else
+-    {
+-      const float progress =
+-          std::min(1.0f, static_cast<float>(extraction.completed.load()) / extraction.total.load());
+-      ImGui::ProgressBar(progress, ImVec2(-1, 0));
+-    }
++    draw_messages();
+ 
+-    {
+-      std::lock_guard lock(extraction.mutex);
+-      if (!extraction.status.empty())
+-        ImGui::TextWrapped("%s", extraction.status.c_str());
+-      if (!extraction.error.empty())
+-        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", extraction.error.c_str());
+-    }
+-    {
+-      std::lock_guard lock(dialog.mutex);
+-      if (!dialog.error.empty())
+-        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", dialog.error.c_str());
+-    }
+     ImGui::Spacing();
+     ImGui::Separator();
+-    ImGui::TextWrapped("Controller: %s", controller_status.c_str());
++    ImGui::TextDisabled("Controller: %s", controller_status.c_str());
+     ui::BackPressed(settings);  // keeps its popup tracking current on Home
+     }  // main page
+     ui::TouchScroll();
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 778f8b4..d3a8e70 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -232,7 +232,8 @@ struct PageInfo {
+ constexpr PageInfo kPages[] = {
+     {Page::Display, "Display"},   {Page::Picture, "Picture"},   {Page::Stereo3D, "3D"},
+     {Page::Sound, "Sound"},       {Page::Controls, "Controls"}, {Page::Gameplay, "Gameplay"},
+-    {Page::Advanced, "Advanced"}, {Page::Hacks, "Hacks"},
++    {Page::Advanced, "Advanced"}, {Page::Hacks, "Hacks"},       {Page::Netplay, "Netplay"},
++    {Page::Disc, "Game disc"},
+ };
+ 
+ const char *Title(Page page) {
+@@ -247,6 +248,8 @@ bool Offered(const Setting &setting) { return (setting.on & kHere) != 0; }
+ bool PageOffered(Page page) {
+   if (page == Page::Hacks)
+     return true;
++  if (page == Page::Netplay || page == Page::Disc)
++    return kHere == kDesktop;
+   const auto &settings = PageSettings(page);
+   return std::any_of(settings.begin(), settings.end(), Offered);
+ }
+@@ -356,32 +359,54 @@ bool DrawControl(const Setting &setting, ConfigResult &config) {
+   return false;
+ }
+ 
++} // namespace
++
++bool BeginRows(const char *id) {
++  if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchProp))
++    return false;
++  ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthStretch, 0.38f);
++  ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 0.62f);
++  return true;
++}
++
++void Row(const char *label) {
++  ImGui::TableNextRow();
++  ImGui::TableSetColumnIndex(0);
++  ImGui::AlignTextToFramePadding();
++  ImGui::TextWrapped("%s", label);
++  ImGui::TableSetColumnIndex(1);
++  ImGui::SetNextItemWidth(-FLT_MIN);
++}
++
++void RowHelp(const char *help) {
++  if (help && *help) {
++    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
++    ImGui::TextWrapped("%s", help);
++    ImGui::PopStyleColor();
++  }
++  ImGui::Dummy(ImVec2(0, 4 * ImGui::GetStyle().FontScaleDpi));
++}
++
++void EndRows() { ImGui::EndTable(); }
++
++namespace {
+ void DrawSettings(SettingsState &state, ConfigResult &config, const fs::path &user_directory,
+                   float scale) {
+   const auto &settings = PageSettings(state.page);
+-  if (!ImGui::BeginTable("settings", 2, ImGuiTableFlags_SizingStretchProp))
++  if (!BeginRows("settings"))
+     return;
+-  ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthStretch, 0.38f);
+-  ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 0.62f);
+   int row = 0;
+   for (const Setting &setting : settings) {
+     if (!Offered(setting))
+       continue;
+     ImGui::PushID(row++);
+-    ImGui::TableNextRow();
+-    ImGui::TableSetColumnIndex(0);
+-    ImGui::AlignTextToFramePadding();
+-    ImGui::TextWrapped("%s", setting.label);
+-    ImGui::TableSetColumnIndex(1);
+-    ImGui::SetNextItemWidth(-FLT_MIN);
++    Row(setting.label);
+     if (DrawControl(setting, config))
+       Save(state, user_directory, config);
+-    if (setting.help && *setting.help)
+-      ImGui::TextDisabled("%s", setting.help);
+-    ImGui::Dummy(ImVec2(0, 4 * scale));
++    RowHelp(setting.help);
+     ImGui::PopID();
+   }
+-  ImGui::EndTable();
++  EndRows();
+   if (state.page == Page::Picture) {
+     if (ImGui::Button("Reset picture", ImVec2(0, 0))) {
+       const ConfigResult defaults;
+@@ -493,15 +518,43 @@ void DrawHacks(SettingsState &state, ConfigResult &config, const fs::path &user_
+ }
+ } // namespace
+ 
+-void ApplyStyle(float scale) {
++// The game's colours: its grid's blue and its HUD's green.
++constexpr ImVec4 kGreen(0.50f, 0.95f, 0.32f, 1.0f);
++constexpr ImVec4 kGreenHover(0.62f, 1.00f, 0.45f, 1.0f);
++constexpr ImVec4 kGreenDark(0.30f, 0.70f, 0.18f, 1.0f);
++
++void ApplyStyle(float scale, const fs::path &font_file) {
+   ImGui::StyleColorsDark();
+   ImGuiStyle &style = ImGui::GetStyle();
+-  style.FrameRounding = 4;
+-  style.GrabRounding = 4;
+-  style.FramePadding = ImVec2(8, 6);
+-  style.ItemSpacing = ImVec2(8, 6);
++  style.WindowRounding = 0;
++  style.FrameRounding = 6;
++  style.GrabRounding = 6;
++  style.PopupRounding = 6;
++  style.FramePadding = ImVec2(10, 7);
++  style.ItemSpacing = ImVec2(10, 8);
++  style.WindowPadding = ImVec2(18, 14);
+   style.GrabMinSize = 14;
+-  style.Colors[ImGuiCol_PopupBg].w = 1.0f;
++  ImVec4 *colors = style.Colors;
++  const ImVec4 blue(0.16f, 0.27f, 0.62f, 1.0f);
++  colors[ImGuiCol_WindowBg] = ImVec4(0.035f, 0.04f, 0.075f, 1.0f);
++  colors[ImGuiCol_PopupBg] = ImVec4(0.06f, 0.075f, 0.14f, 1.0f);
++  colors[ImGuiCol_Border] = ImVec4(0.20f, 0.28f, 0.55f, 0.6f);
++  colors[ImGuiCol_Separator] = ImVec4(0.20f, 0.28f, 0.55f, 0.6f);
++  colors[ImGuiCol_FrameBg] = ImVec4(0.08f, 0.11f, 0.22f, 1.0f);
++  colors[ImGuiCol_FrameBgHovered] = ImVec4(0.12f, 0.17f, 0.34f, 1.0f);
++  colors[ImGuiCol_FrameBgActive] = ImVec4(0.15f, 0.22f, 0.44f, 1.0f);
++  colors[ImGuiCol_Button] = ImVec4(0.11f, 0.17f, 0.38f, 1.0f);
++  colors[ImGuiCol_ButtonHovered] = blue;
++  colors[ImGuiCol_ButtonActive] = ImVec4(0.24f, 0.38f, 0.85f, 1.0f);
++  colors[ImGuiCol_Header] = ImVec4(0.13f, 0.20f, 0.45f, 1.0f);
++  colors[ImGuiCol_HeaderHovered] = blue;
++  colors[ImGuiCol_HeaderActive] = ImVec4(0.24f, 0.38f, 0.85f, 1.0f);
++  colors[ImGuiCol_CheckMark] = kGreen;
++  colors[ImGuiCol_SliderGrab] = kGreenDark;
++  colors[ImGuiCol_SliderGrabActive] = kGreen;
++  colors[ImGuiCol_NavCursor] = kGreen;
++  colors[ImGuiCol_TextDisabled] = ImVec4(0.55f, 0.60f, 0.72f, 1.0f);
++  colors[ImGuiCol_PlotHistogram] = kGreenDark;
+ #ifdef __ANDROID__
+   // Fingers: bigger targets and grabs.
+   style.FramePadding = ImVec2(10, 10);
+@@ -512,21 +565,65 @@ void ApplyStyle(float scale) {
+ #endif
+   style.ScaleAllSizes(scale);
+   style.FontScaleDpi = scale;
++  style.FontSizeBase = 17.0f;
++
++  std::error_code ec;
++  if (!font_file.empty() && fs::is_regular_file(font_file, ec)) {
++    ImGuiIO &io = ImGui::GetIO();
++    if (ImFont *font = io.Fonts->AddFontFromFileTTF(PathText(font_file).c_str(), 17.0f))
++      io.FontDefault = font;
++  }
++}
++
++void DrawHeader(const SettingsState &state, const char *title) {
++  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5f);
++  ImGui::TextColored(kGreen, "%s", title);
++  ImGui::PopFont();
++  if (state.page != Page::Home) {
++    ImGui::SameLine();
++    ImGui::AlignTextToFramePadding();
++    ImGui::TextDisabled("/  %s", Title(state.page));
++  }
++  ImGui::Separator();
++  ImGui::Spacing();
++}
++
++bool PrimaryButton(const char *label, float width, float height) {
++  ImGui::PushStyleColor(ImGuiCol_Button, kGreenDark);
++  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kGreen);
++  ImGui::PushStyleColor(ImGuiCol_ButtonActive, kGreenHover);
++  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.02f, 0.06f, 0.02f, 1.0f));
++  const bool pressed = ImGui::Button(label, ImVec2(width, height));
++  ImGui::PopStyleColor(4);
++  return pressed;
++}
++
++void Heading(const char *text) {
++  ImGui::Spacing();
++  ImGui::TextColored(kGreen, "%s", text);
+ }
+ 
+ void DrawPageButtons(SettingsState &state, float scale) {
+-  const float width = 132 * scale, height = 40 * scale;
+-  const float right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+-  bool first = true;
++  // At least 130 wide, stretched to fill the row.
++  int count = 0;
++  for (const PageInfo &info : kPages)
++    count += PageOffered(info.page) ? 1 : 0;
++  const float spacing = ImGui::GetStyle().ItemSpacing.x;
++  const float available = ImGui::GetContentRegionAvail().x;
++  const int fit = std::clamp(static_cast<int>((available + spacing) / (130 * scale + spacing)),
++                             1, std::max(count, 1));
++  // Rows as even as they go (4 and 3, not 6 and 1).
++  const int rows = (count + fit - 1) / fit;
++  const int per_row = std::max(1, (count + rows - 1) / rows);
++  const float width = (available - spacing * static_cast<float>(per_row - 1)) /
++                      static_cast<float>(per_row);
++  const float height = 44 * scale;
++  int index = 0;
+   for (const PageInfo &info : kPages) {
+     if (!PageOffered(info.page))
+       continue;
+-    if (!first) {
+-      const float next = ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width;
+-      if (next <= right)
+-        ImGui::SameLine();
+-    }
+-    first = false;
++    if (index++ % per_row != 0)
++      ImGui::SameLine();
+     if (ImGui::Button(info.title, ImVec2(width, height))) {
+       state.page = info.page;
+       state.save_error.clear();
+@@ -538,9 +635,8 @@ bool DrawPage(SettingsState &state, ConfigResult &config, const fs::path &user_d
+               const std::string &game_id, float scale) {
+   if (state.page == Page::Home)
+     return false;
+-  ImGui::TextUnformatted(Title(state.page));
+-  ImGui::Separator();
+-  ImGui::Spacing();
++  if (state.page == Page::Netplay || state.page == Page::Disc)
++    return true;  // the launcher's own
+   if (state.page == Page::Hacks)
+     DrawHacks(state, config, user_directory, game_id, scale);
+   else
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+index adcd7f9..a1b7ef9 100644
+--- a/tools/settings_ui.hpp
++++ b/tools/settings_ui.hpp
+@@ -15,7 +15,11 @@
+ 
+ namespace moderngekko::frontend::ui {
+ 
+-enum class Page { Home, Display, Picture, Stereo3D, Sound, Controls, Gameplay, Advanced, Hacks };
++// Netplay and Disc are the desktop launcher's own pages: listed with the
++// others, their content drawn by the launcher.
++enum class Page {
++  Home, Display, Picture, Stereo3D, Sound, Controls, Gameplay, Advanced, Hacks, Netplay, Disc
++};
+ 
+ struct SettingsState {
+   Page page = Page::Home;
+@@ -31,8 +35,27 @@ struct SettingsState {
+   std::vector<std::array<char, 9>> hack_values;
+ };
+ 
+-// The look and sizes of the launchers (dark, scaled for the display).
+-void ApplyStyle(float scale);
++// The look and sizes of the launchers: dark, with the game's neon blue and
++// green, scaled for the display. font_file is a TrueType font (Dolphin's
++// Sys/Resources/OSD_Font.ttf); Dear ImGui's own is used without one.
++void ApplyStyle(float scale, const std::filesystem::path &font_file);
++
++// The top of the window: the title, large, and the open page after it.
++void DrawHeader(const SettingsState &state, const char *title);
++
++// The main action (Play): the game's green.
++bool PrimaryButton(const char *label, float width, float height);
++
++// A section's name in the accent colour.
++void Heading(const char *text);
++
++// The pages' two columns, for a launcher's own rows (Netplay...): BeginRows,
++// then per row Row(label), its control (full width), RowHelp(help); EndRows
++// only when BeginRows returned true.
++bool BeginRows(const char *id);
++void Row(const char *label);
++void RowHelp(const char *help);
++void EndRows();
+ 
+ // The buttons that open each settings page, wrapped to the window's width.
+ void DrawPageButtons(SettingsState &state, float scale);
