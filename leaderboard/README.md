@@ -1,0 +1,131 @@
+# Online leaderboards
+
+A small Cloudflare Worker and D1 database that hold the best scores players
+send from gwgrecomp. Both fit in Cloudflare's free plan (100,000 Worker
+requests and 100,000 D1 writes a day). The port sends a score only when a
+player beats their own best, so a day of play is a handful of requests.
+
+The port is off by default: a player turns it on under **Settings > Online**
+(or `leaderboard=true` in `config.ini`), and it needs a server address. A
+build can carry one (see "Building it into the port" below).
+
+## What it stores
+
+- `players`: one row per install, with the name shown on the boards. Its id
+  is a hash of a random key the port makes on first use (kept in
+  `user/leaderboard.ini`), so the key can't be read back from the server.
+- `scores`: each player's best per board.
+- `rate`: request counts per client address per minute (the address is
+  hashed), for the rate limit.
+
+No email, account or IP address is kept.
+
+## Deploying (once)
+
+You need a Cloudflare account (free) and Node.js 20 or newer.
+
+```bash
+cd leaderboard
+```
+
+```bash
+npm install
+```
+
+```bash
+npx wrangler login
+```
+
+```bash
+npx wrangler d1 create gwg-leaderboard
+```
+
+Copy the `database_id` it prints into `wrangler.toml`, replacing the zeros.
+
+```bash
+npx wrangler d1 execute gwg-leaderboard --remote --file=schema.sql
+```
+
+```bash
+npx wrangler deploy
+```
+
+It prints the Worker's address, such as
+`https://gwg-leaderboard.<your-subdomain>.workers.dev`. Opening it in a
+browser shows the boards.
+
+Optional: an admin token, to remove a cheater's scores.
+
+```bash
+npx wrangler secret put ADMIN_TOKEN
+```
+
+```bash
+curl -X DELETE -H "Authorization: Bearer <token>" "https://<worker>/v1/players/<player id>?ban=1"
+```
+
+`?ban=1` also stops that install sending again; without it only the scores go.
+
+## Building it into the port
+
+Give the build the Worker's address and players only have to tick the box:
+
+```bash
+make tools LEADERBOARD_URL=https://gwg-leaderboard.<your-subdomain>.workers.dev
+```
+
+```powershell
+.\tools\build-windows.ps1 tools -LeaderboardUrl https://gwg-leaderboard.<your-subdomain>.workers.dev
+```
+
+```bash
+cd android && ./gradlew assembleRelease -PleaderboardUrl=https://gwg-leaderboard.<your-subdomain>.workers.dev
+```
+
+(CMake itself: `-DMODERNGEKKO_LEADERBOARD_URL=...`.)
+
+Without it, players type the address in **Settings > Online > Server**.
+
+## Trying it locally
+
+```bash
+npm test
+```
+
+runs the Worker's tests on Node's built-in SQLite. To run the real thing
+on your machine:
+
+```bash
+npx wrangler d1 execute gwg-leaderboard --local --file=schema.sql
+```
+
+```bash
+npx wrangler dev
+```
+
+Then play with `--leaderboard --leaderboard-url http://127.0.0.1:8787`.
+
+## API
+
+| Request | Does |
+|-|-|
+| `POST /v1/scores` | `{"key": "...", "name": "...", "scores": [{"board": 4, "score": 125000}]}`: keeps each score that beats the player's best; answers with the player id and their rank on each board |
+| `GET /v1/boards` | the boards that have scores, with player counts and top scores |
+| `GET /v1/boards/<n>?limit=10&offset=0&me=<player id>` | a board's top scores (up to 100 a page), and the player's own rank with `me` |
+| `GET /v1/players/<player id>` | a player's bests and ranks |
+| `GET /` | the web page |
+
+Limits: 20 posts and 120 reads per address per minute (`wrangler.toml`),
+names up to 16 characters, 128 scores per post.
+
+## Boards
+
+The game keeps ten high scores for each of 102 tables in its save (from file
+offset 0x78, 0x30 bytes apart, each score divided by 25). A board is a
+table's index. The port reads the tables from RAM once a second and sends a
+table's best that isn't one of the game's made-up entries (100,000 down to
+10,000) when it beats what was sent before.
+
+Known so far: table 4 is Trainer EIS. To find another, play its planet, set
+a new high score and look in `user/leaderboard.ini` for the `sentN` line
+that appears; add it to `BOARD_NAMES` in `src/boards.js` and redeploy.

@@ -16,7 +16,9 @@ param(
     [string]$Rom = '',
     [string]$Backend = 'c',
     [string]$UserDir = 'user',
-    [string]$RunArgs = ''
+    [string]$RunArgs = '',
+    # The online leaderboard server built in (leaderboard/README.md).
+    [string]$LeaderboardUrl = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -118,6 +120,7 @@ switch ($Step) {
             '-DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp',
             '-DMODERNGEKKO_FRONTEND_NAME=Geometry Wars: Galaxies',
             '-DMODERNGEKKO_DEFAULT_WINDOW_TITLE=Geometry Wars: Galaxies',
+            "-DMODERNGEKKO_LEADERBOARD_URL=$LeaderboardUrl",
             # Lossless Scaling frame generation (lib/lsfg, with SPIR-V's headers).
             "-DGWG_LSFG_DIR=$((Resolve-Path 'lib/lsfg').Path -replace '\\', '/')",
             "-DGWG_SPIRV_HEADERS=$((Resolve-Path 'external/SPIRV-Headers/include').Path -replace '\\', '/')",

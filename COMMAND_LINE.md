@@ -44,6 +44,9 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--set touch=<mode>` | `touch` | Android's touch controls: `auto` (default: hidden while a gamepad is connected), `always`, `off` |
 | `--set touch_size=<n>` | `touch_size` | `0` to `8` (default `2`) |
 | `--set touch_opacity=<n>` | `touch_opacity` | `0` to `100` (default `30`) |
+| `--leaderboard`, `--no-leaderboard` | `leaderboard` | `true`, `false` (default): send your best scores to the leaderboard server |
+| `--leaderboard-url <url>` | `leaderboard_url` | the server (`https://...`); empty: the one the build carries, if any |
+| `--leaderboard-name <name>` | `leaderboard_name` | the name on the boards (up to 16 characters shown); empty: the netplay nickname |
 | `--show-fps`, `--hide-fps` | `show_fps_in_title` | `true`, `false` |
 | `--hack <name>[=<value>]` (repeatable) | `hacks` | turn on a code from `user/Hacks/RGLE7D.txt` as well as those in `config.ini`, e.g. `--hack "Weapon Modifier=2"` |
 | `--no-hacks` | | none of the codes in `config.ini` |

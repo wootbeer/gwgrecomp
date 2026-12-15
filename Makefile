@@ -16,6 +16,9 @@ BACKEND      ?= c
 TOOLCHAIN    ?= auto
 JOBS         ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 RUN_ARGS     ?=
+# The online leaderboard server built in (leaderboard/README.md); empty:
+# players enter one under Settings > Online.
+LEADERBOARD_URL ?=
 
 MG_DIR       := lib/ModernGekko
 GAME_NAME    := Geometry Wars: Galaxies
@@ -54,6 +57,7 @@ tools: patches
 		-DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON \
 		-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON -DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp \
 		-DMODERNGEKKO_FRONTEND_NAME="$(GAME_NAME)" -DMODERNGEKKO_DEFAULT_WINDOW_TITLE="$(GAME_NAME)" \
+		-DMODERNGEKKO_LEADERBOARD_URL="$(LEADERBOARD_URL)" \
 		-DGWG_LSFG_DIR=$(CURDIR)/lib/lsfg -DGWG_SPIRV_HEADERS=$(CURDIR)/external/SPIRV-Headers/include
 	cmake --build $(MG_BUILD) --target moderngekko-port moderngekko-run moderngekko-launcher dolphin-tool -j$(JOBS)
 	@# The window icon (X11 reads icon.png beside the program).

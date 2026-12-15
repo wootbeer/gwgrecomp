@@ -1,0 +1,17 @@
+# Cloudflare Worker for gwgrecomp's online leaderboards (free plan).
+# Deploy steps: README.md.
+name = "gwg-leaderboard"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+
+# Writes (score posts) and reads per client address per minute; 0 turns a
+# limit off.
+[vars]
+WRITES_PER_MINUTE = "20"
+READS_PER_MINUTE = "120"
+
+# `npx wrangler d1 create gwg-leaderboard` prints the database_id to put here.
+[[d1_databases]]
+binding = "DB"
+database_name = "gwg-leaderboard"
+database_id = "00000000-0000-0000-0000-000000000000"

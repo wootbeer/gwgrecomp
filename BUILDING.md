@@ -325,7 +325,8 @@ changing `config.ini`; see [COMMAND_LINE.md](COMMAND_LINE.md).
 `make launch` (or `build-windows.ps1 launch`) opens the launcher: Play
 (from a savestate if you pick one), and pages: **Display**, **Picture**,
 **3D**, **Sound**, **Controls**, **Gameplay**, **Advanced**, **Hacks**,
-**Netplay** (host or join) and **Game disc** (extract a disc image). A change is saved to `config.ini` right away and applies from the
+**Online** (leaderboards), **Netplay** (host or join) and **Game disc**
+(extract a disc image). A change is saved to `config.ini` right away and applies from the
 next Play. The Android app has the same launcher and pages (it leaves out
 what doesn't apply there, such as fullscreen and frame generation, and adds
 the touch controls to Controls). Both draw them from one table of settings
@@ -356,6 +357,21 @@ greyed out. In netplay every player needs the same hacks.
 The launcher keeps its own settings in `build/moderngekko/user` (beside
 the program). With no gamepad connected, Play starts with keyboard and
 mouse.
+
+## Online leaderboards
+
+Off until you turn them on under **Settings > Online** (or
+`leaderboard=true`). While on, the game's high score tables are read once a
+second, and a new best of yours on any board is sent to the leaderboard
+server, under the name you give there (empty: your netplay nickname).
+Nothing is sent while hacks are on. Your install's key and the bests
+already sent are kept in `user/leaderboard.ini`: keep that file to stay the
+same player on the boards. If the server can't be reached, the port tries
+again later (and on the next start).
+
+The server is a small Cloudflare Worker in `leaderboard/`, which anyone can
+deploy on Cloudflare's free plan; its README has the steps and the API.
+**Open the leaderboards** on the Online page shows the boards in a browser.
 
 ## Lambda without a DS
 

@@ -31,10 +31,11 @@ Written 2026-12-14 so any session can pick up without re-deciding anything.
   controls from the owner's Android projects (DesCore is in several of
   them; take it from wootbeer/gsrandroid), as in btgarecomp
   `android/PLAN.md`.
-- **Online leaderboards**: the Nintendo WFC servers are gone. Replace them
-  with our own Cloudflare Worker + D1 (free tier) by hooking the game's
-  leaderboard submit/fetch at a high level, if that proves practical;
-  otherwise drop them for now.
+- **Online leaderboards**: the Nintendo WFC servers are gone. Replaced by
+  our own Cloudflare Worker + D1 (free tier) in `leaderboard/`. **Done
+  2026-12-15** (code; the server is not deployed yet): rather than hook the
+  game's WFC submit/fetch, the port reads the save's high score tables from
+  RAM and posts a player's new bests (details under step 5 below).
 - **DS link (Lambda galaxy)**: no DS emulation. Provide an option that
   marks the DS connection as done so Lambda unlocks, by finding the
   unlock flag in the save or the check in the code. DS download play
@@ -250,6 +251,20 @@ To do (Android unless noted):
    - Leaderboards go through DWC GameSpy (`gamestats`/`gamestats2` at
      `*.gs.nintendowifi.net`); hook the game's submit/fetch, not the
      protocol.
+   - **Leaderboards (2026-12-15).** The save holds 102 high score tables
+     at file 0x78 (RAM 0x8027ABE0), 0x30 bytes apart: ten u32 scores
+     divided by 25 (a fresh save: 4000 down to 400, shown as 100,000 to
+     10,000 with the developers' names), then two flag words. Table 4 is
+     Trainer EIS (found by giving each table a different top score and
+     opening its High Scores screen); the others are still to map. RAM
+     0x8027AB74 (file 0x0C) is the last game's score, not the live one,
+     and writing it changes nothing. The port's watcher
+     (ModernGekko `src/runtime/leaderboard.cpp`) takes the best value in
+     each table that isn't one of the made-up ones. Tested end to end
+     against `wrangler dev`: a table changed in RAM reached the server, a
+     post while it was down was retried, and the bests sent are kept in
+     `user/leaderboard.ini`. Not yet seen: a real game-over insert into a
+     table (no run here scored over 10,000).
 6. **Netplay**: btgarecomp's session layer; inputs exchanged at
    `WPADRead`; deterministic seeds (RNG/time) across PCs.
 7. **Android**: arm64 ModernGekko, DesCore launcher and touch controls.

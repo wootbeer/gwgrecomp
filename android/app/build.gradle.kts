@@ -53,6 +53,10 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += listOf("-DANDROID_STL=c++_shared")
+                // The online leaderboard server built in: -PleaderboardUrl=https://...
+                (project.findProperty("leaderboardUrl") as String?)?.let {
+                    arguments += "-DMODERNGEKKO_LEADERBOARD_URL=$it"
+                }
                 if (generatedDir != null) {
                     arguments += "-DGWG_GENERATED_DIR=${generatedDir.absolutePath.replace('\\', '/')}"
                 }

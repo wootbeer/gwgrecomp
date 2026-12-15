@@ -19,6 +19,7 @@ Status: early work. Plays on Linux (built from source); Windows builds in CI but
 - Native sound output (SDL3, float) with separate music and effects volume, and 5.1 from the game's surround mix (done)
 - Gamepad twin-stick, keyboard and mouse, Wii Remote pointer, touch controls on Android
 - Netplay co-op
+- Online leaderboards on a free Cloudflare Worker, opt-in, never with hacks on ([leaderboard/](leaderboard/README.md); code done, server not deployed yet)
 - Lambda unlocked without a DS (done)
 - True widescreen and ultrawide (more of the playfield, nothing stretched), and 4:3 (done)
 - Skip the safety and logo screens with a button press, or automatically (done)

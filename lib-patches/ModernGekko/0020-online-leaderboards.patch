@@ -1,0 +1,765 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f2c3666..dc14de8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -40,6 +40,14 @@ set(MODERNGEKKO_REQUIRED_REL_SHA256 "" CACHE STRING
+     "Required extracted main REL SHA-256")
+ set(MODERNGEKKO_REQUIRED_ASSETS_SHA256 "" CACHE STRING
+     "Required extracted files tree SHA-256")
++# Online leaderboards (RGLE7D): the server players get when config.ini names
++# none (an https:// Worker URL, see gwgrecomp's leaderboard/README.md).
++# Empty: players set leaderboard_url themselves.
++set(MODERNGEKKO_LEADERBOARD_URL "" CACHE STRING
++    "Default online leaderboard server")
++if(MODERNGEKKO_LEADERBOARD_URL)
++    add_compile_definitions(MODERNGEKKO_LEADERBOARD_URL="${MODERNGEKKO_LEADERBOARD_URL}")
++endif()
+ set(MODERNGEKKO_DEFAULT_WINDOW_TITLE "" CACHE STRING
+     "Fixed game window title for branded builds")
+ option(MODERNGEKKO_PORTABLE_DEFAULT_GAME
+@@ -324,6 +332,12 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         target_compile_definitions(moderngekko PRIVATE _M_GENERIC=1)
+     endif()
+     target_link_libraries(moderngekko PRIVATE core uicommon)
++    # Online leaderboards (leaderboard.cpp): Dolphin's curl, or the system's.
++    target_sources(moderngekko PRIVATE src/runtime/leaderboard.cpp)
++    if(NOT TARGET CURL::libcurl)
++        find_package(CURL REQUIRED)
++    endif()
++    target_link_libraries(moderngekko PRIVATE CURL::libcurl)
+     if(TARGET PkgConfig::X11)
+         target_sources(moderngekko PRIVATE
+             vendor/dolphin/Source/Core/DolphinNoGUI/PlatformX11.cpp)
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index 45b0ceb..cda8ce6 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -126,6 +126,11 @@ struct RuntimeConfig
+   // Gecko codes to run every frame, values filled in: each code is its list
+   // of 32-bit word pairs (frontend_config.cpp reads them from Hacks/<id>.txt).
+   std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> gecko_codes;
++  // RGLE7D: online leaderboards. The server (gwgrecomp's leaderboard/
++  // Worker) and the name shown there; an empty url turns them off. Not sent
++  // while gecko_codes has any code.
++  std::string leaderboard_url;
++  std::string leaderboard_name;
+   std::optional<std::string> window_title;
+   // Boot straight into a savestate instead of from the title screen.
+   std::optional<std::filesystem::path> load_state_path;
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index b75e767..8a550da 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -6,6 +6,7 @@
+ #ifdef __ANDROID__
+ #include "android_perf.hpp"
+ #endif
++#include "leaderboard.hpp"
+ 
+ #include "AudioCommon/AudioCommon.h"
+ #include "Common/Config/Config.h"
+@@ -55,6 +56,7 @@
+ #include "moderngekko/module_loader.hpp"
+ 
+ #include <algorithm>
++#include <iostream>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -802,6 +804,7 @@ bool Install(const std::string& disc_id, double aspect)
+ 
+ bool g_intro_skip = false;
+ bool g_widescreen = false;
++bool g_leaderboard = false;
+ void FrameHook(const Core::CPUThreadGuard& guard)
+ {
+   if (g_intro_skip)
+@@ -809,6 +812,8 @@ void FrameHook(const Core::CPUThreadGuard& guard)
+   if (g_widescreen)
+     widescreen::Frame(guard);
+   gecko::Frame(guard);
++  if (g_leaderboard)
++    runtime::leaderboard::Frame(guard);
+ #ifdef __ANDROID__
+   runtime::android_perf::Frame();
+ #endif
+@@ -1527,12 +1532,21 @@ RuntimeRunResult Runtime::Run() {
+   g_intro_skip = introskip::Install(m_impl->metadata.disc_id, m_impl->config.intro_skip);
+   gecko::g_codes = m_impl->config.gecko_codes;
+   g_widescreen = widescreen::Install(m_impl->metadata.disc_id, m_impl->config.graphics.wide_aspect);
++  // Online leaderboards: never with hacks on.
++  g_leaderboard = false;
++  if (!m_impl->config.leaderboard_url.empty() && !gecko::g_codes.empty())
++    std::cout << "[leaderboard] off: hacks are on\n";
++  else
++    g_leaderboard = runtime::leaderboard::Install(
++        m_impl->metadata.disc_id, {m_impl->config.leaderboard_url, m_impl->config.leaderboard_name,
++                                   m_impl->config.user_directory / "leaderboard.ini"});
+ #ifdef __ANDROID__
+   // Always on Android: the frame pacing hints run from it (android_perf.cpp).
+   PatchEngine::SetFrameHook(FrameHook);
+ #else
+-  PatchEngine::SetFrameHook(g_intro_skip || g_widescreen || !gecko::g_codes.empty() ? FrameHook
+-                                                                                 : nullptr);
++  PatchEngine::SetFrameHook(
++      g_intro_skip || g_widescreen || g_leaderboard || !gecko::g_codes.empty() ? FrameHook
++                                                                              : nullptr);
+ #endif
+   m_impl->present_hook =
+       GetVideoEvents().after_present_event.Register([this](const PresentInfo &info) {
+@@ -1565,6 +1579,8 @@ RuntimeRunResult Runtime::Run() {
+   StopAutomation();
+   Core::Stop(Core::System::GetInstance());
+   Core::Shutdown(Core::System::GetInstance());
++  g_leaderboard = false;
++  runtime::leaderboard::Shutdown();
+ #if MODERNGEKKO_NATIVE_AUDIO
+   native_audio::Stop();
+ #endif
+diff --git a/src/runtime/leaderboard.cpp b/src/runtime/leaderboard.cpp
+new file mode 100644
+index 0000000..75fa470
+--- /dev/null
++++ b/src/runtime/leaderboard.cpp
+@@ -0,0 +1,345 @@
++#include "leaderboard.hpp"
++
++#include "Common/CommonTypes.h"
++#include "Core/Core.h"
++#include "Core/HW/Memmap.h"
++#include "Core/System.h"
++
++#include <curl/curl.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <fstream>
++#include <iostream>
++#include <map>
++#include <mutex>
++#include <random>
++#include <sstream>
++#include <string>
++#include <system_error>
++#include <thread>
++#include <vector>
++
++namespace moderngekko::runtime::leaderboard {
++namespace {
++
++// The save data sits in RAM at 0x8027AB70 (gwgsave.dat minus its 8-byte
++// header). From +0x70 (file 0x78): 102 tables, 0x30 bytes apart, each ten
++// u32 scores divided by 25, highest first, then two words of flags. A fresh
++// save holds the same made-up entries in each: 100,000 down to 10,000.
++constexpr unsigned kTables = 0x8027AB70 + 0x70;
++constexpr unsigned kTableStride = 0x30;
++constexpr int kTableCount = 102;
++constexpr unsigned kScoreUnit = 25;
++constexpr unsigned kDefaults[10] = {4000, 3600, 3200, 2800, 2400, 2000, 1600, 1200, 800, 400};
++
++// Checked once a second (60 frames); a post at most every few seconds.
++constexpr int kFramesPerCheck = 60;
++constexpr auto kSendDelay = std::chrono::seconds(3);
++constexpr auto kRetryFirst = std::chrono::seconds(30);
++constexpr auto kRetryMost = std::chrono::minutes(10);
++
++struct State {
++  Settings settings;
++  std::string key;
++  std::map<int, unsigned long long> sent;     // board -> best the server has
++  std::map<int, unsigned long long> pending;  // board -> best to send
++  std::mutex mutex;
++  std::condition_variable wake;
++  std::atomic<bool> stop = false;
++  std::thread thread;
++  int frame = 0;
++  std::array<unsigned long long, kTableCount> seen{};  // CPU thread only
++};
++State* g_state = nullptr;
++
++std::string Trim(std::string s) {
++  const auto not_space = [](unsigned char c) { return !std::isspace(c); };
++  s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
++  s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
++  return s;
++}
++
++std::string NewKey() {
++  static constexpr char kAlphabet[] =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++  std::random_device random;
++  std::string key;
++  for (int i = 0; i < 32; ++i)
++    key += kAlphabet[random() % 64];
++  return key;
++}
++
++void LoadState(State& state) {
++  std::ifstream file(state.settings.state_file);
++  std::string line;
++  while (std::getline(file, line)) {
++    line = Trim(line);
++    const auto eq = line.find('=');
++    if (line.empty() || line[0] == '#' || eq == std::string::npos)
++      continue;
++    const std::string key = Trim(line.substr(0, eq)), value = Trim(line.substr(eq + 1));
++    if (key == "key") {
++      state.key = value;
++    } else if (key.rfind("sent", 0) == 0) {
++      try {
++        state.sent[std::stoi(key.substr(4))] = std::stoull(value);
++      } catch (...) {
++      }
++    }
++  }
++}
++
++// Called with the mutex held.
++void SaveState(const State& state) {
++  std::error_code ec;
++  std::filesystem::create_directories(state.settings.state_file.parent_path(), ec);
++  const auto temp = state.settings.state_file.string() + ".tmp";
++  {
++    std::ofstream file(temp, std::ios::trunc);
++    if (!file)
++      return;
++    file << "# Online leaderboards. key identifies this install on the server: keep it\n"
++            "# private, and keep this file to keep your scores under the same player.\n"
++            "# sentN: the best already sent for board N.\n"
++         << "key=" << state.key << '\n';
++    for (const auto& [board, score] : state.sent)
++      file << "sent" << board << '=' << score << '\n';
++  }
++  std::filesystem::rename(temp, state.settings.state_file, ec);
++}
++
++std::string JsonString(const std::string& text) {
++  std::string out = "\"";
++  for (unsigned char c : text) {
++    if (c == '"' || c == '\\') {
++      out += '\\';
++      out += static_cast<char>(c);
++    } else if (c < 0x20) {
++      char buffer[8];
++      std::snprintf(buffer, sizeof buffer, "\\u%04x", c);
++      out += buffer;
++    } else {
++      out += static_cast<char>(c);
++    }
++  }
++  return out + '"';
++}
++
++// Aborts a post in flight when the game closes.
++int Progress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
++  return static_cast<const State*>(user)->stop.load() ? 1 : 0;
++}
++
++size_t WriteBody(char* data, size_t size, size_t count, void* user) {
++  static_cast<std::string*>(user)->append(data, size * count);
++  return size * count;
++}
++
++// The system's certificates, where curl's own default may not find them.
++void SetCertificates(CURL* curl) {
++#if defined(__ANDROID__)
++  curl_easy_setopt(curl, CURLOPT_CAINFO, nullptr);
++  curl_easy_setopt(curl, CURLOPT_CAPATH, "/system/etc/security/cacerts");
++#elif defined(__linux__)
++  static const char* const kBundles[] = {
++      "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch, SteamOS
++      "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora, RHEL
++      "/etc/ssl/ca-bundle.pem",                            // openSUSE
++      "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",  // newer Fedora
++      "/etc/ssl/cert.pem",                                 // Alpine, Void
++  };
++  for (const char* bundle : kBundles) {
++    std::error_code ec;
++    if (std::filesystem::exists(bundle, ec)) {
++      curl_easy_setopt(curl, CURLOPT_CAINFO, bundle);
++      break;
++    }
++  }
++#else
++  (void)curl;  // Windows: Schannel uses the system store; macOS: the keychain.
++#endif
++}
++
++// 200: sent. 400-499 other than 429: refused, don't retry. Else retry later.
++long Post(const State& state, const std::string& body, std::string* response) {
++  CURL* curl = curl_easy_init();
++  if (!curl)
++    return 0;
++  std::string url = state.settings.url;
++  while (!url.empty() && url.back() == '/')
++    url.pop_back();
++  url += "/v1/scores";
++  curl_slist* headers = curl_slist_append(nullptr, "Content-Type: application/json");
++  curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
++  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
++  curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
++  curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
++  curl_easy_setopt(curl, CURLOPT_USERAGENT, "gwgrecomp-leaderboard/1");
++  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
++  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
++  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
++  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
++  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteBody);
++  curl_easy_setopt(curl, CURLOPT_WRITEDATA, response);
++  curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
++  curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, Progress);
++  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &state);
++  SetCertificates(curl);
++  long status = 0;
++  const CURLcode result = curl_easy_perform(curl);
++  if (result == CURLE_OK)
++    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
++  else
++    *response = curl_easy_strerror(result);
++  curl_slist_free_all(headers);
++  curl_easy_cleanup(curl);
++  return status;
++}
++
++void Sender(State& state) {
++  auto retry = kRetryFirst;
++  std::unique_lock lock(state.mutex);
++  while (!state.stop) {
++    state.wake.wait(lock, [&] { return state.stop.load() || !state.pending.empty(); });
++    if (state.stop)
++      break;
++    // Let scores that change together go in one post.
++    state.wake.wait_for(lock, kSendDelay, [&] { return state.stop.load(); });
++    if (state.stop)
++      break;
++    const auto batch = state.pending;
++    std::ostringstream body;
++    body << "{\"key\":" << JsonString(state.key) << ",\"name\":" << JsonString(state.settings.name)
++         << ",\"scores\":[";
++    bool first = true;
++    for (const auto& [board, score] : batch) {
++      body << (first ? "" : ",") << "{\"board\":" << board << ",\"score\":" << score << '}';
++      first = false;
++    }
++    body << "]}";
++
++    lock.unlock();
++    std::string response;
++    const long status = Post(state, body.str(), &response);
++    lock.lock();
++
++    if (status == 200) {
++      for (const auto& [board, score] : batch) {
++        state.sent[board] = std::max(state.sent[board], score);
++        if (state.pending.count(board) && state.pending[board] <= score)
++          state.pending.erase(board);
++      }
++      SaveState(state);
++      retry = kRetryFirst;
++      std::cout << "[leaderboard] sent " << batch.size() << " best score"
++                << (batch.size() == 1 ? "" : "s") << '\n';
++    } else if (status >= 400 && status < 500 && status != 429) {
++      for (const auto& [board, score] : batch)
++        if (state.pending.count(board) && state.pending[board] <= score)
++          state.pending.erase(board);
++      std::cerr << "[leaderboard] the server refused the scores (" << status << "): " << response
++                << '\n';
++    } else {
++      std::cerr << "[leaderboard] could not send scores ("
++                << (status ? "HTTP " + std::to_string(status) : response) << "); retrying in "
++                << std::chrono::duration_cast<std::chrono::seconds>(retry).count() << " s\n";
++      state.wake.wait_for(lock, retry, [&] { return state.stop.load(); });
++      retry = std::min<std::chrono::seconds>(retry * 2, kRetryMost);
++    }
++  }
++}
++
++}  // namespace
++
++unsigned long long PlayerBest(const unsigned (&stored)[10]) {
++  // A table is highest first. Anything else (zeros before the save loads,
++  // other data) is not read as scores.
++  for (int i = 1; i < 10; ++i)
++    if (stored[i] > stored[i - 1])
++      return 0;
++  unsigned best = 0;
++  for (const unsigned value : stored) {
++    // The game's made-up entries are these exact values; a player's own
++    // score equal to one (exactly 100,000, say) is missed, which is rare.
++    if (std::find(std::begin(kDefaults), std::end(kDefaults), value) == std::end(kDefaults))
++      best = std::max(best, value);
++  }
++  return static_cast<unsigned long long>(best) * kScoreUnit;
++}
++
++bool Install(const std::string& disc_id, const Settings& settings) {
++  Shutdown();
++  if (disc_id != "RGLE7D" || settings.url.empty() || settings.name.empty())
++    return false;
++  curl_global_init(CURL_GLOBAL_DEFAULT);
++  auto* state = new State;
++  state->settings = settings;
++  LoadState(*state);
++  if (state->key.size() < 16) {
++    state->key = NewKey();
++    SaveState(*state);
++  }
++  state->thread = std::thread([state] { Sender(*state); });
++  g_state = state;
++  std::cout << "[leaderboard] on: " << settings.url << " as " << settings.name << '\n';
++  return true;
++}
++
++void Frame(const Core::CPUThreadGuard& guard) {
++  State* state = g_state;
++  if (!state || ++state->frame % kFramesPerCheck != 0)
++    return;
++  const auto& memory = guard.GetSystem().GetMemory();
++  const u8* tables = memory.GetPointerForRange(kTables, kTableStride * kTableCount);
++  if (!tables)
++    return;
++  std::vector<std::pair<int, unsigned long long>> better;
++  for (int board = 0; board < kTableCount; ++board) {
++    unsigned stored[10];
++    for (int i = 0; i < 10; ++i) {
++      const u8* p = tables + board * kTableStride + i * 4;
++      stored[i] = (unsigned(p[0]) << 24) | (unsigned(p[1]) << 16) | (unsigned(p[2]) << 8) | p[3];
++    }
++    const unsigned long long best = PlayerBest(stored);
++    if (best > state->seen[board]) {
++      state->seen[board] = best;
++      better.emplace_back(board, best);
++    }
++  }
++  if (better.empty())
++    return;
++  std::lock_guard lock(state->mutex);
++  bool queued = false;
++  for (const auto& [board, best] : better) {
++    const auto sent = state->sent.find(board);
++    if (sent != state->sent.end() && sent->second >= best)
++      continue;
++    auto& pending = state->pending[board];
++    pending = std::max(pending, best);
++    queued = true;
++  }
++  if (queued)
++    state->wake.notify_all();
++}
++
++void Shutdown() {
++  State* state = g_state;
++  if (!state)
++    return;
++  g_state = nullptr;
++  {
++    std::lock_guard lock(state->mutex);
++    state->stop = true;
++  }
++  state->wake.notify_all();
++  if (state->thread.joinable())
++    state->thread.join();
++  delete state;
++}
++
++}  // namespace moderngekko::runtime::leaderboard
+diff --git a/src/runtime/leaderboard.hpp b/src/runtime/leaderboard.hpp
+new file mode 100644
+index 0000000..df69a4e
+--- /dev/null
++++ b/src/runtime/leaderboard.hpp
+@@ -0,0 +1,38 @@
++#pragma once
++
++// Online leaderboards for Geometry Wars: Galaxies (RGLE7D). The game keeps a
++// table of ten high scores per board (each planet, and its other modes) in
++// its save data in RAM. Once a second Frame() looks for a best of the
++// player's that is higher than the one last sent; a background thread posts
++// those to the leaderboard server (gwgrecomp's leaderboard/ Worker) as JSON
++// over HTTPS. Nothing is sent while hacks are on.
++
++#include <filesystem>
++#include <string>
++
++namespace Core {
++class CPUThreadGuard;
++}
++
++namespace moderngekko::runtime::leaderboard {
++
++struct Settings {
++  std::string url;   // the server, e.g. https://gwg-leaderboard.example.workers.dev
++  std::string name;  // shown on the boards
++  // leaderboard.ini: this install's secret key and the bests already sent.
++  std::filesystem::path state_file;
++};
++
++// Starts the sender; returns whether Frame should be called.
++bool Install(const std::string& disc_id, const Settings& settings);
++// Once a frame on the CPU thread (the runtime's frame hook).
++void Frame(const Core::CPUThreadGuard& guard);
++// Stops the sender, giving a post in flight a moment to finish.
++void Shutdown();
++
++// Exposed for tests: the player's best in one table of ten stored scores
++// (score / 25), or 0 when the table holds only the game's own entries or
++// doesn't look like a table yet.
++unsigned long long PlayerBest(const unsigned (&stored)[10]);
++
++}  // namespace moderngekko::runtime::leaderboard
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 81a7b4a..75fb62b 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -409,6 +409,16 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+           number > most)
+         { error = key + " must be from 0 to " + std::to_string(most); return false; }
+       (key == "touch_size" ? config.touch_size : config.touch_opacity) = number;
++    } else if (key == "leaderboard") {
++      if (!ParseBoolean(value, &config.leaderboard))
++        { error = "leaderboard must be true or false"; return false; }
++    } else if (key == "leaderboard_url") {
++      if (!raw_value.empty() && raw_value.rfind("https://", 0) != 0 &&
++          raw_value.rfind("http://", 0) != 0)
++        { error = "leaderboard_url must start with https://"; return false; }
++      config.leaderboard_url = raw_value;
++    } else if (key == "leaderboard_name") {
++      config.leaderboard_name = raw_value;
+     } else if (key == "lossless_dll") {
+       config.lossless_dll = raw_value;
+     } else if (key == "nickname")
+@@ -530,6 +540,18 @@ std::string TouchLines(const ConfigResult &config) {
+   return lines.empty() ? lines : "[Touch]\n" + lines;
+ }
+ 
++std::string LeaderboardLines(const ConfigResult &config) {
++  std::ostringstream out;
++  if (config.leaderboard)
++    out << "leaderboard=true\n";
++  if (!config.leaderboard_url.empty())
++    out << "leaderboard_url=" << config.leaderboard_url << '\n';
++  if (!config.leaderboard_name.empty())
++    out << "leaderboard_name=" << config.leaderboard_name << '\n';
++  const std::string lines = out.str();
++  return lines.empty() ? lines : "[Leaderboard]\n" + lines;
++}
++
+ std::string PictureLines(const ConfigResult &config) {
+   const ConfigResult defaults;
+   std::ostringstream out;
+@@ -584,11 +606,19 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+       config.netplay_nickname.find_first_of("\r\n") != std::string::npos ||
+       !ValidNetplayAddress(config.netplay_address) ||
+       config.netplay_address.find_first_of("\r\n") != std::string::npos ||
+-      config.netplay_port == 0) {
++      config.netplay_port == 0 ||
++      config.leaderboard_url.find_first_of("\r\n") != std::string::npos ||
++      config.leaderboard_name.find_first_of("\r\n") != std::string::npos) {
+     if (error)
+       *error = "invalid frontend settings";
+     return false;
+   }
++  if (!config.leaderboard_url.empty() && config.leaderboard_url.rfind("https://", 0) != 0 &&
++      config.leaderboard_url.rfind("http://", 0) != 0) {
++    if (error)
++      *error = "the leaderboard server must start with https://";
++    return false;
++  }
+   if (config.netplay_buffer != "auto") {
+     unsigned int frames = 0;
+     const auto parsed = std::from_chars(
+@@ -630,6 +660,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << PictureLines(config)
+        << AudioLines(config)
+        << TouchLines(config)
++       << LeaderboardLines(config)
+        << (!config.hacks.empty() ? "[Hacks]\nhacks=" + config.hacks + "\n" : std::string())
+        << "[Input]\n";
+   for (std::size_t i = 0; i < config.controllers.size() && i < 4; ++i) {
+@@ -665,6 +696,22 @@ bool SaveConfig(const fs::path &user_directory, std::string_view resolution,
+   return SaveConfig(user_directory, config, error);
+ }
+ 
++std::string LeaderboardUrl(const ConfigResult &config) {
++#ifdef MODERNGEKKO_LEADERBOARD_URL
++  if (config.leaderboard_url.empty())
++    return MODERNGEKKO_LEADERBOARD_URL;
++#endif
++  return config.leaderboard_url;
++}
++
++std::string ActiveLeaderboardUrl(const ConfigResult &config) {
++  return config.leaderboard ? LeaderboardUrl(config) : std::string();
++}
++
++std::string LeaderboardName(const ConfigResult &config) {
++  return config.leaderboard_name.empty() ? config.netplay_nickname : config.leaderboard_name;
++}
++
+ std::string ReadConfiguredController(const fs::path &user_directory) {
+   const std::vector<std::string> controllers =
+       ReadConfiguredControllers(user_directory);
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index a7c0814..e3e6f55 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -81,6 +81,12 @@ struct ConfigResult {
+   std::string touch = "auto";
+   int touch_size = 2;
+   int touch_opacity = 30;
++  // Online leaderboards (RGLE7D): send the player's bests to the server.
++  // leaderboard_url: the server; empty uses the build's own (LeaderboardUrl).
++  // leaderboard_name: shown on the boards; empty uses the netplay nickname.
++  bool leaderboard = false;
++  std::string leaderboard_url;
++  std::string leaderboard_name;
+   std::string netplay_nickname = "Player";
+   std::string netplay_address = "127.0.0.1";
+   std::uint16_t netplay_port = 2626;
+@@ -152,6 +158,14 @@ std::filesystem::path ChooseUserDirectory(const std::filesystem::path &executabl
+                                           const std::filesystem::path &profile_directory,
+                                           bool force_portable);
+ 
++// The leaderboard server: config.leaderboard_url, or the one built in
++// (MODERNGEKKO_LEADERBOARD_URL; none by default). Empty: no server.
++std::string LeaderboardUrl(const ConfigResult &config);
++// The server when the leaderboards are on and there is one, else empty.
++std::string ActiveLeaderboardUrl(const ConfigResult &config);
++// The name the boards show.
++std::string LeaderboardName(const ConfigResult &config);
++
+ // The true widescreen shape for an aspect setting: -1 for "auto" (the
+ // window's shape), width / height for a fixed "W:H", 0 for the others.
+ double WideAspect(const std::string &aspect);
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 8245cff..03a34f3 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -75,6 +75,8 @@ void Usage() {
+                "       [--music-volume <0-100>] [--effects-volume <0-100>]\n"
+                "       [--skip-intro <press|auto|off>] [--scheme <twinstick|mouse>]\n"
+                "       [--show-fps | --hide-fps] [--set <key>=<value>]...\n"
++               "       [--leaderboard | --no-leaderboard] [--leaderboard-url <url>]\n"
++               "       [--leaderboard-name <name>]\n"
+                "       [--scale <1-12>] [--antialiasing <off|msaa2|msaa4|msaa8|ssaa2|ssaa4|ssaa8>]\n"
+                "       [--fxaa | --no-fxaa] [--anisotropy <1|2|4|8|16>]\n"
+                "       [--texture-filter <game|smooth|sharp>] [--upscale-filter <filter>]\n"
+@@ -333,6 +335,14 @@ int RunMain(int argc, char **argv) {
+     else if (arg == "--brightness" || arg == "--contrast" || arg == "--saturation" ||
+              arg == "--gamma")
+       overrides.emplace_back(arg.substr(2), value(arg.c_str()));
++    else if (arg == "--leaderboard")
++      overrides.emplace_back("leaderboard", "true");
++    else if (arg == "--no-leaderboard")
++      overrides.emplace_back("leaderboard", "false");
++    else if (arg == "--leaderboard-url")
++      overrides.emplace_back("leaderboard_url", value("--leaderboard-url"));
++    else if (arg == "--leaderboard-name")
++      overrides.emplace_back("leaderboard_name", value("--leaderboard-name"));
+     else if (arg == "--crt")
+       overrides.emplace_back("crt", "true");
+     else if (arg == "--no-crt")
+@@ -517,6 +527,8 @@ int RunMain(int argc, char **argv) {
+   config.audio.music_volume = frontend_config.music_volume;
+   config.audio.effects_volume = frontend_config.effects_volume;
+   config.intro_skip = frontend_config.skip_intro;
++  config.leaderboard_url = moderngekko::frontend::ActiveLeaderboardUrl(frontend_config);
++  config.leaderboard_name = moderngekko::frontend::LeaderboardName(frontend_config);
+   config.fullscreen = frontend_config.fullscreen;
+   config.show_fps_in_title = frontend_config.show_fps_in_title;
+   if (use_default_mods) {
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index d3a8e70..48f6a0c 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -5,6 +5,8 @@
+ #include <imgui.h>
+ #include <imgui_internal.h>
+ 
++#include <SDL3/SDL_misc.h>
++
+ #include <algorithm>
+ #include <cctype>
+ #include <cmath>
+@@ -204,6 +206,13 @@ const std::vector<Setting> &PageSettings(Page page) {
+       FilePath("Lossless.dll", &C::lossless_dll,
+                "Empty: found in Steam or a lossless_scaling folder.", kDesktop),
+   };
++  static const std::vector<Setting> online = {
++      Toggle("Online leaderboards", &C::leaderboard,
++             "Sends your best score on each board. Never while hacks are on."),
++      FilePath("Name on the boards", &C::leaderboard_name, "Empty: your netplay nickname.", kAll),
++      FilePath("Server", &C::leaderboard_url, "Empty: this build's own server, if it has one.",
++               kAll),
++  };
+   static const std::vector<Setting> none;
+   switch (page) {
+   case Page::Display:
+@@ -220,6 +229,8 @@ const std::vector<Setting> &PageSettings(Page page) {
+     return gameplay;
+   case Page::Advanced:
+     return advanced;
++  case Page::Online:
++    return online;
+   default:
+     return none;
+   }
+@@ -232,7 +243,8 @@ struct PageInfo {
+ constexpr PageInfo kPages[] = {
+     {Page::Display, "Display"},   {Page::Picture, "Picture"},   {Page::Stereo3D, "3D"},
+     {Page::Sound, "Sound"},       {Page::Controls, "Controls"}, {Page::Gameplay, "Gameplay"},
+-    {Page::Advanced, "Advanced"}, {Page::Hacks, "Hacks"},       {Page::Netplay, "Netplay"},
++    {Page::Advanced, "Advanced"}, {Page::Hacks, "Hacks"},       {Page::Online, "Online"},
++    {Page::Netplay, "Netplay"},
+     {Page::Disc, "Game disc"},
+ };
+ 
+@@ -598,6 +610,21 @@ bool PrimaryButton(const char *label, float width, float height) {
+   return pressed;
+ }
+ 
++// Under the Online page's settings: what happens, and the boards in a browser.
++static void DrawOnline(const ConfigResult &config, float scale) {
++  const std::string url = LeaderboardUrl(config);
++  ImGui::Spacing();
++  if (url.empty()) {
++    ImGui::TextWrapped("No server yet: set one above to take part.");
++    return;
++  }
++  ImGui::TextWrapped("%s", config.leaderboard
++                               ? "Your best scores are sent as you beat them, under the name above."
++                               : "Off: nothing is sent.");
++  if (ImGui::Button("Open the leaderboards", ImVec2(300 * scale, 42 * scale)))
++    SDL_OpenURL(url.c_str());
++}
++
+ void Heading(const char *text) {
+   ImGui::Spacing();
+   ImGui::TextColored(kGreen, "%s", text);
+@@ -641,6 +668,8 @@ bool DrawPage(SettingsState &state, ConfigResult &config, const fs::path &user_d
+     DrawHacks(state, config, user_directory, game_id, scale);
+   else
+     DrawSettings(state, config, user_directory, scale);
++  if (state.page == Page::Online)
++    DrawOnline(config, scale);
+   if (!state.save_error.empty())
+     ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", state.save_error.c_str());
+   return true;
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+index a1b7ef9..f2f4c63 100644
+--- a/tools/settings_ui.hpp
++++ b/tools/settings_ui.hpp
+@@ -18,7 +18,8 @@ namespace moderngekko::frontend::ui {
+ // Netplay and Disc are the desktop launcher's own pages: listed with the
+ // others, their content drawn by the launcher.
+ enum class Page {
+-  Home, Display, Picture, Stereo3D, Sound, Controls, Gameplay, Advanced, Hacks, Netplay, Disc
++  Home, Display, Picture, Stereo3D, Sound, Controls, Gameplay, Advanced, Hacks, Online, Netplay,
++  Disc
+ };
+ 
+ struct SettingsState {

@@ -9,6 +9,21 @@ on:
   workflow_dispatch:
 
 jobs:
+  leaderboard:
+    name: Leaderboard server tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The tests use Node's built-in SQLite in place of D1: nothing to install.
+      - name: Test
+        working-directory: leaderboard
+        run: npm test
+
   tools:
     name: Tools (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
