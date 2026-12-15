@@ -1,8 +1,8 @@
 # Android port: plan
 
-Status: planned, nothing built yet (2026-12-15). Written so the work can start
-without re-deciding anything. The first step needs the Android SDK and NDK
-(their licences are the owner's to accept).
+Status (2026-12-15): step 1 builds an APK (`assembleDebug`, 19 MB: libmain.so, the
+game module, Sys, our defaults); not yet run on a device.
+Build steps are in [README.md](README.md).
 
 ## Decisions
 
@@ -55,6 +55,36 @@ without re-deciding anything. The first step needs the Android SDK and NDK
   `dolphin-tool` run on the desktop. Gradle takes the generated module
   sources from the desktop checkout (`make recompile` first) and stops with
   a clear message if they are missing.
+
+## Done in step 1
+
+- `android/` Gradle project (AGP 9.3.2, Gradle 9.5.0, NDK 28.2.13676358, CMake
+  3.31.6, as ortarecomp), `android/CMakeLists.txt` the native side:
+  - `libmain.so` is ModernGekko's runner (`tools/moderngekko_run.cpp`, the
+    same as the desktop's `moderngekko-run`) built as a shared library;
+    SDL_main.h makes its `main` SDL's entry point. Its stdout/stderr go to
+    logcat (tag `moderngekko`).
+  - `libgRGLE7D_recomp.so` is the game module, from the desktop checkout's
+    `modules/RGLE7D/<hash>/dolrecomp-output/generated` (`gwg.desktopDir`).
+- ModernGekko on Android (MG patch): `DOLPHIN_ANDROID_HOSTED` (Dolphin patch:
+  no `Source/Android/jni`, no Dolphin Android input backend), SDL on, EGL on,
+  `androidcommon` from Dolphin's AndroidCommon.cpp plus an IDCache stand-in
+  generated from IDCache.h (`cmake/AndroidIDCacheStandIn.cmake`: lookups
+  return null, the JNI env is SDL's). `src/runtime/platform_android.cpp`: the
+  SDL window's ANativeWindow for Vulkan; pauses on background and gives the
+  presenter the new surface on return; watches SDL events (SDL_AddEventWatch)
+  since Dolphin's SDL input thread pumps them.
+- Runner options: `--extract-disc <image> <folder>` (all platforms; Dolphin's
+  DiscIO, the same result as `dolphin-tool extract`: checked byte for byte on
+  Linux) and, on Android, `--sys-dir` (Dolphin's Sys, copied from the APK).
+- Dolphin fix for libc++ (NDK): `PCAPDSPCaptureLogger`'s destructor defined
+  where `Common::PCAP` is complete.
+- App: `SetupActivity` (first start: document picker, extraction through the
+  picked file's descriptor with progress, `main.dol` SHA-1 check, Sys and our
+  default GameSettings/Hacks copied from the APK, again after each update),
+  `GameActivity` (SDLActivity; libmain.so only; the runner's arguments). APK
+  check: no disc images, `.dol`/`.rel` or the game's sound and texture files,
+  nothing that starts like a Wii disc.
 
 ## Steps
 

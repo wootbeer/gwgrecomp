@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Geometry Wars: Galaxies</string>
+    <string name="setup_title">Geometry Wars: Galaxies</string>
+    <string name="setup_text">Choose your Geometry Wars: Galaxies (USA) disc image (ISO, RVZ, WBFS or any format Dolphin reads). It is copied into the app\'s storage once; the image itself is not changed.</string>
+    <string name="setup_choose">Choose disc image</string>
+    <string name="setup_extracting">Extracting your disc: %1$d%%</string>
+    <string name="setup_preparing">Preparing…</string>
+    <string name="setup_wrong_disc">This is not Geometry Wars: Galaxies (USA, RGLE7D): its main.dol does not match.</string>
+    <string name="setup_failed">Could not read the disc image: %1$s</string>
+</resources>

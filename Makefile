@@ -25,7 +25,7 @@ GAME_DIR     := game/$(GAME_ID)
 MODULES_DIR  := modules
 USER_DIR     ?= user
 
-.PHONY: help submodules patches tools extract verify recompile user-settings run launch clean-modules clean
+.PHONY: help submodules android-submodules patches tools extract verify recompile user-settings run launch clean-modules clean
 
 help:
 	@sed -n '2,10p' Makefile | sed 's/^# \{0,1\}//'
@@ -37,6 +37,10 @@ submodules:
 		$$(git config -f .gitmodules --get-regexp 'submodule\..*\.path' | awk '{print $$2}' \
 		   | grep -vE '^Externals/(Qt|FFmpeg-bin|mGBA/mgba|libadrenotools)$$')
 	@$(MAKE) --no-print-directory patches
+
+# The Android build also needs Dolphin's libadrenotools (android/README.md).
+android-submodules:
+	git -C $(MG_DIR)/vendor/dolphin submodule update --init --recursive --depth 1 Externals/libadrenotools
 
 # Our changes to the submodules: lib-patches/ModernGekko for ModernGekko,
 # lib-patches/dolphin for its Dolphin. See tools/apply-patches.sh.

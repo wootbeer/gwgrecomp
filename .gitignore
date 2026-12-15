@@ -39,3 +39,12 @@ lossless_scaling/
 .vscode/launch.json
 .idea/
 user/
+
+# Android: local settings and build output
+android/local.properties
+android/keystore.properties
+android/.gradle/
+android/.kotlin/
+android/app/.cxx/
+*.keystore
+*.jks

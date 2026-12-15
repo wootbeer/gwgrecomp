@@ -1,0 +1,555 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4431f11..afd3d78 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -119,6 +119,18 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     set(ENABLE_WAYLAND ON CACHE BOOL "" FORCE)
+     set(ENABLE_EGL OFF CACHE BOOL "" FORCE)
+     set(USE_SYSTEM_SDL3 OFF CACHE BOOL "" FORCE)
++    if(ANDROID)
++        # Dolphin's core hosted in our own SDL app, not Dolphin's Java app:
++        # SDL for windows, input and sound, no Source/Android/jni.
++        set(DOLPHIN_ANDROID_HOSTED ON CACHE BOOL "" FORCE)
++        set(ENABLE_SDL ON CACHE BOOL "" FORCE)
++        set(ENABLE_WAYLAND OFF CACHE BOOL "" FORCE)
++        set(ENABLE_EGL ON CACHE BOOL "" FORCE) # OpenGL ES on Android
++        # The NDK's libc++ (LLVM 19) still has std::jthread and stop_token
++        # behind its experimental library.
++        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fexperimental-library>)
++        add_link_options(-fexperimental-library)
++    endif()
+     # SDL bundles its own copy of the macOS hidapi backend
+     if(APPLE)
+         set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+@@ -126,6 +138,25 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     set(LINUX_LOCAL_DEV ON CACHE BOOL "" FORCE)
+     set(DISTRIBUTOR "ModernGekko" CACHE STRING "" FORCE)
+     add_subdirectory(vendor/dolphin EXCLUDE_FROM_ALL)
++    if(ANDROID)
++        # Dolphin's core reaches Java through androidcommon (content:// files,
++        # its own input, OpenSL, microphone). We use plain files and SDL, so
++        # its JNI lookups are stand-ins that find nothing (see the script).
++        set(_mg_idcache "${CMAKE_CURRENT_BINARY_DIR}/android/IDCacheStandIn.cpp")
++        execute_process(COMMAND "${CMAKE_COMMAND}"
++            -DIDCACHE_H=${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Android/jni/AndroidCommon/IDCache.h
++            -DOUTPUT=${_mg_idcache}
++            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AndroidIDCacheStandIn.cmake"
++            COMMAND_ERROR_IS_FATAL ANY)
++        add_library(androidcommon STATIC
++            vendor/dolphin/Source/Android/jni/AndroidCommon/AndroidCommon.cpp
++            "${_mg_idcache}")
++        target_include_directories(androidcommon PRIVATE
++            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Android"
++            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Core")
++        target_link_libraries(androidcommon PRIVATE common SDL3-static log)
++        target_compile_features(androidcommon PRIVATE cxx_std_23)
++    endif()
+     add_library(moderngekko_gxruntime_core STATIC
+         vendor/dolphin/GXRuntime/src/core/cpu_exception.c)
+     target_include_directories(moderngekko_gxruntime_core PUBLIC
+@@ -249,9 +280,14 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         vendor/dolphin/Source/Core/DolphinNoGUI/Platform.cpp
+         vendor/dolphin/Source/Core/DolphinNoGUI/PlatformHeadless.cpp
+     )
+-    if(NOT ANDROID)
+-        target_sources(moderngekko PRIVATE
+-            vendor/dolphin/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp)
++    # Dolphin's touch overrider (Dolphin's Android input backend had it; our
++    # hosted Android build leaves that backend out). The touch controls use it.
++    target_sources(moderngekko PRIVATE
++        vendor/dolphin/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp)
++    if(ANDROID)
++        target_sources(moderngekko PRIVATE src/runtime/platform_android.cpp)
++        target_include_directories(moderngekko PRIVATE
++            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Android")
+     endif()
+     target_include_directories(moderngekko PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tools")
+     if(WIN32)
+@@ -421,8 +457,16 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     target_sources(moderngekko PRIVATE src/runtime/native_audio.cpp)
+     target_link_libraries(moderngekko PRIVATE ${_moderngekko_sdl_target})
+     target_compile_definitions(moderngekko PRIVATE MODERNGEKKO_NATIVE_AUDIO=1)
+-    add_executable(moderngekko-run
++    # On Android the runner is the app's libmain.so: SDLActivity loads it and
++    # calls its main (SDL_main), with the arguments the activity gives.
++    if(ANDROID)
++        add_library(moderngekko-run SHARED)
++    else()
++        add_executable(moderngekko-run)
++    endif()
++    target_sources(moderngekko-run PRIVATE
+         tools/moderngekko_run.cpp
++        tools/disc_extract.cpp
+         tools/netplay_compatibility.cpp
+         tools/netplay_session.cpp
+         tools/frontend_config.cpp
+@@ -457,8 +501,15 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     endif()
+     target_link_libraries(moderngekko-run PRIVATE
+         ModernGekko::Runtime core uicommon imgui ${_moderngekko_sdl_target})
+-    set_target_properties(moderngekko-run PROPERTIES
+-        OUTPUT_NAME "${MODERNGEKKO_RUNNER_OUTPUT_NAME}")
++    if(ANDROID)
++        set_target_properties(moderngekko-run PROPERTIES OUTPUT_NAME main)
++        target_include_directories(moderngekko-run PRIVATE
++            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Android")
++        target_link_libraries(moderngekko-run PRIVATE android log)
++    else()
++        set_target_properties(moderngekko-run PROPERTIES
++            OUTPUT_NAME "${MODERNGEKKO_RUNNER_OUTPUT_NAME}")
++    endif()
+     target_compile_definitions(moderngekko-run PRIVATE
+         MODERNGEKKO_RUNNER_NAME="${MODERNGEKKO_RUNNER_OUTPUT_NAME}"
+         MODERNGEKKO_USER_DIRECTORY_NAME="${MODERNGEKKO_USER_DIRECTORY_NAME}")
+diff --git a/cmake/AndroidIDCacheStandIn.cmake b/cmake/AndroidIDCacheStandIn.cmake
+new file mode 100644
+index 0000000..94db319
+--- /dev/null
++++ b/cmake/AndroidIDCacheStandIn.cmake
+@@ -0,0 +1,17 @@
++# Writes OUTPUT: Dolphin's IDCache (Source/Android/jni/AndroidCommon/IDCache.h)
++# for a core hosted in our SDL app. Every JNI class, method and field lookup
++# returns null (Dolphin's Java classes are not in our app); GetEnvForThread
++# is SDL's, which attaches the calling thread.
++file(STRINGS "${IDCACHE_H}" _lines REGEX "^(jclass|jmethodID|jfieldID|jobject) [A-Za-z0-9_]+\\(\\);")
++set(_out "// Generated by cmake/AndroidIDCacheStandIn.cmake from Dolphin's IDCache.h.\n")
++string(APPEND _out "#include \"jni/AndroidCommon/IDCache.h\"\n#include <SDL3/SDL_system.h>\n\n")
++string(APPEND _out "namespace IDCache\n{\nJNIEnv* GetEnvForThread()\n{\n")
++string(APPEND _out "  return static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());\n}\n")
++foreach(_line IN LISTS _lines)
++  string(REGEX REPLACE "^([A-Za-z]+) ([A-Za-z0-9_]+)\\(\\);.*" "\\1 \\2()\n{\n  return nullptr;\n}\n" _def "${_line}")
++  string(APPEND _out "${_def}")
++endforeach()
++string(APPEND _out "}  // namespace IDCache\n")
++file(WRITE "${OUTPUT}.tmp" "${_out}")
++file(COPY_FILE "${OUTPUT}.tmp" "${OUTPUT}" ONLY_IF_DIFFERENT)
++file(REMOVE "${OUTPUT}.tmp")
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index b7e7026..1ba70bf 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -70,6 +70,12 @@
+ #include <utility>
+ #include <vector>
+ 
++#ifdef __ANDROID__
++namespace moderngekko::runtime {
++std::unique_ptr<Platform> CreateAndroidPlatform(); // platform_android.cpp
++}
++#endif
++
+ namespace {
+ static_assert(sizeof(ModernGekkoModuleDesc) == sizeof(StaticRecompModuleDesc));
+ static_assert(offsetof(ModernGekkoModuleDesc, chunk_hashes) ==
+@@ -1216,6 +1222,10 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+ 
+   if (impl->config.headless)
+     impl->platform = Platform::CreateHeadlessPlatform();
++#ifdef __ANDROID__
++  else
++    impl->platform = moderngekko::runtime::CreateAndroidPlatform();
++#endif
+ #ifdef _WIN32
+   else
+     impl->platform = Platform::CreateWin32Platform();
+diff --git a/src/runtime/platform_android.cpp b/src/runtime/platform_android.cpp
+new file mode 100644
+index 0000000..9cdeb8c
+--- /dev/null
++++ b/src/runtime/platform_android.cpp
+@@ -0,0 +1,133 @@
++// Android host platform: Dolphin's core draws into an SDL window's surface.
++//
++// Dolphin's own Android app gets its surface from Java; ours is an SDL app
++// (SDLActivity), so the window and its ANativeWindow come from SDL. Dolphin's
++// SDL controller backend already pumps SDL's events on its own thread, so this
++// platform only watches them (SDL_AddEventWatch) instead of polling, which
++// would take events away from the controller backend.
++
++#ifdef __ANDROID__
++
++#include "DolphinNoGUI/Platform.h"
++
++#include "Core/Core.h"
++#include "Core/System.h"
++#include "VideoCommon/Present.h"
++
++#include <SDL3/SDL.h>
++
++#include <atomic>
++#include <chrono>
++#include <thread>
++
++namespace {
++
++class PlatformAndroid final : public Platform {
++public:
++  ~PlatformAndroid() override {
++    SDL_RemoveEventWatch(&PlatformAndroid::Watch, this);
++    if (m_window)
++      SDL_DestroyWindow(m_window);
++  }
++
++  bool Init() override {
++    if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
++      return false;
++    m_window = SDL_CreateWindow("ModernGekko", 0, 0,
++                                SDL_WINDOW_FULLSCREEN | SDL_WINDOW_VULKAN |
++                                    SDL_WINDOW_HIGH_PIXEL_DENSITY);
++    if (!m_window)
++      return false;
++    m_surface = Surface();
++    m_window_fullscreen = true;
++    SDL_AddEventWatch(&PlatformAndroid::Watch, this);
++    return m_surface != nullptr;
++  }
++
++  void SetTitle(const std::string &title) override {
++    if (m_window)
++      SDL_SetWindowTitle(m_window, title.c_str());
++  }
++
++  void MainLoop() override {
++    auto &system = Core::System::GetInstance();
++    while (IsRunning()) {
++      UpdateRunningFlag();
++      Core::HostDispatchJobs(system);
++      if (m_quit.exchange(false))
++        RequestShutdown();
++      if (m_background.exchange(false)) {
++        // The surface goes away while the app is in the background.
++        m_was_running = Core::GetState(system) == Core::State::Running;
++        if (m_was_running)
++          Core::SetState(system, Core::State::Paused);
++        m_window_focus = false;
++      }
++      if (m_foreground.exchange(false)) {
++        void *surface = Surface();
++        if (surface != m_surface && g_presenter) {
++          m_surface = surface;
++          g_presenter->ChangeSurface(surface);
++        }
++        if (m_was_running)
++          Core::SetState(system, Core::State::Running);
++        m_window_focus = true;
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    }
++  }
++
++  WindowSystemInfo GetWindowSystemInfo() const override {
++    WindowSystemInfo wsi;
++    wsi.type = WindowSystemType::Android;
++    wsi.display_connection = nullptr;
++    wsi.render_window = m_surface;
++    wsi.render_surface = m_surface;
++    return wsi;
++  }
++
++private:
++  void *Surface() const {
++    return SDL_GetPointerProperty(SDL_GetWindowProperties(m_window),
++                                  SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER,
++                                  nullptr);
++  }
++
++  // Runs on whichever thread pushed the event (SDL's Java callbacks or the
++  // controller backend's pump): only flags here, the work is in MainLoop.
++  static bool SDLCALL Watch(void *userdata, SDL_Event *event) {
++    auto *self = static_cast<PlatformAndroid *>(userdata);
++    switch (event->type) {
++    case SDL_EVENT_QUIT:
++    case SDL_EVENT_TERMINATING:
++      self->m_quit = true;
++      break;
++    case SDL_EVENT_WILL_ENTER_BACKGROUND:
++      self->m_background = true;
++      break;
++    case SDL_EVENT_DID_ENTER_FOREGROUND:
++      self->m_foreground = true;
++      break;
++    default:
++      break;
++    }
++    return true;
++  }
++
++  SDL_Window *m_window = nullptr;
++  void *m_surface = nullptr;
++  bool m_was_running = false;
++  std::atomic<bool> m_quit{false};
++  std::atomic<bool> m_background{false};
++  std::atomic<bool> m_foreground{false};
++};
++
++} // namespace
++
++namespace moderngekko::runtime {
++std::unique_ptr<Platform> CreateAndroidPlatform() {
++  return std::make_unique<PlatformAndroid>();
++}
++} // namespace moderngekko::runtime
++
++#endif
+diff --git a/tools/disc_extract.cpp b/tools/disc_extract.cpp
+new file mode 100644
+index 0000000..bad49cc
+--- /dev/null
++++ b/tools/disc_extract.cpp
+@@ -0,0 +1,54 @@
++#include "disc_extract.hpp"
++
++#include "Common/FileUtil.h"
++#include "DiscIO/DiscExtractor.h"
++#include "DiscIO/Filesystem.h"
++#include "DiscIO/Volume.h"
++
++#include <memory>
++
++namespace moderngekko::frontend {
++
++bool ExtractDisc(const std::string &image_path,
++                 const std::string &output_directory,
++                 const std::function<void(int)> &progress, std::string *error) {
++  const auto fail = [error](std::string message) {
++    if (error)
++      *error = std::move(message);
++    return false;
++  };
++  const std::unique_ptr<DiscIO::Volume> volume =
++      DiscIO::CreateVolume(image_path);
++  if (!volume)
++    return fail("not a disc image Dolphin can read: " + image_path);
++  const DiscIO::Partition partition = volume->GetGamePartition();
++  const DiscIO::FileSystem *filesystem = volume->GetFileSystem(partition);
++  if (!filesystem)
++    return fail("the disc's file system could not be read");
++  const std::unique_ptr<DiscIO::FileInfo> root = filesystem->FindFileInfo("");
++  if (!root)
++    return fail("the disc has no files");
++
++  const std::string out = output_directory + "/";
++  if (!File::CreateFullPath(out + "files/"))
++    return fail("could not make " + out + "files");
++  const unsigned total = root->GetTotalChildren();
++  unsigned done = 0;
++  bool failed = false;
++  DiscIO::ExportDirectory(*volume, partition, *root, true, "", out + "files",
++                          [&](const std::string &) {
++                            ++done;
++                            if (progress && total)
++                              progress(static_cast<int>(done * 95ull / total));
++                            return false;
++                          });
++  if (!DiscIO::ExportSystemData(*volume, partition, out))
++    failed = true;
++  if (progress)
++    progress(100);
++  if (failed || !File::Exists(out + "sys/main.dol"))
++    return fail("extraction did not produce sys/main.dol");
++  return true;
++}
++
++} // namespace moderngekko::frontend
+diff --git a/tools/disc_extract.hpp b/tools/disc_extract.hpp
+new file mode 100644
+index 0000000..9bf5437
+--- /dev/null
++++ b/tools/disc_extract.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include <functional>
++#include <string>
++
++namespace moderngekko::frontend {
++// Extracts a disc image's game partition (sys/ and files/, as dolphin-tool
++// extract does) into output_directory. progress gets 0-100. On failure,
++// returns false with a message in *error.
++bool ExtractDisc(const std::string &image_path,
++                 const std::string &output_directory,
++                 const std::function<void(int)> &progress, std::string *error);
++} // namespace moderngekko::frontend
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 96244a4..e10bcaa 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -3,6 +3,8 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <charconv>
++#include <cstdlib>
++#include <cerrno>
+ #include <cstdio>
+ #include <fstream>
+ #include <locale>
+@@ -13,6 +15,27 @@ namespace fs = std::filesystem;
+ 
+ namespace moderngekko::frontend {
+ namespace {
++// std::from_chars for a double. The NDK's libc++ (LLVM 19) has none, so
++// there it is strtod (the C locale, as Android's always is).
++std::from_chars_result ParseDouble(const char *first, const char *last,
++                                   double &value) {
++#if defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200000
++  const std::string text(first, last);
++  if (text.empty() || std::isspace(static_cast<unsigned char>(text[0])))
++    return {first, std::errc::invalid_argument};
++  char *end = nullptr;
++  errno = 0;
++  const double parsed = std::strtod(text.c_str(), &end);
++  if (end == text.c_str())
++    return {first, std::errc::invalid_argument};
++  if (errno == ERANGE)
++    return {first + (end - text.c_str()), std::errc::result_out_of_range};
++  value = parsed;
++  return {first + (end - text.c_str()), std::errc{}};
++#else
++  return std::from_chars(first, last, value);
++#endif
++}
+ 
+ #ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
+ // The keyboard and mouse as Dolphin names them on each platform, and its
+@@ -338,7 +361,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+     } else if (key == "brightness" || key == "contrast" || key == "saturation" ||
+                key == "gamma") {
+       double number = 0;
+-      const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
++      const auto parsed = ParseDouble(value.data(), value.data() + value.size(), number);
+       const double low = key == "saturation" ? 0.0 : 0.5;
+       if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+           number < low || number > 2.0)
+@@ -913,8 +936,8 @@ double WideAspect(const std::string &aspect) {
+     return 0;
+   double width = 0, height = 0;
+   const char *begin = aspect.data();
+-  const auto w = std::from_chars(begin, begin + colon, width);
+-  const auto h = std::from_chars(begin + colon + 1, begin + aspect.size(), height);
++  const auto w = ParseDouble(begin, begin + colon, width);
++  const auto h = ParseDouble(begin + colon + 1, begin + aspect.size(), height);
+   if (w.ec != std::errc{} || w.ptr != begin + colon || h.ec != std::errc{} ||
+       h.ptr != begin + aspect.size() || width <= 0 || height <= 0)
+     return 0;
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index b49d300..9870884 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -1,10 +1,12 @@
+ #include "cache_affinity.hpp"
+ #include "frontend_config.hpp"
++#include "disc_extract.hpp"
+ #include "dol_patch.hpp"
+ #include "moderngekko/game.hpp"
+ #include "moderngekko/runtime.hpp"
+ #include "netplay_session.hpp"
+ 
++#include "Common/FileUtil.h"
+ #include "Common/StringUtil.h"
+ 
+ #include <charconv>
+@@ -21,6 +23,13 @@
+ #include <thread>
+ #include <vector>
+ 
++#ifdef __ANDROID__
++// SDLActivity calls SDL_main; SDL_main.h renames main to it.
++#include <SDL3/SDL_main.h>
++#include <android/log.h>
++#include <unistd.h>
++#endif
++
+ #if defined(_WIN32)
+ // For the affinity/priority setup in main(). WIN32_LEAN_AND_MEAN keeps the
+ // winsock and GDI surface out of a translation unit that only needs the
+@@ -159,7 +168,48 @@ std::filesystem::path ExecutableDirectory(const char *argv0) {
+ }
+ } // namespace
+ 
++#ifdef __ANDROID__
++// --sys-dir <folder>: Dolphin's Sys data, which the app copies out of its APK
++// (Dolphin's Android build has no folder of its own to find it in). Taken
++// out of the arguments before the rest are read.
++void TakeSysDirectory(int &argc, char **argv) {
++  for (int i = 1; i + 1 < argc; ++i) {
++    if (std::string_view(argv[i]) != "--sys-dir")
++      continue;
++    File::SetSysDirectory(argv[i + 1]);
++    for (int j = i; j + 2 <= argc; ++j)
++      argv[j] = argv[j + 2];
++    argc -= 2;
++    return;
++  }
++}
++#endif
++
+ int RunMain(int argc, char **argv) {
++#ifdef __ANDROID__
++  TakeSysDirectory(argc, argv);
++#endif
++  // --extract-disc <image> <folder>: the game partition into <folder> (sys/,
++  // files/), then exit. For setups with no dolphin-tool, such as Android.
++  if (argc >= 2 && std::string_view(argv[1]) == "--extract-disc") {
++    if (argc != 4) {
++      std::cerr << "usage: --extract-disc <disc image> <output folder>\n";
++      return 2;
++    }
++    std::string error;
++    int last = -1;
++    const bool ok = moderngekko::frontend::ExtractDisc(
++        argv[2], argv[3],
++        [&last](int percent) {
++          if (percent / 10 != last / 10)
++            std::cout << "extracting: " << percent << "%\n";
++          last = percent;
++        },
++        &error);
++    if (!ok)
++      std::cerr << "extract failed: " << error << '\n';
++    return ok ? 0 : 1;
++  }
+ #if defined(_WIN32)
+   if (!std::getenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD"))
+     _putenv_s("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
+@@ -741,7 +791,41 @@ void PinProcessToLargestCache(int argc, char **argv) {
+ #endif
+ }
+ 
++#ifdef __ANDROID__
++namespace {
++// The runner (and Dolphin) print to stdout and stderr, which Android drops:
++// send both, a line at a time, to logcat under the tag "moderngekko".
++void RedirectOutputToLogcat() {
++  static int pipe_fds[2];
++  if (pipe(pipe_fds) != 0)
++    return;
++  setvbuf(stdout, nullptr, _IOLBF, 0);
++  setvbuf(stderr, nullptr, _IONBF, 0);
++  dup2(pipe_fds[1], STDOUT_FILENO);
++  dup2(pipe_fds[1], STDERR_FILENO);
++  std::thread([] {
++    std::string line;
++    char buffer[512];
++    ssize_t count;
++    while ((count = read(pipe_fds[0], buffer, sizeof(buffer))) > 0) {
++      for (ssize_t i = 0; i < count; ++i) {
++        if (buffer[i] == '\n') {
++          __android_log_write(ANDROID_LOG_INFO, "moderngekko", line.c_str());
++          line.clear();
++        } else {
++          line += buffer[i];
++        }
++      }
++    }
++  }).detach();
++}
++} // namespace
++#endif
++
+ int main(int argc, char **argv) {
++#ifdef __ANDROID__
++  RedirectOutputToLogcat();
++#endif
+   try {
+     PinProcessToLargestCache(argc, argv);
+     return RunMain(argc, argv);

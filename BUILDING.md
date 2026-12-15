@@ -71,6 +71,11 @@ Back in Gaming Mode they are under Library, Non-Steam.
   16:9 picture; the HUD is laid out for 16:9.
 - Options: `--no-steam` (skip adding to Steam), `--rebuild`, `--box <name>`.
 
+## Android
+
+Build the desktop version first (up to `make recompile`), then the APK from
+`android/` in Android Studio: see [android/README.md](android/README.md).
+
 ## Windows
 
 Install Visual Studio 2022 (or its Build Tools) with "Desktop development

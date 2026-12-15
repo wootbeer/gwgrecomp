@@ -1,0 +1,66 @@
+diff --git a/Source/CMakeLists.txt b/Source/CMakeLists.txt
+index 7871083..e9955a0 100644
+--- a/Source/CMakeLists.txt
++++ b/Source/CMakeLists.txt
+@@ -80,7 +80,9 @@ if(HAVE_ELF_AUX_INFO)
+ endif()
+ 
+ add_subdirectory(Core)
+-if (ANDROID)
++# DOLPHIN_ANDROID_HOSTED: the core in another app (ModernGekko's SDL app),
++# which brings its own androidcommon and no Dolphin Java side.
++if (ANDROID AND NOT DOLPHIN_ANDROID_HOSTED)
+   add_subdirectory(Android/jni)
+ endif()
+ 
+diff --git a/Source/Core/Core/DSP/DSPCaptureLogger.cpp b/Source/Core/Core/DSP/DSPCaptureLogger.cpp
+index 5840064..a057f52 100644
+--- a/Source/Core/Core/DSP/DSPCaptureLogger.cpp
++++ b/Source/Core/Core/DSP/DSPCaptureLogger.cpp
+@@ -52,6 +52,8 @@ PCAPDSPCaptureLogger::PCAPDSPCaptureLogger(std::unique_ptr<Common::PCAP>&& pcap)
+ {
+ }
+ 
++PCAPDSPCaptureLogger::~PCAPDSPCaptureLogger() = default;
++
+ void PCAPDSPCaptureLogger::LogIFXAccess(bool read, u16 address, u16 value)
+ {
+   IFXAccessPacket pkt;
+diff --git a/Source/Core/Core/DSP/DSPCaptureLogger.h b/Source/Core/Core/DSP/DSPCaptureLogger.h
+index cfa66f2..cc18b3c 100644
+--- a/Source/Core/Core/DSP/DSPCaptureLogger.h
++++ b/Source/Core/Core/DSP/DSPCaptureLogger.h
+@@ -60,6 +60,8 @@ public:
+   // Takes ownership of pcap.
+   PCAPDSPCaptureLogger(Common::PCAP* pcap);
+   PCAPDSPCaptureLogger(std::unique_ptr<Common::PCAP>&& pcap);
++  // Defined where Common::PCAP is complete (libc++ needs it for unique_ptr).
++  ~PCAPDSPCaptureLogger() override;
+ 
+   void LogIFXRead(u16 address, u16 read_value) override { LogIFXAccess(true, address, read_value); }
+   void LogIFXWrite(u16 address, u16 written_value) override
+diff --git a/Source/Core/DiscIO/VolumeWad.h b/Source/Core/DiscIO/VolumeWad.h
+index 2c383c0..3d57bde 100644
+--- a/Source/Core/DiscIO/VolumeWad.h
++++ b/Source/Core/DiscIO/VolumeWad.h
+@@ -12,6 +12,7 @@
+ 
+ #include "Common/CommonTypes.h"
+ #include "Core/IOS/ES/Formats.h"
++#include "DiscIO/Blob.h"  // complete for m_reader's unique_ptr (libc++)
+ #include "DiscIO/Volume.h"
+ 
+ namespace DiscIO
+diff --git a/Source/Core/InputCommon/CMakeLists.txt b/Source/Core/InputCommon/CMakeLists.txt
+index ddf8c30..6db6bbc 100644
+--- a/Source/Core/InputCommon/CMakeLists.txt
++++ b/Source/Core/InputCommon/CMakeLists.txt
+@@ -136,7 +136,7 @@ elseif(X11_FOUND)
+     ControllerInterface/Xlib/XInput2.h
+   )
+   target_link_libraries(inputcommon PRIVATE PkgConfig::X11_INPUT)
+-elseif(ANDROID)
++elseif(ANDROID AND NOT DOLPHIN_ANDROID_HOSTED)
+   target_compile_definitions(inputcommon PRIVATE -DCIFACE_USE_ANDROID)
+   target_sources(inputcommon PRIVATE
+     ControllerInterface/Android/Android.cpp

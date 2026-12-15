@@ -1,0 +1,233 @@
+import com.android.build.api.artifact.SingleArtifact
+import java.util.Properties
+import java.util.zip.ZipFile
+
+plugins {
+    id("com.android.application")
+}
+
+// The game's code is recompiled on the desktop from the player's own disc (BUILDING.md): this
+// build compiles the desktop checkout's modules/RGLE7D/<hash>/dolrecomp-output/generated. The
+// checkout is gwg.desktopDir in android/local.properties, or -Pgwg.desktopDir=... (README.md).
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+val desktopDir: String? =
+    (findProperty("gwg.desktopDir") as String?) ?: localProperties.getProperty("gwg.desktopDir")
+
+// The newest recompile there (make recompile keeps one folder per main.dol and recompiler).
+val generatedDir: File? = desktopDir?.let { dir ->
+    File(dir, "modules/RGLE7D").listFiles()
+        ?.map { File(it, "dolrecomp-output/generated") }
+        ?.filter { File(it, "generated.h").exists() }
+        ?.maxByOrNull { File(it, "generated.h").lastModified() }
+}
+
+// Release signing as in the owner's other ports: android/keystore.properties (never committed,
+// see keystore.properties.example). Without it, assembleRelease makes an unsigned APK.
+val keystoreProperties = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+val hasReleaseKeystore = keystoreProperties.getProperty("storeFile") != null
+
+val repoDir = rootProject.layout.projectDirectory.dir("..")
+
+android {
+    namespace = "io.github.wootbeer.gwgrecomp"
+    compileSdk = 35
+    ndkVersion = "28.2.13676358"
+
+    defaultConfig {
+        applicationId = "io.github.wootbeer.gwgrecomp"
+        minSdk = 30
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1.0"
+
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments += listOf("-DANDROID_STL=c++_shared")
+                if (generatedDir != null) {
+                    arguments += "-DGWG_GENERATED_DIR=${generatedDir.absolutePath.replace('\\', '/')}"
+                }
+                // libmain.so (the runner, Dolphin's core, SDL) and the game's module.
+                targets += listOf("moderngekko-run", "gRGLE7D_recomp")
+            }
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            // Android Studio's Run builds debug. Unoptimised game code is far too slow to play,
+            // so the native side is optimised and keeps its debug info.
+            externalNativeBuild {
+                cmake {
+                    arguments += "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
+                }
+            }
+        }
+        release {
+            isMinifyEnabled = false
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
+    }
+
+    // libadrenotools (Dolphin's custom GPU driver loading) needs the libraries unpacked.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
+    // SDL's own Java side (SDLActivity and the rest), from Dolphin's SDL, so it is always the
+    // version the native side is built with.
+    sourceSets {
+        getByName("main") {
+            java.directories.add("../../lib/ModernGekko/vendor/dolphin/Externals/SDL/SDL/android-project/app/src/main/java")
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("../CMakeLists.txt")
+            version = "3.31.6"
+        }
+    }
+
+    lint {
+        abortOnError = false
+    }
+}
+
+// Without the generated code the configure would fail deep in CMake; say so plainly instead.
+tasks.matching { it.name.startsWith("configureCMake") }.configureEach {
+    doFirst {
+        if (desktopDir == null) {
+            throw GradleException(
+                "Set gwg.desktopDir in android/local.properties to your desktop checkout, " +
+                "e.g. gwg.desktopDir=C:/dev/gwgrecomp. See android/README.md.")
+        }
+        if (generatedDir == null) {
+            throw GradleException(
+                "No recompiled game in $desktopDir/modules/RGLE7D: run make recompile " +
+                "(or tools\\build-windows.ps1 recompile) there first. See BUILDING.md.")
+        }
+    }
+}
+
+// Assets the app copies into its storage at first start (SetupActivity): Dolphin's Sys data,
+// and our default game settings and Hacks list (config/).
+abstract class CollectAssets : DefaultTask() {
+    @get:InputDirectory
+    abstract val sysDir: DirectoryProperty
+
+    @get:InputDirectory
+    abstract val configDir: DirectoryProperty
+
+    @get:InputFiles
+    abstract val noticeFiles: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun collect() {
+        val out = outputDir.get().asFile
+        out.deleteRecursively()
+        val sys = out.resolve("Sys")
+        sysDir.get().asFile.walkTopDown().forEach { file ->
+            val relative = file.relativeTo(sysDir.get().asFile).invariantSeparatorsPath
+            // Not used here: Dolphin's UI themes and the other languages' title lists.
+            val skip = relative.startsWith("Themes") ||
+                (relative.startsWith("wiitdb-") && relative != "wiitdb-en.txt")
+            if (file.isFile && !skip) file.copyTo(sys.resolve(relative), overwrite = true)
+        }
+        configDir.get().asFile.copyRecursively(out.resolve("config"), overwrite = true)
+        val licenses = out.resolve("licenses")
+        licenses.mkdirs()
+        noticeFiles.forEach { file ->
+            val name = if (file.name == "COPYING") "GWGRecomp-GPL-3.0.txt" else file.name
+            file.copyTo(licenses.resolve(name), overwrite = true)
+        }
+    }
+}
+
+val collectAssets = tasks.register<CollectAssets>("collectAssets") {
+    sysDir.set(repoDir.dir("lib/ModernGekko/vendor/dolphin/Data/Sys"))
+    configDir.set(repoDir.dir("config"))
+    noticeFiles.from(repoDir.file("COPYING"))
+    outputDir.set(layout.buildDirectory.dir("generated/gwgassets"))
+}
+
+// The APK carries code compiled from the player's disc, but none of the disc's files. Fails the
+// build if a file in it is named like a disc image or one of the game's files, or starts like a
+// Wii disc image.
+abstract class CheckApkHasNoGameFiles : DefaultTask() {
+    @get:InputFiles
+    abstract val apkDir: DirectoryProperty
+
+    @TaskAction
+    fun check() {
+        val extensions = listOf(
+            ".iso", ".rvz", ".wbfs", ".wia", ".gcz", ".ciso", ".nkit", ".dol", ".rel",
+            ".kraw", ".brsar", ".tpl", ".spt", ".spd")
+        val found = mutableListOf<String>()
+        apkDir.get().asFileTree.matching { include("**/*.apk") }.forEach { apk ->
+            ZipFile(apk).use { zip ->
+                for (entry in zip.entries()) {
+                    if (entry.isDirectory) continue
+                    val name = entry.name.lowercase()
+                    val named = extensions.any { name.endsWith(it) } || name.contains("/rgle7d/")
+                    // A Wii disc has its magic word 0x5D1C9EA3 at 0x18.
+                    val header = ByteArray(0x1C)
+                    val read = zip.getInputStream(entry).use { it.readNBytes(header, 0, header.size) }
+                    val wiiDisc = read == header.size && header[0x18] == 0x5D.toByte() &&
+                        header[0x19] == 0x1C.toByte() && header[0x1A] == 0x9E.toByte() &&
+                        header[0x1B] == 0xA3.toByte()
+                    if (named || wiiDisc) found += "${apk.name}: ${entry.name}"
+                }
+            }
+        }
+        if (found.isNotEmpty()) {
+            throw GradleException(
+                "The APK must not contain the game's files, but has:\n  " + found.joinToString("\n  "))
+        }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(collectAssets, CollectAssets::outputDir)
+
+        val name = variant.name.replaceFirstChar { it.uppercase() }
+        val check = tasks.register<CheckApkHasNoGameFiles>("check${name}ApkHasNoGameFiles") {
+            apkDir.set(variant.artifacts.get(SingleArtifact.APK))
+        }
+        tasks.matching { it.name == "assemble$name" }.configureEach { dependsOn(check) }
+
+        variant.outputs.forEach { output ->
+            val suffix = if (variant.buildType == "release") "" else "-${variant.buildType}"
+            val impl = output as? com.android.build.api.variant.impl.VariantOutputImpl
+            impl?.outputFileName?.set(output.versionName.map { "GWGRecomp-v$it-android$suffix.apk" })
+        }
+    }
+}

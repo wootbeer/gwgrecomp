@@ -11,7 +11,7 @@ included.** You need your own dump of the game to build or play this.
 Status: early work. Plays on Linux (built from source); Windows builds in CI but is untested with the game. See [PLAN.md](PLAN.md).
 
 ## Planned features
-- Windows, Linux and Steam Deck (one-script setup, adds itself to Steam), Android later
+- Windows, Linux and Steam Deck (one-script setup, adds itself to Steam); Android in progress (builds, first device test to come)
 - Bloom/glow and anti-aliasing matching the console, plus higher resolutions and widescreen
 - Picture options: MSAA/SSAA, FXAA, anisotropic and forced texture filtering, upscaling filters, VSync, extra bloom, color correction and a CRT look (done)
 - Lossless Scaling frame generation (2x to 4x, 120 to 240 fps) with your own copy of Lossless Scaling (PC, Vulkan) (done)
