@@ -41,6 +41,36 @@ make run
 - Options: `BACKEND=llvm` (needs LLVM 19/20), `TOOLCHAIN=gcc|clang`,
   `RUN_ARGS="--graphics OGL"`.
 
+## Steam Deck
+
+In Desktop Mode, open Konsole, then:
+
+```bash
+git clone https://github.com/wootbeer/gwgrecomp
+```
+
+```bash
+cd gwgrecomp && tools/steamdeck.sh "/path/to/Geometry Wars - Galaxies (USA).rvz"
+```
+
+The script builds everything in an Ubuntu 24.04 distrobox (SteamOS itself is
+not changed), extracts and recompiles your disc, and adds two entries to
+Steam: **Geometry Wars: Galaxies** (the game, fullscreen) and **Geometry
+Wars: Galaxies Launcher** (settings, Hacks page, netplay; works with the
+Deck's controls). Keep Steam open while it runs; it asks to add each one.
+Back in Gaming Mode they are under Library, Non-Steam.
+
+- The first build is long (it is most of Dolphin). To update later, run
+  `git pull` and the script again, without the disc.
+- The game runs on SteamOS directly. If this SteamOS is too old for the
+  build, the launch script starts it through the distrobox instead.
+- The Deck's controls work without setup: with no controller chosen, the
+  game uses keyboard and mouse plus the first gamepad it finds, which is
+  Steam Input's. Use Steam's default gamepad layout for it.
+- The screen is 16:10, so there are thin bars above and below the game's
+  16:9 picture; the HUD is laid out for 16:9.
+- Options: `--no-steam` (skip adding to Steam), `--rebuild`, `--box <name>`.
+
 ## Windows
 
 Install Visual Studio 2022 (or its Build Tools) with "Desktop development
@@ -69,8 +99,9 @@ picks another renderer.
 ## Controls
 
 The first run writes `user/Config/WiimoteNew.ini` (a Wii Remote with a
-Classic Controller per player, the game's twin-stick controls). Delete it
-to get the defaults again.
+Classic Controller per player, the game's twin-stick controls). If no
+controller is chosen, player 1 gets the keyboard plus the first gamepad
+connected at that run. Delete the file to get the defaults again.
 
 | | Gamepad | Keyboard (player 1) |
 |-|-|-|

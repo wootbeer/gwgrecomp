@@ -330,3 +330,22 @@ replace it (risky for no change in sound), the port took over the output:
   sound in the front, centre and rears.
 Possible next steps: a native AX voice mixer (the full replacement), output
 device choice, headphone virtual surround.
+
+## Steam Deck setup (done, 2026-12-15)
+
+- `tools/steamdeck.sh <disc>` (Desktop Mode): builds in an Ubuntu 24.04
+  distrobox with CI's packages, `make tools`, `make extract`, `make
+  recompile`, writes launch scripts in `build/steamdeck/` (the game with
+  `--fullscreen`, and the launcher), `.desktop` files with our icon, and
+  calls `steamos-add-to-steam` for both. The build links only libraries
+  SteamOS ships (ALSA, Pulse, X11/XInput/XRandR, Wayland, xkbcommon, udev,
+  BlueZ, bz2/lzma/zstd) and needs glibc 2.38; if `ldd` finds anything
+  missing, the launch script runs through the distrobox instead.
+- Controls (MG/0015): with no controller chosen, the runner maps the first
+  SDL gamepad together with the keyboard, so Steam Input's pad works on the
+  first run. The launcher's menus take gamepad navigation. The netplay
+  lobby's window title uses the game's title.
+- 16:10 stays 16:9 with bars: filling 16:10 cuts off the right of the HUD,
+  which keeps its 16:9 places (tested on a 1280x800 screen, reverted).
+- Tested here with a stub distrobox: the script runs end to end, and both
+  launch scripts start. Not yet tried on a real Deck.

@@ -1,0 +1,119 @@
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index 0bc2044..59c9bde 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -573,7 +573,7 @@ int main(int argc, char** argv)
+   IMGUI_CHECKVERSION();
+   ImGui::CreateContext();
+   ImGuiIO& io = ImGui::GetIO();
+-  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
++  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+   io.IniFilename = nullptr;
+   ImGui::StyleColorsDark();
+   ImGui::GetStyle().ScaleAllSizes(scale);
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 71ae063..b49d300 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -15,6 +15,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <iostream>
++#include <span>
+ #include <string>
+ #include <string_view>
+ #include <thread>
+@@ -458,9 +459,19 @@ int RunMain(int argc, char **argv) {
+   }
+ #ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
+   else if (!netplay_role) {
++    // No controller chosen: keyboard and mouse, plus the first gamepad if one
++    // is connected (on a Steam Deck, Steam Input's pad), so it works at once.
+     std::string controller_message;
+-    if (moderngekko::frontend::EnsureKeyboardControllerConfig(
+-            config.user_directory, &controller_message))
++    const std::string gamepad = moderngekko::frontend::FirstGamepadDevice();
++    const bool ok =
++        gamepad.empty()
++            ? moderngekko::frontend::EnsureKeyboardControllerConfig(
++                  config.user_directory, &controller_message)
++            : moderngekko::frontend::EnsureControllerConfig(
++                  config.user_directory,
++                  std::span<const std::string>(&gamepad, 1),
++                  &controller_message);
++    if (ok)
+       std::cout << "controller configuration: " << controller_message << '\n';
+   }
+ #endif
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index 7ef27ba..f672201 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -39,6 +39,17 @@ namespace fs = std::filesystem;
+ 
+ namespace moderngekko::frontend {
+ namespace {
++std::string NetplayTitle(const char *suffix) {
++#ifdef MODERNGEKKO_DEFAULT_WINDOW_TITLE
++  std::string title = MODERNGEKKO_DEFAULT_WINDOW_TITLE;
++#else
++  std::string title;
++#endif
++  if (title.empty())
++    title = "ModernGekko";
++  return title + " Netplay" + suffix;
++}
++
+ struct ControllerOption {
+   std::string label;
+   std::string device;
+@@ -275,7 +286,7 @@ public:
+       return false;
+     const float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+     m_window = SDL_CreateWindow(
+-        "KirbyRecomp Netplay Lobby", static_cast<int>(820 * scale),
++        NetplayTitle(" Lobby").c_str(), static_cast<int>(820 * scale),
+         static_cast<int>(600 * scale),
+         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+     if (!m_window)
+@@ -392,7 +403,7 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
+     const ImGuiViewport *viewport = ImGui::GetMainViewport();
+     ImGui::SetNextWindowPos(viewport->WorkPos);
+     ImGui::SetNextWindowSize(viewport->WorkSize);
+-    ImGui::Begin("KirbyRecomp Netplay", nullptr,
++    ImGui::Begin(NetplayTitle("").c_str(), nullptr,
+                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                      ImGuiWindowFlags_NoSavedSettings);
+     ImGui::TextUnformatted(server ? "Hosting direct-IP netplay"
+@@ -513,6 +524,16 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
+ }
+ } // namespace
+ 
++std::string FirstGamepadDevice() {
++  // Steam Input on a Steam Deck shows the built-in controls as one SDL
++  // gamepad, so the first gamepad found is the one to use.
++  if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
++    return {};
++  const std::vector<ControllerOption> controllers = EnumerateControllers();
++  SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
++  return controllers.empty() ? std::string() : controllers.front().device;
++}
++
+ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+                     NetplayOptions options) {
+   if (options.controllers.empty())
+diff --git a/tools/netplay_session.hpp b/tools/netplay_session.hpp
+index 7e8511b..41c5114 100644
+--- a/tools/netplay_session.hpp
++++ b/tools/netplay_session.hpp
+@@ -34,6 +34,10 @@ struct NetplayOptions {
+   std::vector<std::string> controllers;
+ };
+ 
++// The Dolphin device name ("SDL/0/<name>") of the first SDL gamepad, or
++// empty if there is none.
++std::string FirstGamepadDevice();
++
+ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+                     NetplayOptions options);
+ } // namespace moderngekko::frontend
