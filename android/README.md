@@ -71,6 +71,10 @@ touch controls without one; the touch controls drive that player's own Wii Remot
 settings and save are used for the session (your own save isn't changed). **Leave** or Back
 leaves the lobby.
 
+In an online game, **Back** opens a menu: **Chat** (type a line and send), **Show or hide the players** (the
+player list: who is playing, waiting or gone, ping, input delay) and **Touch controls**. Names
+and chat are plain ASCII: accents and Cyrillic are spelled out, emoji are dropped.
+
 Tested on a PC over localhost; not yet tried on phones. The intro skip is off in netplay: press
 A on the safety screens. See PLAN.md, "Netplay".
 

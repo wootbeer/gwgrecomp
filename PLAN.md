@@ -310,7 +310,56 @@ To do (Android unless noted):
      input delay 1 with scripted input from both players and no state
      mismatch. Not yet: a real network, phones, a public matchmaker (the
      Worker isn't deployed; `MATCHMAKER_URL` / `-PmatchmakerUrl` builds it
-     in, `GWG_MATCHMAKER` sets one for a launch), sending chat from the game.
+     in, `GWG_MATCHMAKER` sets one for a launch).
+   - **Lobby and in game (2026-12-15).** The lobby is one player table
+     (name, Ready/Waiting, ping, Mute, and the host's Remove), with chat
+     under it. In game, **T** opens the chat line (Enter sends, Escape
+     closes), **F2** shows the player list (name, host, muted, playing /
+     waiting / left / lost, ping, input delay, desync). The list also shows
+     itself for 6 s after anyone joins, leaves or is lost, and while the
+     game waits on someone ("Waiting for X... dropped in N s", with a /kick
+     hint for the host). Chat commands: `/mute`, `/unmute`, `/kick` (by
+     number or name), `/help`. The overlay is drawn by Dolphin's OSD (a
+     hook after its messages); the game gets no input while the chat line
+     is open (and 400 ms after). On Android, Back in an online game opens
+     Chat / Show or hide the players / Touch controls. Closing the window or Ctrl+Esc sends
+     Leave, so the others see "X left the game" at once rather than
+     waiting out the timeout. Savestates and the F-key hotkeys are off
+     online (F9 screenshot stays).
+   - **Security.** Everything from the network is treated as hostile:
+     - Names and chat are folded to printable ASCII (`tools/netplay/text.cpp`:
+       a strict UTF-8 decoder that drops overlong forms, surrogates and
+       invalid bytes; Latin accents, Latin Extended-A and Cyrillic are
+       transliterated, smart quotes and dashes mapped, everything else
+       (emoji, RTL and zero-width marks, controls) dropped). Chat is at
+       most 255 characters, names 12 in the UI and 16 on the wire; names
+       are made unique (case-insensitive; "PlayerN" is reserved for port N).
+       All text is drawn with "%s", so `%n` and friends are just text.
+     - Saves: the host's save is only sent, and a joiner only uses one,
+       if it is exactly 5,568 bytes and starts with the word 7, like every
+       gwgsave.dat the game writes; a whole-file hash checks the transfer.
+     - Reads: every port's read is clamped to what a real Wii Remote,
+       Nunchuk or Classic Controller reports (probe result, extension type,
+       stick/accelerometer/pointer ranges, unused status bytes zeroed) on
+       both sides of the exchange, so a bad read can't push the game into
+       states it never sees from real hardware.
+     - Spoofing: joiners already sign their packets with a secret random
+       id; the host now gives each joiner a random token in its Welcome and
+       puts it in every packet to that joiner, which drops host packets
+       without it (forged Leave, drop notices, desync hashes, chat). A
+       Hello from a known player's address with a new id only takes that
+       player's place after the old one has been silent for 3 s.
+     - Flooding: at most 6 newcomers per 10 s, removed players banned by id
+       and address, 10 chat messages per 30 s, relayed chat capped,
+       chat from ports nobody plays on dropped.
+   - **Fuzzed (2026-12-15).** A proxy between the two games
+     (forwarding both ways, injecting mutated copies of real packets,
+     random sizes of garbage, extreme field values, format strings, UTF-8
+     junk): 512,622 packets in game and 65,740 in the lobby with no crash
+     on either side. Off-path (guessed ids/tokens), 300k in game and 93k in
+     the lobby changed nothing: no drop, no desync, no fake chat, and the
+     game started and played on in sync. (On-path attackers who see the
+     packets can still forge them; there is no encryption.)
 7. **Android**: arm64 ModernGekko, DesCore launcher and touch controls.
 
 ## Stereoscopic 3D depth (done: layered)

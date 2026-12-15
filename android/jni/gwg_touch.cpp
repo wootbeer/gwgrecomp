@@ -18,6 +18,8 @@ extern "C" {
 
 #include "frontend_config.hpp"
 #include "moderngekko/lockstep.hpp"
+#include "netplay/chat_overlay.h"
+#include "netplay/messages.h"
 
 #include "Core/Core.h"
 #include "Core/System.h"
@@ -29,6 +31,7 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -276,6 +279,30 @@ JNIEXPORT void JNICALL TOUCH_JNI(nativeSaveTouchSettings)(JNIEnv *env, jclass,
   std::string error;
   if (!moderngekko::frontend::SaveConfig(UserDirectory(env, user_directory), config, &error))
     SDL_Log("touch: settings not saved: %s", error.c_str());
+}
+
+// Netplay, from the in-game Back dialog: the chat (Android has no T key for
+// the overlay) and the players' list. The text comes from an EditText as
+// Java's modified UTF-8; chat_send keeps only plain ASCII of it.
+JNIEXPORT jboolean JNICALL TOUCH_JNI(nativeNetplayActive)(JNIEnv *, jclass) {
+  return moderngekko::lockstep::Active() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL TOUCH_JNI(nativeSendChat)(JNIEnv *env, jclass, jstring text) {
+  std::string typed;
+  if (text != nullptr) {
+    const char *chars = env->GetStringUTFChars(text, nullptr);
+    if (chars != nullptr) {
+      typed.assign(chars, strnlen(chars, 2048));
+      env->ReleaseStringUTFChars(text, chars);
+    }
+  }
+  const std::string problem = mgnet::chat_send(typed);
+  return env->NewStringUTF(problem.c_str());
+}
+
+JNIEXPORT void JNICALL TOUCH_JNI(nativeTogglePlayers)(JNIEnv *, jclass) {
+  mgnet::overlay_toggle_players();
 }
 
 } // extern "C"

@@ -1,0 +1,395 @@
+diff --git a/Source/Core/DolphinNoGUI/Platform.cpp b/Source/Core/DolphinNoGUI/Platform.cpp
+index d838a9a..7cf63c2 100644
+--- a/Source/Core/DolphinNoGUI/Platform.cpp
++++ b/Source/Core/DolphinNoGUI/Platform.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "DolphinNoGUI/Platform.h"
+ 
++#include <atomic>
+ #include <cstdio>
+ 
+ #include "Core/HW/ProcessorInterface.h"
+@@ -11,6 +12,62 @@
+ #include "Core/State.h"
+ #include "Core/System.h"
+ 
++namespace PlatformInput
++{
++namespace
++{
++std::atomic<Hook> s_hook{nullptr};
++std::atomic<bool> s_typing{false};
++std::atomic<bool> s_netplay{false};
++std::atomic<void (*)()> s_quit_hook{nullptr};
++std::atomic<bool> s_quit_told{false};
++}  // namespace
++
++void SetHook(Hook hook)
++{
++  s_hook = hook;
++}
++
++bool Dispatch(Key key, const char* text)
++{
++  const Hook hook = s_hook.load();
++  return hook != nullptr && hook(key, text);
++}
++
++bool Typing()
++{
++  return s_typing.load();
++}
++
++void SetTyping(bool typing)
++{
++  s_typing = typing;
++}
++
++void SetNetplay(bool netplay)
++{
++  s_netplay = netplay;
++  s_quit_told = false;
++}
++
++bool Netplay()
++{
++  return s_netplay.load();
++}
++
++void SetQuitHook(void (*hook)())
++{
++  s_quit_hook = hook;
++}
++
++void NotifyQuit()
++{
++  void (*hook)() = s_quit_hook.load();
++  if (hook != nullptr && !s_quit_told.exchange(true))
++    hook();
++}
++}  // namespace PlatformInput
++
+ Platform::~Platform() = default;
+ 
+ bool Platform::Init()
+@@ -24,6 +81,12 @@ void Platform::SetTitle(const std::string& title)
+ 
+ void Platform::UpdateRunningFlag()
+ {
++  // Netplay: no savestates (a load would put this game out of step).
++  if (PlatformInput::Netplay())
++  {
++    m_save_state_requested.Clear();
++    m_load_state_requested.Clear();
++  }
+   if (m_save_state_requested.TestAndClear())
+   {
+     std::fprintf(stderr, "[nogui] SIGUSR1: saving state to slot 1\n");
+@@ -36,6 +99,8 @@ void Platform::UpdateRunningFlag()
+   }
+   if (m_shutdown_requested.TestAndClear())
+   {
++    if (PlatformInput::Netplay())
++      PlatformInput::NotifyQuit();
+     const auto& system = Core::System::GetInstance();
+     const auto ios = system.GetIOS();
+     const auto stm = ios ? ios->GetDeviceByName("/dev/stm/eventhook") : nullptr;
+diff --git a/Source/Core/DolphinNoGUI/Platform.h b/Source/Core/DolphinNoGUI/Platform.h
+index 5b0729a..b204adf 100644
+--- a/Source/Core/DolphinNoGUI/Platform.h
++++ b/Source/Core/DolphinNoGUI/Platform.h
+@@ -9,6 +9,36 @@
+ #include "Common/Flag.h"
+ #include "Common/WindowSystemInfo.h"
+ 
++// Keys and typed text for a front end's own overlay (gwgrecomp's netplay chat),
++// from whichever window the platform has; and the hotkeys that would desync a
++// netplay session (savestates, pause, speed) off while one plays.
++namespace PlatformInput
++{
++enum class Key
++{
++  Other,      // text only (or a key it doesn't name)
++  Enter,
++  Escape,
++  Backspace,
++  Chat,       // T
++  PlayerList  // F2
++};
++// Returns true when the key (or text) was taken: the platform's own hotkeys
++// don't see it. `text`: what it typed, UTF-8, or null.
++using Hook = bool (*)(Key key, const char* text);
++void SetHook(Hook hook);
++bool Dispatch(Key key, const char* text);
++// The overlay is taking every key (typing): the platform's hotkeys are off.
++bool Typing();
++void SetTyping(bool typing);
++void SetNetplay(bool netplay);
++bool Netplay();
++// Called (once) when the player asks to quit during netplay, before the game
++// is told: the others are told this player is leaving.
++void SetQuitHook(void (*hook)());
++void NotifyQuit();
++}  // namespace PlatformInput
++
+ class Platform
+ {
+ public:
+diff --git a/Source/Core/DolphinNoGUI/PlatformWayland.cpp b/Source/Core/DolphinNoGUI/PlatformWayland.cpp
+index f7e1ca2..450715e 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWayland.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWayland.cpp
+@@ -595,7 +595,26 @@ void PlatformWayland::KeyboardKey(void* data, wl_keyboard*, uint32_t, uint32_t,
+   auto* platform = static_cast<PlatformWayland*>(data);
+   if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !platform->m_xkb_state)
+     return;
+-  platform->HandleHotkey(xkb_state_key_get_one_sym(platform->m_xkb_state, key + 8));
++  const xkb_keysym_t symbol = xkb_state_key_get_one_sym(platform->m_xkb_state, key + 8);
++  // A front end's overlay first (netplay chat): the key and its text.
++  char text[16] = {};
++  const int length = xkb_state_key_get_utf8(platform->m_xkb_state, key + 8, text, sizeof(text));
++  const bool printable = length > 0 && static_cast<unsigned char>(text[0]) >= 0x20 &&
++                         text[0] != 0x7F && length < static_cast<int>(sizeof(text));
++  PlatformInput::Key input_key = PlatformInput::Key::Other;
++  if (symbol == XKB_KEY_Return || symbol == XKB_KEY_KP_Enter)
++    input_key = PlatformInput::Key::Enter;
++  else if (symbol == XKB_KEY_Escape)
++    input_key = PlatformInput::Key::Escape;
++  else if (symbol == XKB_KEY_BackSpace)
++    input_key = PlatformInput::Key::Backspace;
++  else if (symbol == XKB_KEY_t || symbol == XKB_KEY_T)
++    input_key = PlatformInput::Key::Chat;
++  else if (symbol == XKB_KEY_F2)
++    input_key = PlatformInput::Key::PlayerList;
++  if (PlatformInput::Dispatch(input_key, printable ? text : nullptr) || PlatformInput::Typing())
++    return;
++  platform->HandleHotkey(symbol);
+ }
+ 
+ void PlatformWayland::KeyboardModifiers(void* data, wl_keyboard*, uint32_t, uint32_t depressed,
+@@ -621,6 +640,11 @@ void PlatformWayland::HandleHotkey(xkb_keysym_t symbol)
+   {
+     RequestShutdown();
+   }
++  else if (PlatformInput::Netplay() &&
++           ((symbol >= XKB_KEY_F1 && symbol <= XKB_KEY_F12) && symbol != XKB_KEY_F9))
++  {
++    // Netplay: no savestates or pause (out of step with the others).
++  }
+   else if (symbol == XKB_KEY_F10)
+   {
+     const bool running = Core::GetState(system) == Core::State::Running;
+diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+index a292ef2..383b701 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+@@ -363,7 +363,66 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+   }
+   break;
+ 
++  case WM_CHAR:
++  {
++    // Typed text for a front end's overlay (netplay chat), UTF-16 to UTF-8
++    // (one code unit at a time: anything outside the BMP is dropped).
++    const wchar_t c = static_cast<wchar_t>(wParam);
++    if (c >= 0x20 && c != 0x7F && (c < 0xD800 || c > 0xDFFF))
++    {
++      char text[4] = {};
++      if (c < 0x80)
++      {
++        text[0] = static_cast<char>(c);
++      }
++      else if (c < 0x800)
++      {
++        text[0] = static_cast<char>(0xC0 | (c >> 6));
++        text[1] = static_cast<char>(0x80 | (c & 0x3F));
++      }
++      else
++      {
++        text[0] = static_cast<char>(0xE0 | (c >> 12));
++        text[1] = static_cast<char>(0x80 | ((c >> 6) & 0x3F));
++        text[2] = static_cast<char>(0x80 | (c & 0x3F));
++      }
++      if (PlatformInput::Dispatch(PlatformInput::Key::Other, text))
++        return 0;
++    }
++    break;
++  }
++
+   case WM_KEYDOWN:
++  {
++    PlatformInput::Key input_key = PlatformInput::Key::Other;
++    bool named = true;
++    switch (wParam)
++    {
++    case VK_RETURN:
++      input_key = PlatformInput::Key::Enter;
++      break;
++    case VK_ESCAPE:
++      input_key = PlatformInput::Key::Escape;
++      break;
++    case VK_BACK:
++      input_key = PlatformInput::Key::Backspace;
++      break;
++    case 'T':
++      input_key = PlatformInput::Key::Chat;
++      break;
++    case VK_F2:
++      input_key = PlatformInput::Key::PlayerList;
++      break;
++    default:
++      named = false;
++      break;
++    }
++    if ((named && PlatformInput::Dispatch(input_key, nullptr)) || PlatformInput::Typing())
++      return 0;
++    // Netplay: no savestates or speed changes (out of step with the others).
++    if (PlatformInput::Netplay() && (wParam == VK_F1 || wParam == VK_SPACE))
++      break;
++  }
+     // Bit 30 of lParam is the previous key state: ignore auto-repeat, or holding
+     // F1 down would write a state every few milliseconds.
+     if (wParam == VK_F1 && (static_cast<ULONG_PTR>(lParam) & (1u << 30)) == 0)
+@@ -393,7 +452,7 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+     break;
+ 
+   case WM_KEYUP:
+-    if (wParam == VK_SPACE)
++    if (wParam == VK_SPACE && !PlatformInput::Netplay())
+     {
+       Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
+       return 0;
+diff --git a/Source/Core/DolphinNoGUI/PlatformX11.cpp b/Source/Core/DolphinNoGUI/PlatformX11.cpp
+index a80a0d6..6cf7088 100644
+--- a/Source/Core/DolphinNoGUI/PlatformX11.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformX11.cpp
+@@ -20,6 +20,7 @@ static constexpr auto X_None = None;
+ #include "Core/System.h"
+ 
+ #include <cstring>
++#include <string>
+ #include <thread>
+ #include <vector>
+ 
+@@ -228,11 +229,57 @@ void PlatformX11::ProcessEvents()
+     switch (event.type)
+     {
+     case KeyPress:
++    {
++      // A front end's overlay first (netplay chat): the key, and its text
++      // (XLookupString's is Latin-1, made UTF-8 here).
++      char typed[16] = {};
++      KeySym typed_sym = 0;
++      const int typed_count =
++          XLookupString(&event.xkey, typed, sizeof(typed) - 1, &typed_sym, nullptr);
++      std::string text;
++      for (int i = 0; i < typed_count; i++)
++      {
++        const unsigned char c = static_cast<unsigned char>(typed[i]);
++        if (c < 0x20 || c == 0x7F)
++          continue;
++        if (c < 0x80)
++        {
++          text.push_back(static_cast<char>(c));
++        }
++        else
++        {
++          text.push_back(static_cast<char>(0xC0 | (c >> 6)));
++          text.push_back(static_cast<char>(0x80 | (c & 0x3F)));
++        }
++      }
+       key = XLookupKeysym((XKeyEvent*)&event, 0);
++      PlatformInput::Key input_key = PlatformInput::Key::Other;
++      if (key == XK_Return || key == XK_KP_Enter)
++        input_key = PlatformInput::Key::Enter;
++      else if (key == XK_Escape)
++        input_key = PlatformInput::Key::Escape;
++      else if (key == XK_BackSpace)
++        input_key = PlatformInput::Key::Backspace;
++      else if (key == XK_t || key == XK_T)
++        input_key = PlatformInput::Key::Chat;
++      else if (key == XK_F2)
++        input_key = PlatformInput::Key::PlayerList;
++      if (PlatformInput::Dispatch(input_key, text.empty() ? nullptr : text.c_str()) ||
++          PlatformInput::Typing())
++      {
++        break;
++      }
++      // Netplay: only quitting and fullscreen (no savestates or pause: they
++      // would put this game out of step with the others).
++      const bool netplay = PlatformInput::Netplay();
+       if (key == XK_Escape && (event.xkey.state & ControlMask))
+       {
+         RequestShutdown();
+       }
++      else if (netplay && (key == XK_F10 || (key >= XK_F1 && key <= XK_F9) || key == XK_F11 ||
++                           key == XK_F12))
++      {
++      }
+       else if (key == XK_F10)
+       {
+         if (Core::GetState(Core::System::GetInstance()) == Core::State::Running)
+@@ -277,6 +324,7 @@ void PlatformX11::ProcessEvents()
+           State::UndoSaveState(Core::System::GetInstance());
+       }
+       break;
++    }
+     case FocusIn:
+     {
+       m_window_focus = true;
+diff --git a/Source/Core/VideoCommon/OnScreenDisplay.cpp b/Source/Core/VideoCommon/OnScreenDisplay.cpp
+index 8ab5463..631c3f3 100644
+--- a/Source/Core/VideoCommon/OnScreenDisplay.cpp
++++ b/Source/Core/VideoCommon/OnScreenDisplay.cpp
+@@ -152,6 +152,22 @@ void AddMessage(std::string message, u32 ms, u32 argb,
+   s_messages.emplace(MessageType::Typeless, Message(std::move(message), ms, argb, icon));
+ }
+ 
++namespace
++{
++std::atomic<void (*)()> s_overlay{nullptr};
++}
++
++void SetOverlay(void (*draw)())
++{
++  s_overlay = draw;
++}
++
++void DrawOverlay()
++{
++  if (void (*draw)() = s_overlay.load())
++    draw();
++}
++
+ void DrawMessages()
+ {
+   const bool draw_messages = Config::Get(Config::MAIN_OSD_MESSAGES);
+diff --git a/Source/Core/VideoCommon/OnScreenDisplay.h b/Source/Core/VideoCommon/OnScreenDisplay.h
+index 2819de5..0470f25 100644
+--- a/Source/Core/VideoCommon/OnScreenDisplay.h
++++ b/Source/Core/VideoCommon/OnScreenDisplay.h
+@@ -48,6 +48,11 @@ void AddTypedMessage(MessageType type, std::string message, u32 ms = Duration::S
+ 
+ // Draw the current messages on the screen. Only call once per frame.
+ void DrawMessages();
++
++// A front end's own overlay (gwgrecomp's netplay chat and player list), drawn
++// with ImGui after the messages each frame, on the video thread. Null: none.
++void SetOverlay(void (*draw)());
++void DrawOverlay();
+ void ClearMessages();
+ 
+ void SetObscuredPixelsLeft(int width);
+diff --git a/Source/Core/VideoCommon/OnScreenUI.cpp b/Source/Core/VideoCommon/OnScreenUI.cpp
+index 451109b..20fc9d5 100644
+--- a/Source/Core/VideoCommon/OnScreenUI.cpp
++++ b/Source/Core/VideoCommon/OnScreenUI.cpp
+@@ -421,6 +421,7 @@ void OnScreenUI::Finalize()
+   perf_metrics.DrawImGuiStats(m_backbuffer_scale);
+   DrawDebugText();
+   OSD::DrawMessages();
++  OSD::DrawOverlay();
+   DrawChallengesAndLeaderboards();
+   ImGui::Render();
+ 

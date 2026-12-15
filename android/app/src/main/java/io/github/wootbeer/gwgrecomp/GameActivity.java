@@ -1,6 +1,10 @@
 package io.github.wootbeer.gwgrecomp;
 
 import android.app.AlertDialog;
+import android.widget.Toast;
+import android.widget.EditText;
+import android.view.inputmethod.EditorInfo;
+import android.text.InputFilter;
 import android.content.Context;
 import android.hardware.input.InputManager;
 import android.os.Bundle;
@@ -189,6 +193,57 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
                 .show();
     }
 
+    // Online, Back offers the chat and the players' list as well (there's no T or F2 key).
+    private void showNetplayMenu() {
+        String[] items = {"Chat", "Show or hide the players", "Touch controls"};
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Online")
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) {
+                        showChat();
+                    } else if (which == 1) {
+                        TouchControlsView.nativeTogglePlayers();
+                    } else {
+                        showTouchSettings();
+                    }
+                })
+                .show();
+    }
+
+    // A line to send to the other players: shown over the game with theirs. Plain Latin letters,
+    // digits and punctuation only (the rest is left out), 255 characters at most.
+    private void showChat() {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("Say something (/help for commands)");
+        input.setFilters(new InputFilter[] {new InputFilter.LengthFilter(255)});
+        input.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        AlertDialog dialog = new AlertDialog.Builder(this,
+                android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Chat")
+                .setView(input)
+                .setPositiveButton("Send", (d, which) -> sendChat(input.getText().toString()))
+                .setNegativeButton("Cancel", null)
+                .create();
+        input.setOnEditorActionListener((view, action, event) -> {
+            if (action == EditorInfo.IME_ACTION_SEND) {
+                sendChat(input.getText().toString());
+                dialog.dismiss();
+                return true;
+            }
+            return false;
+        });
+        dialog.show();
+        input.requestFocus();
+    }
+
+    private void sendChat(String text) {
+        String problem = TouchControlsView.nativeSendChat(text);
+        if (problem != null && !problem.isEmpty()) {
+            Toast.makeText(this, problem, Toast.LENGTH_LONG).show();
+        }
+    }
+
     // In the game, Back opens the touch controls' settings instead of closing the app (SDL's
     // default), which on a phone is one press away in the middle of a game; the app closes from
     // the recent apps. In the launcher it goes to SDL: a page back there, or quit.
@@ -198,7 +253,11 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && !isGamepadEvent(event.getSource())
                 && touchControls != null && touchControls.isGameActive()) {
             if (event.getAction() == KeyEvent.ACTION_UP) {
-                showTouchSettings();
+                if (TouchControlsView.nativeNetplayActive()) {
+                    showNetplayMenu();
+                } else {
+                    showTouchSettings();
+                }
             }
             return true;
         }

@@ -1,0 +1,1926 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 00354fa..1e95066 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -496,6 +496,8 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         tools/netplay/session.cpp
+         tools/netplay/settings.cpp
+         tools/netplay/messages.cpp
++        tools/netplay/chat_overlay.cpp
++        tools/netplay/text.cpp
+         tools/netplay/http_get.cpp
+         tools/netplay/upnp.cpp
+         tools/frontend_config.cpp
+diff --git a/include/moderngekko/lockstep.hpp b/include/moderngekko/lockstep.hpp
+index f0d5a55..6fa6091 100644
+--- a/include/moderngekko/lockstep.hpp
++++ b/include/moderngekko/lockstep.hpp
+@@ -38,4 +38,14 @@ void SetBridge(Bridge bridge);
+ bool Active();
+ int LocalPort();
+ 
++// Every read, this PC's own included, as the game may take it: only the
++// answers and modes the game's own update gives, each value in its range
++// (the Wii SDK's WPADStatus with WPADCLStatus or WPADFSStatus), nothing in
++// the unused bytes. Every PC applies it to every read, so all agree.
++void Sanitize(PortRead &read);
++
++// While this PC's player types (netplay chat), the game gets nothing pressed
++// from them: the keys they type also drive the emulated controller.
++void SetLocalInputBlocked(bool blocked);
++
+ }  // namespace moderngekko::lockstep
+diff --git a/src/runtime/lockstep.cpp b/src/runtime/lockstep.cpp
+index e77c592..d458848 100644
+--- a/src/runtime/lockstep.cpp
++++ b/src/runtime/lockstep.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "Common/Hash.h"
+ 
++#include <algorithm>
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -249,6 +251,30 @@ void MaskHome(moderngekko::lockstep::PortRead &read) {
+     read.status[42] &= static_cast<u8>(~0x08);  // the Classic Controller's (0x0800)
+ }
+ 
++u16 GetBE16(const u8 *p) { return static_cast<u16>((p[0] << 8) | p[1]); }
++void PutBE16(u8 *p, u16 value) {
++  p[0] = static_cast<u8>(value >> 8);
++  p[1] = static_cast<u8>(value);
++}
++void ClampS16(u8 *p, int low, int high) {
++  const int value = static_cast<s16>(GetBE16(p));
++  PutBE16(p, static_cast<u16>(static_cast<s16>(std::clamp(value, low, high))));
++}
++
++std::atomic<bool> g_input_blocked{false};
++
++// Nothing pressed and the sticks let go (the pointer and tilt as they are).
++void LetGo(moderngekko::lockstep::PortRead &read) {
++  read.status[0] = read.status[1] = 0;
++  if (read.mode == 2) {
++    read.status[42] = read.status[43] = 0;
++    std::memset(read.status + 44, 0, 8);   // the sticks
++    read.status[52] = read.status[53] = 0;  // the triggers
++  } else if (read.mode == 1) {
++    read.status[48] = read.status[49] = 0;
++  }
++}
++
+ u64 StateHash(u32 objects) {
+   u64 hash = 0xCBF29CE484222325ull ^ ReadU32(kRandSeed);
+   if (const u8 *p = Pointer(objects, kObjectSize * kPorts))
+@@ -272,6 +298,9 @@ void NetUpdate(u32 objects) {
+   else if (mine.mode == 1)
+     std::memcpy(mine.status, Pointer(base + kNunchukCur, kNunchukSize), kNunchukSize);
+   MaskHome(mine);
++  if (g_input_blocked.load())
++    LetGo(mine);
++  moderngekko::lockstep::Sanitize(mine);
+ 
+   PortRead reads[kPorts];
+   g_bridge.exchange(mine, reads, g_entry_hash);
+@@ -284,6 +313,7 @@ void NetUpdate(u32 objects) {
+     if (!object)
+       continue;
+     PortRead read = reads[port];
++    moderngekko::lockstep::Sanitize(read);
+     MaskHome(read);
+     if (port >= g_bridge.players || read.probe == -1 || read.probe < -2) {
+       WriteU32(at + 4, 0);
+@@ -292,7 +322,7 @@ void NetUpdate(u32 objects) {
+       read = PortRead{};
+       read.probe = -1;
+     } else if (read.probe == 0) {
+-      WriteU32(at + 4, read.flag);
++      // (The word at +4 is the game's own, never a peer's.)
+       WriteU32(at + 8, read.mode);
+       if (read.mode == 2) {
+         std::memcpy(object + kClassicPrev, object + kClassicCur, kClassicSize);
+@@ -377,5 +407,49 @@ void SetBridge(Bridge bridge) {
+   runtime::lockstep::g_bridge = std::move(bridge);
+ }
+ bool Active() { return runtime::lockstep::g_net; }
++void SetLocalInputBlocked(bool blocked) { runtime::lockstep::g_input_blocked = blocked; }
++
++void Sanitize(PortRead &read) {
++  using runtime::lockstep::ClampS16;
++  if (read.probe != 0 && read.probe != -1 && read.probe != -2)
++    read.probe = -1;
++  if (read.type > 2)
++    read.type = 0;
++  // The mode the game's update sets from the device it found (1 Nunchuk,
++  // 2 Classic Controller, else none).
++  read.mode = read.probe == 0 && (read.type == 1 || read.type == 2) ? read.type : 0;
++  read.unused[0] = read.unused[1] = 0;
++  read.flag = 0;
++  const size_t size = read.mode == 2 ? 54 : read.mode == 1 ? 50 : 0;
++  std::memset(read.status + size, 0, sizeof(read.status) - size);
++  if (size == 0)
++    return;
++  u8 *s = read.status;
++  // WPADStatus: buttons, the tilt (10 bits), four pointer dots, the device
++  // and its error.
++  for (int i = 0; i < 3; i++)
++    ClampS16(s + 2 + 2 * i, -1024, 1023);
++  for (int dot = 0; dot < 4; dot++) {
++    u8 *d = s + 8 + 8 * dot;
++    ClampS16(d, 0, 1023);      // x
++    ClampS16(d + 2, 0, 1023);  // y
++    ClampS16(d + 4, 0, 255);   // size
++    d[6] &= 3;                 // which
++    d[7] = 0;
++  }
++  s[40] = static_cast<u8>(read.mode);  // the device: the extension it has
++  const int err = static_cast<s8>(s[41]);
++  s[41] = static_cast<u8>(static_cast<s8>(err <= 0 && err >= -7 ? err : 0));
++  if (read.mode == 2) {
++    // WPADCLStatus: buttons, two sticks, two triggers.
++    for (int i = 0; i < 4; i++)
++      ClampS16(s + 44 + 2 * i, -1024, 1023);
++  } else {
++    // WPADFSStatus: the Nunchuk's tilt and stick.
++    for (int i = 0; i < 3; i++)
++      ClampS16(s + 42 + 2 * i, -1024, 1023);
++  }
++}
++
+ int LocalPort() { return runtime::lockstep::g_net ? runtime::lockstep::g_bridge.local_port : 0; }
+ }  // namespace moderngekko::lockstep
+diff --git a/tools/netplay/chat_overlay.cpp b/tools/netplay/chat_overlay.cpp
+new file mode 100644
+index 0000000..8401f5b
+--- /dev/null
++++ b/tools/netplay/chat_overlay.cpp
+@@ -0,0 +1,332 @@
++// Netplay's overlay (chat_overlay.h), drawn with Dolphin's on-screen ImGui
++// after its messages, on the video thread; keys come from the platform's
++// window (DolphinNoGUI's PlatformInput) on its own thread. Everything shown
++// is text from messages.cpp and session.cpp, already plain ASCII, and is
++// drawn as text (never as a format string or a label).
++#include "chat_overlay.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <mutex>
++#include <string>
++
++#include <imgui.h>
++
++#include "DolphinNoGUI/Platform.h"
++#include "VideoCommon/OnScreenDisplay.h"
++#include "moderngekko/lockstep.hpp"
++
++#include "messages.h"
++#include "session.h"
++
++namespace {
++    using clock = std::chrono::steady_clock;
++
++    constexpr size_t kShownLines = 6;   // while not typing, the newest, for kLineTime
++    constexpr size_t kTypingLines = 10; // while typing
++    constexpr auto kLineTime = std::chrono::seconds(12);
++    constexpr auto kListAfterChange = std::chrono::seconds(6);
++    // The keys typed also drive the emulated controller (Dolphin reads the
++    // keyboard itself): the game gets nothing from this player while the
++    // chat is open, and for a moment after, so Enter or Escape let go first.
++    constexpr auto kInputBackAfter = std::chrono::milliseconds(400);
++
++    std::mutex mutex;
++    bool open = false;
++    bool swallow_text = false; // the T that opened it, still to come as text (Windows)
++    std::string draft;
++    std::string problem;       // why the last send didn't go
++    clock::time_point problem_at;
++    bool show_players = false;
++    std::atomic<bool> installed{ false };
++    std::atomic<bool> input_blocked{ false };
++    std::atomic<int64_t> closed_at{ 0 }; // clock ticks
++    // When the players last changed (someone left or was lost): the list
++    // shows itself for a while.
++    std::string last_states;
++    clock::time_point changed_at;
++
++    int64_t ticks(clock::time_point t) {
++        return t.time_since_epoch().count();
++    }
++
++    void close_chat_locked() {
++        open = false;
++        draft.clear();
++        swallow_text = false;
++        PlatformInput::SetTyping(false);
++        closed_at = ticks(clock::now());
++    }
++
++    void append_locked(const char* text) {
++        if (text == nullptr) {
++            return;
++        }
++        if (swallow_text) {
++            swallow_text = false;
++            if (text[0] == 't' || text[0] == 'T') {
++                return;
++            }
++        }
++        // Kept as ASCII as typed, so what's shown is what will be sent.
++        std::string add = mgnet::to_ascii(text);
++        for (char c : add) {
++            if (c >= 0x20 && c < 0x7F && draft.size() < mgnet::kChatMaxLength) {
++                draft.push_back(c);
++            }
++        }
++    }
++
++    bool on_key(PlatformInput::Key key, const char* text) {
++        if (!installed.load()) {
++            return false;
++        }
++        std::lock_guard lock{ mutex };
++        if (!open) {
++            if (key == PlatformInput::Key::Chat) {
++                open = true;
++                draft.clear();
++                problem.clear();
++                // On Windows the letter comes after as text; elsewhere with
++                // the key (and is dropped here).
++                swallow_text = text == nullptr;
++                PlatformInput::SetTyping(true);
++                input_blocked = true;
++                moderngekko::lockstep::SetLocalInputBlocked(true);
++                return true;
++            }
++            if (key == PlatformInput::Key::PlayerList) {
++                show_players = !show_players;
++                return true;
++            }
++            return false;
++        }
++        switch (key) {
++        case PlatformInput::Key::Enter: {
++            std::string typed = draft;
++            close_chat_locked();
++            if (!typed.empty()) {
++                problem = mgnet::chat_send(typed);
++                problem_at = clock::now();
++            }
++            return true;
++        }
++        case PlatformInput::Key::Escape:
++            if (!draft.empty()) {
++                draft.clear();
++            }
++            else {
++                close_chat_locked();
++            }
++            return true;
++        case PlatformInput::Key::Backspace:
++            if (!draft.empty()) {
++                draft.pop_back();
++            }
++            return true;
++        default:
++            append_locked(text);
++            return true;
++        }
++    }
++
++    void on_quit() {
++        mgnet::request_leave();
++    }
++
++    const char* state_text(const mgnet::StatusPlayer& player) {
++        using State = mgnet::StatusPlayer::State;
++        switch (player.state) {
++        case State::Waiting: return "waiting...";
++        case State::Left: return player.local ? "leaving" : "left";
++        case State::Lost: return "gone";
++        default: return player.local ? "you" : "playing";
++        }
++    }
++
++    ImVec4 state_color(const mgnet::StatusPlayer& player) {
++        using State = mgnet::StatusPlayer::State;
++        switch (player.state) {
++        case State::Waiting: return ImVec4(1.0f, 0.85f, 0.3f, 1.0f);
++        case State::Left:
++        case State::Lost: return ImVec4(0.6f, 0.6f, 0.6f, 1.0f);
++        default:
++            if (player.ping_ms > 150) {
++                return ImVec4(1.0f, 0.6f, 0.3f, 1.0f);
++            }
++            return ImVec4(0.6f, 1.0f, 0.6f, 1.0f);
++        }
++    }
++
++    constexpr ImGuiWindowFlags kPanel = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
++        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
++        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
++
++    void draw_players(const mgnet::Status& status, const ImVec2& display, float pad) {
++        ImGui::SetNextWindowPos(ImVec2(display.x - pad, pad), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
++        ImGui::SetNextWindowBgAlpha(0.55f);
++        if (ImGui::Begin("##netplay_players", nullptr, kPanel)) {
++            for (const mgnet::StatusPlayer& player : status.players) {
++                char ping[24] = "";
++                if (!player.local && player.ping_ms >= 0 && player.state == mgnet::StatusPlayer::State::Playing) {
++                    std::snprintf(ping, sizeof(ping), "  %d ms", player.ping_ms);
++                }
++                std::string line = std::to_string(player.port + 1) + ". " + player.name + (player.host ? " (host)" : "") +
++                    (mgnet::is_muted(player.port) ? " (muted)" : "") + "  " + state_text(player) + ping;
++                ImGui::TextColored(state_color(player), "%s", line.c_str());
++            }
++            char delay[48];
++            std::snprintf(delay, sizeof(delay), "Input delay %u frame%s", status.delay, status.delay == 1 ? "" : "s");
++            ImGui::TextDisabled("%s", delay);
++            if (status.desync) {
++                ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", "Out of step (desync)");
++            }
++        }
++        ImGui::End();
++    }
++
++    void draw_waiting(const mgnet::Status& status, const ImVec2& display) {
++        std::string who = mgnet::player_name(status.waiting_port);
++        char text[160];
++        if (status.drop_in_s >= 0) {
++            std::snprintf(text, sizeof(text), status.hosting ? "Waiting for %s... dropped in %d s" : "Waiting for %s... (%d s)",
++                who.c_str(), (int)(status.drop_in_s + 0.5));
++        }
++        else {
++            std::snprintf(text, sizeof(text), "Waiting for %s...", who.c_str());
++        }
++        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.35f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
++        ImGui::SetNextWindowBgAlpha(0.7f);
++        if (ImGui::Begin("##netplay_waiting", nullptr, kPanel)) {
++            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s", text);
++            if (status.hosting && status.waiting_port > 0) {
++                std::string hint = "T, then /kick " + std::to_string(status.waiting_port + 1) + ", plays on without them.";
++                ImGui::TextDisabled("%s", hint.c_str());
++            }
++        }
++        ImGui::End();
++    }
++
++    void draw() {
++        if (!installed.load()) {
++            return;
++        }
++        const ImVec2 display = ImGui::GetIO().DisplaySize;
++        if (display.x <= 0 || display.y <= 0) {
++            return;
++        }
++        const float pad = ImGui::GetFontSize() * 0.75f;
++        const mgnet::Status status = mgnet::status();
++        auto now = clock::now();
++
++        // Someone's state changed: the list shows itself for a while.
++        std::string states;
++        for (const mgnet::StatusPlayer& player : status.players) {
++            states += (char)('0' + (int)player.state);
++        }
++        bool list_now;
++        bool typing;
++        std::string draft_copy, problem_copy;
++        {
++            std::lock_guard lock{ mutex };
++            if (states != last_states) {
++                if (!last_states.empty()) {
++                    changed_at = now;
++                }
++                last_states = states;
++            }
++            list_now = show_players || open || status.waiting_port >= 0 || now - changed_at < kListAfterChange;
++            typing = open;
++            draft_copy = draft;
++            if (now - problem_at < std::chrono::seconds(6)) {
++                problem_copy = problem;
++            }
++        }
++        if (list_now && !status.players.empty()) {
++            draw_players(status, display, pad);
++        }
++        if (status.waiting_port >= 0) {
++            draw_waiting(status, display);
++        }
++
++        // The chat: its newest lines, more while typing.
++        std::vector<mgnet::ChatLine> lines = mgnet::chat_recent(typing ? kTypingLines : kShownLines);
++        if (!typing) {
++            std::erase_if(lines, [&](const mgnet::ChatLine& line) { return now - line.when > kLineTime; });
++        }
++        if (lines.empty() && !typing && problem_copy.empty()) {
++            return;
++        }
++        const float width = std::min(display.x * 0.45f, ImGui::GetFontSize() * 32.0f);
++        ImGui::SetNextWindowPos(ImVec2(pad, display.y - pad * 6.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
++        ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, display.y * 0.6f));
++        ImGui::SetNextWindowBgAlpha(typing ? 0.65f : 0.35f);
++        if (ImGui::Begin("##netplay_chat", nullptr, kPanel)) {
++            ImGui::PushTextWrapPos(0.0f);
++            for (const mgnet::ChatLine& line : lines) {
++                if (line.port < 0) {
++                    ImGui::TextColored(ImVec4(0.7f, 0.85f, 1.0f, 1.0f), "%s", line.text.c_str());
++                }
++                else {
++                    std::string text = line.who + ": " + line.text;
++                    ImGui::TextColored(ImVec4(0.75f, 1.0f, 0.75f, 1.0f), "%s", text.c_str());
++                }
++            }
++            if (!problem_copy.empty()) {
++                ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.4f, 1.0f), "%s", problem_copy.c_str());
++            }
++            if (typing) {
++                const bool caret = (std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() / 500) % 2 == 0;
++                std::string line = "Say: " + draft_copy + (caret ? "_" : " ");
++                ImGui::TextUnformatted(line.c_str());
++                ImGui::TextDisabled("%s", "Enter sends, Esc closes, /help for commands");
++            }
++            ImGui::PopTextWrapPos();
++        }
++        ImGui::End();
++    }
++}
++
++void mgnet::overlay_install() {
++    installed = true;
++    PlatformInput::SetNetplay(true);
++    PlatformInput::SetQuitHook(&on_quit);
++    PlatformInput::SetHook(&on_key);
++    OSD::SetOverlay(&draw);
++}
++
++void mgnet::overlay_uninstall() {
++    installed = false;
++    OSD::SetOverlay(nullptr);
++    PlatformInput::SetHook(nullptr);
++    PlatformInput::SetQuitHook(nullptr);
++    PlatformInput::SetNetplay(false);
++    PlatformInput::SetTyping(false);
++    moderngekko::lockstep::SetLocalInputBlocked(false);
++    std::lock_guard lock{ mutex };
++    open = false;
++    draft.clear();
++}
++
++void mgnet::overlay_toggle_players() {
++    std::lock_guard lock{ mutex };
++    show_players = !show_players;
++}
++
++void mgnet::overlay_tick() {
++    if (!input_blocked.load()) {
++        return;
++    }
++    bool still_open;
++    {
++        std::lock_guard lock{ mutex };
++        still_open = open;
++    }
++    if (!still_open && ticks(clock::now()) - closed_at.load() >=
++        std::chrono::duration_cast<clock::duration>(kInputBackAfter).count()) {
++        input_blocked = false;
++        moderngekko::lockstep::SetLocalInputBlocked(false);
++    }
++}
+diff --git a/tools/netplay/chat_overlay.h b/tools/netplay/chat_overlay.h
+new file mode 100644
+index 0000000..056b1ec
+--- /dev/null
++++ b/tools/netplay/chat_overlay.h
+@@ -0,0 +1,20 @@
++#ifndef MGNET_CHAT_OVERLAY_H
++#define MGNET_CHAT_OVERLAY_H
++
++// Netplay's overlay over the game (chat_overlay.cpp): the chat's latest
++// lines and a line to type in, the players and their connections, and who
++// the game is waiting for. T opens the chat (Enter sends, Escape closes),
++// F2 shows or hides the players. While the chat is open every key goes to it
++// and this PC's player presses nothing in the game.
++namespace mgnet {
++    // Before the game starts, once the session has begun; off again after.
++    void overlay_install();
++    void overlay_uninstall();
++    // Android's Back dialog: the players' list on or off.
++    void overlay_toggle_players();
++    // Each controller read sweep (the game's thread): lets the game have this
++    // player's input again a moment after the chat closes.
++    void overlay_tick();
++}
++
++#endif
+diff --git a/tools/netplay/messages.cpp b/tools/netplay/messages.cpp
+index 608f339..1d948ca 100644
+--- a/tools/netplay/messages.cpp
++++ b/tools/netplay/messages.cpp
+@@ -1,14 +1,19 @@
+ // Netplay's messages and chat (messages.h): Dolphin's on-screen messages.
+ #include "messages.h"
+ 
++#include <cstdint>
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <deque>
+ #include <mutex>
+ 
+ #include "VideoCommon/OnScreenDisplay.h"
++#include "chat_overlay.h"
+ #include "session.h"
+ 
+ namespace {
+     std::mutex chat_mutex;
+-    std::vector<std::string> lines;
+     constexpr size_t kKeep = 200;
+ }
+ 
+@@ -19,43 +24,134 @@ void mgnet::show_message(const std::string& text, int seconds) {
+ }
+ 
+ void mgnet::message_tick() {}
+-void mgnet::chat_tick() {}
++void mgnet::chat_tick() {
++    mgnet::overlay_tick();
++}
++
++namespace {
++    std::deque<mgnet::ChatLine> chat_store;
++    std::atomic<bool> muted_ports[4] = {};
++    std::deque<std::chrono::steady_clock::time_point> sent_times; // this PC's, for its limit
++    constexpr size_t kSendRate = 10;                              // in any kSendWindow
++    constexpr auto kSendWindow = std::chrono::seconds(30);
+ 
+-std::string mgnet::chat_sanitize(std::string_view text) {
+-    std::string out;
+-    for (char c : text) {
+-        if (c >= 0x20 && c < 0x7F && out.size() < kChatMaxLength) {
+-            out.push_back(c);
++    void store(int port, std::string who, std::string text) {
++        std::lock_guard lock{ chat_mutex };
++        chat_store.push_back({ port, std::move(who), std::move(text), std::chrono::steady_clock::now() });
++        if (chat_store.size() > kKeep) {
++            chat_store.pop_front();
+         }
+     }
+-    const size_t first = out.find_first_not_of(' ');
+-    if (first == std::string::npos) {
+-        return {};
++
++    // "2" or a name, to a port (-1 none).
++    int port_named(const std::string& what) {
++        if (what.size() == 1 && what[0] >= '1' && what[0] <= '4') {
++            return what[0] - '1';
++        }
++        for (int port = 0; port < 4; port++) {
++            std::string name = mgnet::player_name(port);
++            if (name.size() == what.size() && std::equal(name.begin(), name.end(), what.begin(), [](char x, char y) {
++                    return std::tolower((unsigned char)x) == std::tolower((unsigned char)y);
++                })) {
++                return port;
++            }
++        }
++        return -1;
+     }
+-    out.erase(0, first);
+-    out.erase(out.find_last_not_of(' ') + 1);
+-    return out;
+ }
+ 
+ void mgnet::chat_add_line(int port, std::string_view text) {
+-    const std::string clean = chat_sanitize(text);
++    if (port < 0 || port >= 4 || muted_ports[port].load()) {
++        return;
++    }
++    std::string clean = chat_sanitize(text);
+     if (clean.empty()) {
+         return;
+     }
+-    const std::string line = player_name(port) + ": " + clean;
+-    {
+-        std::lock_guard lock{ chat_mutex };
+-        lines.push_back(line);
+-        if (lines.size() > kKeep) {
+-            lines.erase(lines.begin());
+-        }
++    store(port, player_name(port), std::move(clean));
++}
++
++void mgnet::chat_note(const std::string& text) {
++    std::string clean = chat_sanitize(text);
++    if (!clean.empty()) {
++        store(-1, "", std::move(clean));
+     }
+-    OSD::AddMessage(line, OSD::Duration::VERY_LONG, OSD::Color::GREEN);
+ }
+ 
+ std::vector<std::string> mgnet::chat_lines() {
+     std::lock_guard lock{ chat_mutex };
+-    return lines;
++    std::vector<std::string> out;
++    for (const ChatLine& line : chat_store) {
++        out.push_back(line.port < 0 ? "* " + line.text : line.who + ": " + line.text);
++    }
++    return out;
++}
++
++std::vector<mgnet::ChatLine> mgnet::chat_recent(size_t count) {
++    std::lock_guard lock{ chat_mutex };
++    size_t from = chat_store.size() > count ? chat_store.size() - count : 0;
++    return std::vector<ChatLine>(chat_store.begin() + (std::ptrdiff_t)from, chat_store.end());
++}
++
++void mgnet::set_muted(int port, bool muted) {
++    if (port >= 0 && port < 4) {
++        muted_ports[port] = muted;
++    }
++}
++
++bool mgnet::is_muted(int port) {
++    return port >= 0 && port < 4 && muted_ports[port].load();
++}
++
++std::string mgnet::chat_send(std::string_view typed) {
++    std::string text = chat_sanitize(typed);
++    if (text.empty()) {
++        return typed.empty() ? "" : "Only Latin letters, digits and punctuation can be sent.";
++    }
++    // Commands: this PC's own, never sent.
++    if (text[0] == '/') {
++        const size_t space = text.find(' ');
++        std::string command = text.substr(1, space == std::string::npos ? std::string::npos : space - 1);
++        for (char& c : command) {
++            c = (char)std::tolower((unsigned char)c);
++        }
++        std::string what = space == std::string::npos ? "" : chat_sanitize(text.substr(space + 1));
++        const int port = port_named(what);
++        if (command == "mute" || command == "unmute") {
++            if (port < 0 || port == local_port()) {
++                return "Who? /" + command + " and a player's number or name.";
++            }
++            set_muted(port, command == "mute");
++            const std::string note = player_name(port) + (command == "mute" ? " is muted." : " is no longer muted.");
++            chat_note(note);
++            return "";
++        }
++        if (command == "kick") {
++            if (local_port() != 0) {
++                return "Only the host can remove a player.";
++            }
++            if (port <= 0 || !kick(port)) {
++                return "Who? /kick and a player's number or name.";
++            }
++            return "";
++        }
++        return "Commands: /mute 2, /unmute 2, /kick 2 (the host), with a player's number or name.";
++    }
++    static std::mutex send_mutex;
++    std::lock_guard send_lock{ send_mutex };
++    auto now = std::chrono::steady_clock::now();
++    while (!sent_times.empty() && now - sent_times.front() >= kSendWindow) {
++        sent_times.pop_front();
++    }
++    if (sent_times.size() >= kSendRate) {
++        return "Slow down: at most 10 messages in 30 seconds.";
++    }
++    if (!send_chat(text)) {
++        return "There's nobody to send it to.";
++    }
++    sent_times.push_back(now);
++    store(local_port(), player_name(local_port()), text);
++    return "";
+ }
+ 
+ void mgnet::present_while_waiting() {
+diff --git a/tools/netplay/messages.h b/tools/netplay/messages.h
+index a90446b..94060a2 100644
+--- a/tools/netplay/messages.h
++++ b/tools/netplay/messages.h
+@@ -1,6 +1,7 @@
+ #ifndef MGNET_MESSAGES_H
+ #define MGNET_MESSAGES_H
+ 
++#include <chrono>
+ #include <cstddef>
+ #include <string>
+ #include <string_view>
+@@ -21,8 +22,30 @@ namespace mgnet {
+     void chat_add_line(int port, std::string_view text);
+     // Printable ASCII only, at most kChatMaxLength, trimmed.
+     std::string chat_sanitize(std::string_view text);
+-    // The chat so far, "Name: text" each, oldest first (any thread).
++    // UTF-8 (or anything) as printable ASCII: accented Latin letters and
++    // Cyrillic as their plain letters, typographic quotes and dashes as
++    // ASCII ones; control characters, invalid bytes, direction marks and
++    // every other script dropped. Nothing that can be read wrong is kept.
++    std::string to_ascii(std::string_view text);
++    // The chat so far, "Name: text" each ("* note" for notes), oldest first
++    // (any thread).
+     std::vector<std::string> chat_lines();
++    // A note from the session itself (a player left, was muted...).
++    void chat_note(const std::string& text);
++    struct ChatLine {
++        int port;          // -1: a note
++        std::string who;   // the player's name when it came
++        std::string text;
++        std::chrono::steady_clock::time_point when;
++    };
++    std::vector<ChatLine> chat_recent(size_t count);
++    // This PC's player sends what they typed (any thread): cleaned, limited
++    // to 10 in 30 seconds, and shown here too; or one of the commands (/mute,
++    // /unmute, /kick). "" when done, else what went wrong, for the player.
++    std::string chat_send(std::string_view typed);
++    // Muted players' messages aren't shown on this PC.
++    void set_muted(int port, bool muted);
++    bool is_muted(int port);
+ }
+ 
+ #endif
+diff --git a/tools/netplay/session.cpp b/tools/netplay/session.cpp
+index d1f5eec..240f008 100644
+--- a/tools/netplay/session.cpp
++++ b/tools/netplay/session.cpp
+@@ -114,8 +114,12 @@ namespace {
+         ChatAck = 10, // a Chat came: its port and first
+         SaveWant = 11, // a joiner: the host's save from byte `first` on
+         SaveData = 12, // the host's answer: `count` bytes of it from `first`, in reads
++        Roster = 13,   // the host, in the lobby: who's in (in reads), to each joiner
+     };
+ 
++    // A Leave's `assigned` when the host removed that player.
++    constexpr uint32_t kKicked = 0x4B49434Bu; // "KICK"
++
+     struct Packet {
+         uint32_t magic;
+         uint32_t type;       // PacketType
+@@ -139,6 +143,7 @@ namespace {
+     struct Peer {
+         bool used = false;
+         uint64_t id = 0;      // the joiner's, in its Hello (one joiner may come from several addresses)
++        uint64_t token = 0;   // the host's for this joiner: in every packet to them, so nobody else can pass for the host
+         sockaddr_storage addr{};
+         socklen_t len = 0;
+         bool ready = false;   // the host: this joiner has accepted the settings
+@@ -162,6 +167,7 @@ namespace {
+     bool accepted = false;     // the joiner has accepted them (Ready sent)
+     bool typed_address = false; // the joiner typed the host's address (so it may be shown)
+     uint64_t joiner_id = 0;     // the joiner's, made up when it joins
++    uint64_t host_token = 0;    // the joiner: the host's token for it (its Welcome's)
+     bool alone = false;        // the joiner: the host is gone, so everyone is (playing on alone)
+     std::atomic<bool> holding_screen{ false }; // waiting for another player's input
+     uint32_t game_version = 0; // a hash of the version string
+@@ -178,6 +184,28 @@ namespace {
+     uint32_t dropped[kMaxPlayers] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+     uint32_t newest_read[kMaxPlayers] = {}; // the host: the latest sweep each port's reads came for, + 1
+ 
++    // The lobby's players as the host sends them (Roster), for a joiner's
++    // window and its chat's names.
++    struct RosterData {
++        char names[4][16];
++        uint8_t used[4];
++        uint8_t ready[4];
++        int16_t ping[4];
++    };
++    RosterData roster{};
++    std::chrono::steady_clock::time_point last_roster;
++    // The host: players it removed (by their id and address), kept out for
++    // the session; and when new players came, so a flood of Hellos can't
++    // fill the lobby.
++    std::set<uint64_t> banned_ids;
++    std::vector<sockaddr_storage> banned_addresses;
++    std::vector<std::chrono::steady_clock::time_point> newcomer_times;
++    bool kicked = false;           // the joiner: the host removed it
++    std::atomic<int> kick_request{ -1 };    // the host, in the game: a port to drop (from the overlay)
++    std::atomic<bool> leave_request{ false }; // this player quits (the window closed)
++    bool left_session = false;
++    int waiting_for = -1;          // the port this game waits for now (-1 none)
++
+     std::mutex round_trip_mutex;
+     constexpr size_t kRoundTrips = 24;
+ 
+@@ -239,6 +267,19 @@ namespace {
+     // chunk at a time after the Welcome.
+     constexpr uint32_t kSaveChunk = 1024;
+     constexpr uint32_t kMaxSave = 256 * 1024;
++    // Geometry Wars: Galaxies' save (gwgsave.dat) is always this size and
++    // starts with this word; anything else is no save the game makes and is
++    // never sent or used.
++    constexpr size_t kGameSaveSize = 5568;
++    constexpr uint32_t kGameSaveVersion = 7;
++
++    bool save_ok(const std::vector<uint8_t>& bytes) {
++        if (bytes.size() != kGameSaveSize) {
++            return false;
++        }
++        const uint32_t version = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) | ((uint32_t)bytes[2] << 8) | bytes[3];
++        return version == kGameSaveVersion;
++    }
+     std::vector<uint8_t> save_bytes;
+     std::vector<bool> save_chunks; // the joiner: which have come
+     bool save_done = false;
+@@ -353,6 +394,13 @@ namespace {
+     }
+ 
+     void send_to(const Packet& packet, const Peer& to) {
++        if (local == 0 && to.token != 0 && packet.sender != to.token) {
++            // The host to a joiner: with that joiner's token (see Peer).
++            Packet stamped = packet;
++            stamped.sender = to.token;
++            sendto(sock, reinterpret_cast<const char*>(&stamped), sizeof(stamped), 0, reinterpret_cast<const sockaddr*>(&to.addr), to.len);
++            return;
++        }
+         sendto(sock, reinterpret_cast<const char*>(&packet), sizeof(packet), 0, reinterpret_cast<const sockaddr*>(&to.addr), to.len);
+     }
+ 
+@@ -375,12 +423,57 @@ namespace {
+         return peer.ready;
+     }
+ 
++    // Names as players see them: none empty ("Player N"), none the same as
++    // another's (a number added), so nobody can pass for someone else.
++    void make_unique(std::string names[kMaxPlayers], int count) {
++        auto same = [](const std::string& a, const std::string& b) {
++            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
++                return std::tolower((unsigned char)x) == std::tolower((unsigned char)y);
++            });
++        };
++        auto taken = [&](const std::string& name, int port) {
++            for (int other = 0; other < port; other++) {
++                if (same(name, names[other])) {
++                    return true;
++                }
++            }
++            return false;
++        };
++        for (int port = 0; port < count; port++) {
++            std::string& name = names[port];
++            const std::string fallback = "Player" + std::to_string(port + 1);
++            // "Player N" is only ever port N's.
++            if (name.empty() || (name.size() >= 6 && same(name.substr(0, 6), "Player"))) {
++                name = fallback;
++            }
++            if (taken(name, port)) {
++                name = name.substr(0, kNameLength - 1) + std::to_string(port + 1);
++                if (taken(name, port)) {
++                    name = fallback;
++                }
++            }
++        }
++    }
++
++    // The host's lobby: each port's name as shown (the joiners' Hello names).
++    void lobby_names(std::string names[kMaxPlayers]) {
++        names[0] = own_nickname;
++        for (int port = 1; port < kMaxPlayers; port++) {
++            names[port] = peers[port].used ? peers[port].nickname : "";
++        }
++        make_unique(names, kMaxPlayers);
++    }
++
+     // The host, at the start: each port's nickname, for the Start.
+     void set_port_names() {
+         port_names[0] = own_nickname;
+         for (int port = 1; port < kMaxPlayers; port++) {
+             port_names[port] = port < player_count ? peers[port].nickname : "";
+         }
++        make_unique(port_names, player_count);
++        for (int port = player_count; port < kMaxPlayers; port++) {
++            port_names[port].clear();
++        }
+     }
+ 
+     // In a Start (in reads): each port's nickname.
+@@ -449,12 +542,18 @@ namespace {
+         return reinterpret_cast<char*>(packet.reads);
+     }
+ 
++    // The ports a message can go to: the session's, or in the lobby every
++    // one a player may be on.
++    int chat_ports() {
++        return enabled ? player_count : kMaxPlayers;
++    }
++
+     // The messages on their way, sent again until they're answered.
+     void send_chats() {
+         std::lock_guard lock{ chat_mutex };
+         for (const ChatPending& pending : chat_pending) {
+             chat_seen.insert({ local, pending.id });
+-            for (int to = 0; to < player_count; to++) {
++            for (int to = 0; to < chat_ports(); to++) {
+                 if (to != local && (local == 0 || to == 0) && peers[to].used && !peers[to].lost) {
+                     chat_out.push_back(ChatOut{ to, local, pending.id, pending.text });
+                 }
+@@ -489,6 +588,12 @@ namespace {
+         if (from < 0 || from >= kMaxPlayers || packet.count > mgnet::kChatMaxLength || (local == 0 && from != peer_port)) {
+             return; // the host takes a joiner's own only
+         }
++        if (local != 0 && !welcomed) {
++            return; // nothing from a host before it has let this player in
++        }
++        if (from >= chat_ports()) {
++            return; // nobody plays on that port
++        }
+         Packet ack = make_packet(ChatAck);
+         ack.port = (uint32_t)from;
+         ack.first = packet.first;
+@@ -513,8 +618,8 @@ namespace {
+             }
+             chat_seen.insert({ from, packet.first });
+             if (local == 0) {
+-                for (int to = 1; to < player_count; to++) {
+-                    if (to != from && peers[to].used && !peers[to].lost) {
++                for (int to = 1; to < chat_ports(); to++) {
++                    if (to != from && peers[to].used && !peers[to].lost && chat_out.size() < 256) {
+                         chat_out.push_back(ChatOut{ to, from, packet.first, text });
+                     }
+                 }
+@@ -599,7 +704,8 @@ namespace {
+             return;
+         }
+         if (const char* n = std::getenv("GWG_NICKNAME"); n != nullptr) {
+-            own_nickname = clean_nickname(n, std::strlen(n));
++            const std::string ascii = mgnet::to_ascii(n);
++            own_nickname = clean_nickname(ascii.c_str(), ascii.size());
+         }
+         if (const char* d = std::getenv("GWG_NETDELAY"); d != nullptr && d[0] != '\0') {
+             delay = (uint32_t)std::max(1, std::atoi(d));
+@@ -681,8 +787,11 @@ namespace {
+         return settings;
+     }
+ 
+-    void send_control(PacketType type, const sockaddr_storage* to, socklen_t to_len, uint32_t assigned = 0) {
++    void send_control(PacketType type, const sockaddr_storage* to, socklen_t to_len, uint32_t assigned = 0, uint64_t token = 0) {
+         Packet packet = make_packet(type);
++        if (local == 0) {
++            packet.sender = token;
++        }
+         packet.assigned = assigned;
+         if (type == Welcome) {
+             packet.settings = session_settings();
+@@ -709,7 +818,7 @@ namespace {
+     }
+ 
+     void send_control(PacketType type, const Peer& to, uint32_t assigned = 0) {
+-        send_control(type, &to.addr, to.len, assigned);
++        send_control(type, &to.addr, to.len, assigned, local == 0 ? to.token : 0);
+     }
+ 
+     int64_t now_us() {
+@@ -1044,8 +1153,9 @@ namespace {
+         peer.left = quit;
+         dropped[port] = std::max(newest_read[port], sweep);
+         net_log("player %d %s: no input for them from read sweep %u", port + 1, quit ? "left the game" : "was lost", dropped[port]);
+-        mgnet::show_message("Player " + std::to_string(port + 1) + (quit ? " left the game." : " lost the connection.") +
++        mgnet::show_message(mgnet::player_name(port) + (quit ? " left the game." : " lost the connection.") +
+             "\nThe others play on.", 10);
++        mgnet::chat_note(mgnet::player_name(port) + (quit ? " left the game." : " lost the connection."));
+     }
+ 
+     // The joiner: the host is gone, so this game goes on alone.
+@@ -1057,6 +1167,7 @@ namespace {
+         peers[0].lost = true;
+         peers[0].left = quit;
+         net_log("the host %s: playing on alone", quit ? "left the game" : "was lost");
++        mgnet::chat_note(quit ? "The host left the game." : "Lost the connection to the host.");
+         mgnet::show_message(std::string(quit ? "The host left the game." : "Lost the connection to the host.") +
+             "\nYou're playing on without them.", 10);
+     }
+@@ -1082,17 +1193,7 @@ namespace {
+     // A Wii controller read (moderngekko/lockstep.hpp): only answers and
+     // modes the game's own update can give.
+     PortRead sane_read(PortRead read) {
+-        if (read.probe != 0 && read.probe != -1 && read.probe != -2) {
+-            read.probe = -1;
+-        }
+-        if (read.type > 2) {
+-            read.type = 0;
+-        }
+-        if (read.mode > 2) {
+-            read.mode = 0;
+-        }
+-        read.unused[0] = read.unused[1] = 0;
+-        read.status[54] = read.status[55] = 0;
++        moderngekko::lockstep::Sanitize(read);
+         return read;
+     }
+ 
+@@ -1134,15 +1235,51 @@ namespace {
+         }
+         if (packet.type == Hello) {
+             if (port < 0) {
++                // Removed by the host: kept out (by id, and by address in case
++                // it comes back as someone new).
++                if (banned_ids.count(packet.sender) != 0 ||
++                    std::any_of(banned_addresses.begin(), banned_addresses.end(), [&](const sockaddr_storage& a) {
++                        return a.ss_family == AF_INET && from.ss_family == AF_INET &&
++                            reinterpret_cast<const sockaddr_in&>(a).sin_addr.s_addr ==
++                                reinterpret_cast<const sockaddr_in&>(from).sin_addr.s_addr;
++                    })) {
++                    return;
++                }
++                // One player per address: the same address with a new id is
++                // that player again (their game restarted), in their old place,
++                // once the old one has gone quiet (anyone can send from an
++                // address, but only that player knows its id).
++                const auto quiet = std::chrono::steady_clock::now() - std::chrono::seconds(3);
++                for (int p = 1; p < kMaxPlayers && port < 0; p++) {
++                    if (peers[p].used && same_address(peers[p].addr, from) && lobby == mgnet::Lobby::Waiting) {
++                        if (peers[p].last_heard > quiet) {
++                            return;
++                        }
++                        port = p;
++                        peers[p].id = packet.sender;
++                        peers[p].token = new_joiner_id();
++                        peers[p].ready = false;
++                    }
++                }
++            }
++            if (port < 0) {
++                // At most six newcomers in any ten seconds.
++                auto now = std::chrono::steady_clock::now();
++                std::erase_if(newcomer_times, [&](auto t) { return now - t > std::chrono::seconds(10); });
++                if (newcomer_times.size() >= 6) {
++                    return;
++                }
+                 port = free_port();
+                 if (port == 0) {
+                     send_control(Welcome, &from, from_len, 0); // full, or started
+                     return;
+                 }
++                newcomer_times.push_back(now);
+                 Peer& peer = peers[port];
+                 peer = Peer{};
+                 peer.used = true;
+                 peer.id = packet.sender;
++                peer.token = new_joiner_id();
+                 std::memcpy(&peer.addr, &from, from_len);
+                 peer.len = from_len;
+                 peer.nickname = clean_nickname(reinterpret_cast<const char*>(packet.reads), 16);
+@@ -1242,6 +1379,14 @@ namespace {
+         if (!from_host || (packet.port == (uint32_t)local && packet.type == Input)) {
+             return;
+         }
++        // Only the host knows this player's token (its Welcome's): anything
++        // else from its address is someone passing for it.
++        if (welcomed && packet.sender != host_token) {
++            return;
++        }
++        if (!welcomed && packet.type != Welcome) {
++            return;
++        }
+         host.last_heard = std::chrono::steady_clock::now();
+         switch (packet.type) {
+         case Welcome:
+@@ -1256,6 +1401,15 @@ namespace {
+                 return;
+             }
+             if (!welcomed) {
++                if (packet.settings.save_size != 0 && packet.settings.save_size != kGameSaveSize) {
++                    lobby = mgnet::Lobby::Failed;
++                    lobby_error = "The host's save isn't one this game makes, so it wasn't taken. Ask the host to check it.";
++                    return;
++                }
++                if (packet.sender == 0) {
++                    return; // a host always gives a token
++                }
++                host_token = packet.sender;
+                 local = (int)packet.assigned;
+                 welcome_settings = mgnet::sane_settings(packet.settings);
+                 welcome_delay = packet.first;
+@@ -1279,6 +1433,11 @@ namespace {
+                         lobby = mgnet::Lobby::Failed;
+                         lobby_error = "The host's save didn't arrive whole. Join again.";
+                     }
++                    else if (!save_ok(save_bytes)) {
++                        lobby = mgnet::Lobby::Failed;
++                        lobby_error = "The host's save isn't one this game makes, so it wasn't used. Ask the host to check it.";
++                        save_bytes.clear();
++                    }
+                     else if (lobby == mgnet::Lobby::Waiting) {
+                         net_log("the host's save came (%u bytes)", (unsigned)save_bytes.size());
+                         lobby = mgnet::Lobby::Found;
+@@ -1308,12 +1467,33 @@ namespace {
+             }
+             return;
+         case Leave:
++            if (packet.assigned == kKicked) {
++                kicked = true;
++            }
+             if (enabled) {
++                if (kicked) {
++                    mgnet::show_message("The host removed you from the game.\nYou're playing on without them.", 10);
++                }
+                 lose_host(true);
+             }
+             else {
+                 lobby = mgnet::Lobby::Failed;
+-                lobby_error = accepted ? "The host started without you, or stopped hosting." : "The host stopped hosting.";
++                lobby_error = kicked ? "The host removed you from the game."
++                    : accepted ? "The host started without you, or stopped hosting." : "The host stopped hosting.";
++            }
++            return;
++        case Roster:
++            if (welcomed && !enabled) {
++                RosterData got;
++                std::memcpy(&got, packet.reads, sizeof(got));
++                for (int port = 0; port < kMaxPlayers; port++) {
++                    std::string name = clean_nickname(got.names[port], 16);
++                    put_name(got.names[port], name);
++                    got.used[port] = got.used[port] != 0 ? 1 : 0;
++                    got.ready[port] = got.ready[port] != 0 ? 1 : 0;
++                    got.ping[port] = (int16_t)std::clamp<int>(got.ping[port], -1, 9999);
++                }
++                roster = got;
+             }
+             return;
+         case Ping:
+@@ -1343,7 +1523,8 @@ namespace {
+                     dropped[port] = packet.dropped[port];
+                     peers[port].lost = true;
+                     net_log("the host: player %d is gone, no input for them from read sweep %u", port + 1, dropped[port]);
+-                    mgnet::show_message("Player " + std::to_string(port + 1) + " is gone.\nThe others play on.", 10);
++                    mgnet::show_message(mgnet::player_name(port) + " is gone.\nThe others play on.", 10);
++                    mgnet::chat_note(mgnet::player_name(port) + " is gone.");
+                 }
+             }
+             return;
+@@ -1485,6 +1666,54 @@ namespace {
+     }
+ }
+ 
++namespace {
++    std::mutex status_mutex;
++    mgnet::Status published;
++
++    // The game's thread: the players and the wait as they are now, for the
++    // overlay (drawn on the video thread).
++    void publish_status(int waiting_port, double waited_s, double limit_s) {
++        mgnet::Status status;
++        for (const mgnet::Player& player : mgnet::players()) {
++            mgnet::StatusPlayer entry;
++            entry.port = player.port;
++            entry.name = player.name;
++            entry.local = player.local;
++            entry.host = player.host;
++            entry.ping_ms = player.ping_ms;
++            const bool gone = dropped[player.port] != UINT32_MAX || (local != 0 && alone && player.port != local);
++            if (player.local) {
++                entry.state = left_session ? mgnet::StatusPlayer::State::Left : mgnet::StatusPlayer::State::Playing;
++            }
++            else if (gone) {
++                const Peer& peer = peers[player.port];
++                entry.state = peer.left ? mgnet::StatusPlayer::State::Left : mgnet::StatusPlayer::State::Lost;
++            }
++            else if (player.port == waiting_port) {
++                entry.state = mgnet::StatusPlayer::State::Waiting;
++            }
++            else {
++                entry.state = mgnet::StatusPlayer::State::Playing;
++            }
++            status.players.push_back(entry);
++        }
++        status.waiting_port = waiting_port;
++        status.waited_s = waited_s;
++        status.drop_in_s = waiting_port >= 0 ? std::max(0.0, limit_s - waited_s) : -1.0;
++        status.desync = reported_desync;
++        status.delay = delay;
++        status.hosting = local == 0;
++        status.alone = local != 0 && alone;
++        std::lock_guard lock{ status_mutex };
++        published = std::move(status);
++    }
++}
++
++mgnet::Status mgnet::status() {
++    std::lock_guard lock{ status_mutex };
++    return published;
++}
++
+ void mgnet::start(const char* version) {
+     for (const char* c = version; *c != '\0'; c++) {
+         game_version = (game_version ^ (uint8_t)*c) * 16777619u;
+@@ -1535,6 +1764,8 @@ bool mgnet::host(uint16_t port, std::string& error) {
+     cancel();
+     checked = true; // GWG_NETPLAY no longer counts
+     local = 0;
++    banned_ids.clear();
++    banned_addresses.clear();
+     if (!open_socket("host", "", std::to_string(port))) {
+         error = "Can't use UDP port " + std::to_string(port) + " (is another program on it?).";
+         return false;
+@@ -1554,6 +1785,7 @@ bool mgnet::join(const std::string& address, uint16_t port, std::string& error)
+     cancel();
+     checked = true;
+     local = 1;
++    kicked = false;
+     if (!open_socket("join", address, std::to_string(port))) {
+         error = "Can't find " + address + ".";
+         return false;
+@@ -1576,6 +1808,7 @@ bool mgnet::join_by_code(const std::string& text, std::string& error) {
+     cancel();
+     checked = true;
+     local = 1;
++    kicked = false;
+     if (matchmaker().empty()) {
+         error = "Join codes aren't set up in this build: join by the host's address.";
+         return false;
+@@ -1765,6 +1998,7 @@ namespace {
+             }
+             if (now - peer.last_heard > std::chrono::seconds(10)) {
+                 net_log("player %d stopped answering", port + 1);
++                mgnet::chat_note(peer.nickname.empty() ? "A player stopped answering." : peer.nickname + " stopped answering.");
+                 peer = Peer{};
+                 continue;
+             }
+@@ -1772,6 +2006,30 @@ namespace {
+                 send_ping(peer);
+             }
+         }
++        // Who's in, to each joiner, twice a second.
++        if (now - last_roster >= std::chrono::milliseconds(500)) {
++            static_assert(sizeof(Packet::reads) >= sizeof(RosterData));
++            RosterData data{};
++            std::string names[kMaxPlayers];
++            lobby_names(names);
++            for (int port = 0; port < kMaxPlayers; port++) {
++                const bool here = port == 0 || peers[port].used;
++                put_name(data.names[port], here ? names[port] : "");
++                data.used[port] = here ? 1 : 0;
++                data.ready[port] = port == 0 || (here && peer_ready(peers[port])) ? 1 : 0;
++                std::vector<int64_t> trips = port == 0 ? std::vector<int64_t>{} : sorted_round_trips(peers[port]);
++                data.ping[port] = (int16_t)(trips.empty() ? -1 : std::min<int64_t>(9999, (trips[trips.size() / 2] + 500) / 1000));
++            }
++            for (int port = 1; port < kMaxPlayers; port++) {
++                if (peers[port].used) {
++                    Packet packet = make_packet(Roster);
++                    packet.assigned = (uint32_t)port;
++                    std::memcpy(packet.reads, &data, sizeof(data));
++                    send_to(packet, peers[port]);
++                }
++            }
++            last_roster = now;
++        }
+     }
+ 
+     // The joiner: Hello until welcomed, pings, Ready until Start.
+@@ -1836,6 +2094,9 @@ mgnet::Lobby mgnet::poll_lobby() {
+         return lobby;
+     }
+     receive_packets();
++    if (local == 0 || welcomed) {
++        send_chats(); // the lobby's chat
++    }
+     auto now = std::chrono::steady_clock::now();
+     if (local == 0) {
+         poll_host_lobby(now);
+@@ -1849,16 +2110,56 @@ mgnet::Lobby mgnet::poll_lobby() {
+ std::vector<mgnet::LobbyPlayer> mgnet::lobby_players() {
+     std::vector<LobbyPlayer> list;
+     if (local != 0) {
++        // The host's Roster: everyone, this player too.
++        for (int port = 0; port < kMaxPlayers; port++) {
++            if (roster.used[port] != 0) {
++                list.push_back({ port, roster.ready[port] != 0, player_name(port), port == local, roster.ping[port] });
++            }
++        }
+         return list;
+     }
++    std::string names[kMaxPlayers];
++    lobby_names(names);
+     for (int port = 1; port < kMaxPlayers; port++) {
+         if (peers[port].used) {
+-            list.push_back({ port, peer_ready(peers[port]), peers[port].nickname });
++            std::vector<int64_t> trips = sorted_round_trips(peers[port]);
++            int ping = trips.empty() ? -1 : (int)((trips[trips.size() / 2] + 500) / 1000);
++            list.push_back({ port, peer_ready(peers[port]), names[port], false, ping });
+         }
+     }
+     return list;
+ }
+ 
++bool mgnet::kick(int port) {
++    if (local != 0 || port < 1 || port >= kMaxPlayers || !peers[port].used) {
++        return false;
++    }
++    if (enabled) {
++        kick_request = port; // the game's thread drops them (exchange)
++        return true;
++    }
++    Peer& peer = peers[port];
++    for (int i = 0; i < 3; i++) {
++        Packet packet = make_packet(Leave);
++        packet.assigned = kKicked;
++        send_to(packet, peer);
++    }
++    banned_ids.insert(peer.id);
++    banned_addresses.push_back(peer.addr);
++    net_log("removed player %d", port + 1);
++    mgnet::chat_note((peer.nickname.empty() ? std::string("A player") : peer.nickname) + " was removed by the host.");
++    peer = Peer{};
++    return true;
++}
++
++bool mgnet::was_kicked() {
++    return kicked;
++}
++
++void mgnet::request_leave() {
++    leave_request = true;
++}
++
+ bool mgnet::host_start() {
+     if (local != 0 || lobby != Lobby::Waiting) {
+         return false;
+@@ -1935,6 +2236,7 @@ void mgnet::cancel() {
+     lobby = Lobby::Idle;
+     lobby_error.clear();
+     welcomed = accepted = reported_version = typed_address = false;
++    host_token = 0;
+     if (local != 0) {
+         save_bytes.clear();
+         save_chunks.clear();
+@@ -1942,6 +2244,8 @@ void mgnet::cancel() {
+     }
+     welcome_delay = 0;
+     version_note.clear();
++    roster = RosterData{};
++    newcomer_times.clear();
+     {
+         std::lock_guard lock{ round_trip_mutex };
+         for (Peer& peer : peers) {
+@@ -2000,7 +2304,8 @@ std::string mgnet::lan_address() {
+ }
+ 
+ void mgnet::set_host_save(std::vector<uint8_t> bytes) {
+-    if (bytes.size() > kMaxSave) {
++    if (!bytes.empty() && !save_ok(bytes)) {
++        net_log("this PC's save isn't one the game makes (%u bytes): the session starts without one", (unsigned)bytes.size());
+         bytes.clear();
+     }
+     save_bytes = std::move(bytes);
+@@ -2012,14 +2317,26 @@ const std::vector<uint8_t>& mgnet::session_save() {
+ }
+ 
+ void mgnet::set_nickname(const std::string& name) {
+-    own_nickname = clean_nickname(name.c_str(), name.size());
++    const std::string ascii = mgnet::to_ascii(name);
++    own_nickname = clean_nickname(ascii.c_str(), ascii.size());
+ }
+ 
+ std::string mgnet::player_name(int port) {
+-    if (port >= 0 && port < kMaxPlayers && !port_names[port].empty()) {
++    if (port < 0 || port >= kMaxPlayers) {
++        return "Someone";
++    }
++    if (enabled && !port_names[port].empty()) {
+         return port_names[port];
+     }
+-    return "Player " + std::to_string(port + 1);
++    if (!enabled && local == 0) {
++        std::string names[kMaxPlayers];
++        lobby_names(names);
++        return names[port];
++    }
++    if (!enabled && roster.used[port] != 0 && roster.names[port][0] != '\0') {
++        return clean_nickname(roster.names[port], 16);
++    }
++    return "Player" + std::to_string(port + 1);
+ }
+ 
+ std::vector<mgnet::Player> mgnet::players() {
+@@ -2119,7 +2436,11 @@ bool mgnet::active() {
+ // From the UI's thread: queued, and sent from the game's (send_chats), which
+ // owns the players' state.
+ bool mgnet::send_chat(const std::string& text) {
+-    if (!enabled || (local != 0 && alone)) {
++    const bool in_lobby = !enabled && (lobby == Lobby::Waiting || lobby == Lobby::Found) && (local == 0 || welcomed);
++    if ((!enabled && !in_lobby) || (local != 0 && alone) || left_session) {
++        return false;
++    }
++    if (local == 0 && !std::any_of(peers + 1, peers + kMaxPlayers, [](const Peer& p) { return p.used && !p.lost; })) {
+         return false;
+     }
+     std::lock_guard lock{ chat_mutex };
+@@ -2139,8 +2460,40 @@ int mgnet::local_port() {
+ }
+ 
+ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state_hash) {
++    // The host removes a player (the overlay's /kick): dropped like one who
++    // lost the connection (from here, or while waiting for them), told so,
++    // and kept out.
++    auto take_kick = [&]() {
++        int port = kick_request.exchange(-1);
++        if (port > 0 && port < player_count && local == 0 && dropped[port] == UINT32_MAX) {
++            Packet packet = make_packet(Leave);
++            packet.assigned = kKicked;
++            for (int i = 0; i < 3; i++) {
++                send_to(packet, peers[port]);
++            }
++            banned_ids.insert(peers[port].id);
++            drop_port(port, false);
++            mgnet::chat_note(mgnet::player_name(port) + " was removed by the host.");
++            return true;
++        }
++        return false;
++    };
++    take_kick();
++    // This player quits: the others are told now (the game may take a while
++    // to close), and this game stops waiting for anyone.
++    if (leave_request.load() && !left_session) {
++        left_session = true;
++        for (int i = 0; i < 3; i++) {
++            for (int port = 0; port < kMaxPlayers; port++) {
++                if (peers[port].used && port != local && !peers[port].lost) {
++                    send_control(Leave, peers[port]);
++                }
++            }
++        }
++        net_log("leaving the session");
++    }
+     // Our read now goes with the sweep `delay` on; the first sweeps take none.
+-    local_reads[sweep + delay] = local_read;
++    local_reads[sweep + delay] = sane_read(local_read);
+ 
+     // A hash of the game every so often, taken here (the same point in all).
+     if (sweep % kHashEvery == 0) {
+@@ -2160,7 +2513,7 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+ 
+     // The ports this sweep waits for: everyone else's not yet gone.
+     auto waits_for = [&](int port) {
+-        return port != local && !(local != 0 && alone) && dropped[port] > sweep;
++        return port != local && !left_session && !(local != 0 && alone) && dropped[port] > sweep;
+     };
+     auto have_all = [&]() {
+         if (sweep < delay) {
+@@ -2207,6 +2560,10 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+                 send_ping(peers[port]);
+             }
+         }
++        if (take_kick()) {
++            started = now;
++            continue;
++        }
+         if (have_all()) {
+             break;
+         }
+@@ -2220,6 +2577,12 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+         // (A joiner's game that hasn't been heard from yet may still be
+         // starting up: three times as long for them.)
+         auto limit = local == 0 && missing > 0 && !peers[missing].started ? 3 * kTimeout : kTimeout;
++        static auto last_status = started;
++        if (now - started > std::chrono::milliseconds(500) && now - last_status >= std::chrono::milliseconds(250)) {
++            publish_status(missing, std::chrono::duration<double>(now - started).count(),
++                std::chrono::duration<double>(limit).count());
++            last_status = now;
++        }
+         if (now - started > limit && !(local == 0 && lobby == Lobby::Waiting)) {
+             if (local == 0) {
+                 // The host gives up on them: everyone plays on without.
+@@ -2258,6 +2621,10 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+         mgnet::show_message("", 0);
+         waiting_shown = false;
+         holding_screen = false;
++        publish_status(-1, 0, 0);
++    }
++    else if (sweep % 30 == 0) {
++        publish_status(-1, 0, 0);
+     }
+     mgnet::message_tick();
+     mgnet::chat_tick();
+diff --git a/tools/netplay/session.h b/tools/netplay/session.h
+index 340f769..38b277a 100644
+--- a/tools/netplay/session.h
++++ b/tools/netplay/session.h
+@@ -66,9 +66,18 @@ namespace mgnet {
+         int port;
+         bool ready;
+         std::string name;
++        bool local = false; // this player (a joiner's own line)
++        int ping_ms = -1;   // to the host
+     };
+     std::vector<LobbyPlayer> lobby_players();
+     bool host_start();
++    // The host: removes a player (in the lobby, or dropped in the game) and
++    // keeps them out for this session. False if there's nobody there.
++    bool kick(int port);
++    // The joiner: the host removed it.
++    bool was_kicked();
++    // This player is quitting (any thread): the others are told at once.
++    void request_leave();
+     std::string lobby_error_text();
+     std::string version_note_text();
+     std::string host_settings_text();
+@@ -96,6 +105,28 @@ namespace mgnet {
+     void set_nickname(const std::string& name);
+     std::string player_name(int port);
+     std::vector<Player> players();
++    // The players as the overlay shows them (any thread): published by the
++    // game's thread a few times a second, and while it waits for someone.
++    struct StatusPlayer {
++        enum class State { Playing, Waiting, Left, Lost };
++        int port = 0;
++        std::string name;
++        bool local = false;
++        bool host = false;
++        int ping_ms = -1;
++        State state = State::Playing;
++    };
++    struct Status {
++        std::vector<StatusPlayer> players;
++        int waiting_port = -1;  // the game is waiting for them
++        double waited_s = 0;
++        double drop_in_s = -1;  // until they're dropped (the host) or the host is given up on
++        bool desync = false;
++        uint32_t delay = 0;
++        bool hosting = false;
++        bool alone = false;     // a joiner whose host is gone
++    };
++    Status status();
+     // The session's players (ports 0 to this - 1 have a controller).
+     int players_playing();
+     uint32_t input_delay();
+diff --git a/tools/netplay/text.cpp b/tools/netplay/text.cpp
+new file mode 100644
+index 0000000..ceb29ec
+--- /dev/null
++++ b/tools/netplay/text.cpp
+@@ -0,0 +1,129 @@
++// Text from other players, and typed here, as plain ASCII (messages.h).
++#include "messages.h"
++
++#include <cstdint>
++#include <string>
++
++namespace {
++    // U+00C0 to U+00FF, then U+0100 to U+017F: each as ASCII ("" dropped).
++    const char* const kLatin1[64] = {
++        "A", "A", "A", "A", "A", "A", "AE", "C", "E", "E", "E", "E", "I", "I", "I", "I",
++        "D", "N", "O", "O", "O", "O", "O", "x", "O", "U", "U", "U", "U", "Y", "Th", "ss",
++        "a", "a", "a", "a", "a", "a", "ae", "c", "e", "e", "e", "e", "i", "i", "i", "i",
++        "d", "n", "o", "o", "o", "o", "o", "/", "o", "u", "u", "u", "u", "y", "th", "y",
++    };
++    constexpr char kLatinA[] =
++        "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";
++    static_assert(sizeof(kLatinA) == 129);
++    // U+0410 to U+044F (the Russian alphabet), then Ё/ё.
++    const char* const kCyrillic[32] = {
++        "A", "B", "V", "G", "D", "E", "Zh", "Z", "I", "Y", "K", "L", "M", "N", "O", "P",
++        "R", "S", "T", "U", "F", "Kh", "Ts", "Ch", "Sh", "Shch", "", "Y", "", "E", "Yu", "Ya",
++    };
++
++    std::string lower(const char* text) {
++        std::string out = text;
++        for (char& c : out) {
++            if (c >= 'A' && c <= 'Z') {
++                c = (char)(c - 'A' + 'a');
++            }
++        }
++        return out;
++    }
++
++    // One code point as ASCII.
++    std::string fold(uint32_t c) {
++        if (c >= 0x20 && c < 0x7F) {
++            return std::string(1, (char)c);
++        }
++        if (c == 0x09 || c == 0xA0 || c == 0x2002 || c == 0x2003 || c == 0x2009 || c == 0x3000) {
++            return " ";
++        }
++        if (c >= 0xC0 && c <= 0xFF) {
++            return kLatin1[c - 0xC0];
++        }
++        if (c >= 0x100 && c <= 0x17F) {
++            return std::string(1, kLatinA[c - 0x100]);
++        }
++        if (c >= 0x410 && c <= 0x42F) {
++            return kCyrillic[c - 0x410];
++        }
++        if (c >= 0x430 && c <= 0x44F) {
++            return lower(kCyrillic[c - 0x430]);
++        }
++        switch (c) {
++        case 0x401: return "Yo";
++        case 0x451: return "yo";
++        case 0xA1: return "!";
++        case 0xBF: return "?";
++        case 0xB4: case 0x2018: case 0x2019: case 0x201A: case 0x2032: return "'";
++        case 0x201C: case 0x201D: case 0x201E: case 0x2033: case 0xAB: case 0xBB: return "\"";
++        case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2014: case 0x2015: case 0x2212: return "-";
++        case 0x2026: return "...";
++        case 0x2022: case 0xB7: return "*";
++        default: return {};
++        }
++    }
++}
++
++std::string mgnet::to_ascii(std::string_view text) {
++    std::string out;
++    size_t i = 0;
++    while (i < text.size() && out.size() < 4096) {
++        const unsigned char b = (unsigned char)text[i];
++        uint32_t c = 0;
++        size_t length = 0;
++        if (b < 0x80) {
++            c = b;
++            length = 1;
++        }
++        else if ((b & 0xE0) == 0xC0) {
++            c = b & 0x1F;
++            length = 2;
++        }
++        else if ((b & 0xF0) == 0xE0) {
++            c = b & 0x0F;
++            length = 3;
++        }
++        else if ((b & 0xF8) == 0xF0) {
++            c = b & 0x07;
++            length = 4;
++        }
++        else {
++            i++; // not a UTF-8 lead byte
++            continue;
++        }
++        bool valid = i + length <= text.size();
++        for (size_t k = 1; valid && k < length; k++) {
++            const unsigned char next = (unsigned char)text[i + k];
++            valid = (next & 0xC0) == 0x80;
++            c = (c << 6) | (next & 0x3F);
++        }
++        // Overlong forms and surrogates are as bad as invalid bytes.
++        static const uint32_t kMinimum[5] = { 0, 0, 0x80, 0x800, 0x10000 };
++        if (!valid || c < kMinimum[length] || (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF) {
++            i++;
++            continue;
++        }
++        out += fold(c);
++        i += length;
++    }
++    return out;
++}
++
++std::string mgnet::chat_sanitize(std::string_view text) {
++    std::string out;
++    for (char c : to_ascii(text)) {
++        if (c >= 0x20 && c < 0x7F && out.size() < kChatMaxLength) {
++            out.push_back(c);
++        }
++    }
++    const size_t first = out.find_first_not_of(' ');
++    if (first == std::string::npos) {
++        return {};
++    }
++    out.erase(0, first);
++    out.erase(out.find_last_not_of(' ') + 1);
++    return out;
++}
++
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index f98e0a7..3d3d815 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "netplay_compatibility.hpp"
+ 
++#include "netplay/chat_overlay.h"
+ #include "netplay/messages.h"
+ #include "netplay/session.h"
+ #include "netplay/settings.h"
+@@ -245,6 +246,9 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+   const float scale = window.Scale();
+   const std::string lan = mgnet::lan_address();
+   bool started = false;
++  std::array<char, 512> chat_draft{};
++  std::string chat_problem;
++  size_t chat_seen = 0;
+   while (true) {
+     bool draw = true;
+     if (!window.Frame(&draw))
+@@ -265,6 +269,7 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+                      ImGuiWindowFlags_NoSavedSettings);
+     const ImVec2 button(150 * scale, 38 * scale);
+     bool leave = false;
++    const ImVec4 red(1.0f, 0.35f, 0.3f, 1.0f);
+     if (hosting) {
+       ImGui::Text("Hosting on UDP port %u", options.port);
+       if (!lan.empty())
+@@ -281,61 +286,115 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+       const std::string version = mgnet::version_note_text();
+       if (!version.empty())
+         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", version.c_str());
+-      ImGui::Separator();
+-      const std::vector<mgnet::LobbyPlayer> players = mgnet::lobby_players();
+-      bool any_ready = false;
+-      if (ImGui::BeginTable("players", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+-        ImGui::TableSetupColumn("Player");
+-        ImGui::TableSetupColumn("Ready");
+-        ImGui::TableHeadersRow();
++    } else {
++      ImGui::Text("Joining %s", options.address.c_str());
++      if (lobby == mgnet::Lobby::Waiting) {
++        ImGui::TextUnformatted(mgnet::host_settings_text().empty() || !mgnet::joiner_accepted()
++                                   ? "Connecting to the host..."
++                                   : "Ready: waiting for the host to start.");
++      } else if (lobby == mgnet::Lobby::Found) {
++        ImGui::TextUnformatted("The host's settings for this session:");
++        ImGui::Indent();
++        ImGui::TextWrapped("%s", mgnet::host_settings_text().c_str());
++        ImGui::Unindent();
++      }
++    }
++    if (lobby == mgnet::Lobby::Failed)
++      ImGui::TextColored(red, "%s", mgnet::lobby_error_text().c_str());
++    ImGui::Separator();
++
++    // The players: everyone in the lobby, with how they're connected.
++    const std::vector<mgnet::LobbyPlayer> players = mgnet::lobby_players();
++    bool any_ready = false;
++    if (ImGui::BeginTable("players", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
++      ImGui::TableSetupColumn("Player", ImGuiTableColumnFlags_WidthStretch);
++      ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch);
++      ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed, 70 * scale);
++      ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 170 * scale);
++      ImGui::TableHeadersRow();
++      if (hosting) {
+         ImGui::TableNextRow();
+         ImGui::TableSetColumnIndex(0);
+-        ImGui::Text("1. %s (you)", options.nickname.c_str());
++        const std::string me = "1. " + mgnet::player_name(0) + " (you)";
++        ImGui::TextUnformatted(me.c_str());
+         ImGui::TableSetColumnIndex(1);
+         ImGui::TextUnformatted("Host");
+-        for (const mgnet::LobbyPlayer &player : players) {
++      }
++      for (const mgnet::LobbyPlayer &player : players) {
++        if (player.port != 0)
+           any_ready |= player.ready;
+-          ImGui::TableNextRow();
+-          ImGui::TableSetColumnIndex(0);
+-          ImGui::Text("%d. %s", player.port + 1,
+-                      player.name.empty() ? "Player" : player.name.c_str());
+-          ImGui::TableSetColumnIndex(1);
+-          ImGui::TextUnformatted(player.ready ? "Ready" : "Reading the settings");
++        ImGui::PushID(player.port);
++        ImGui::TableNextRow();
++        ImGui::TableSetColumnIndex(0);
++        const std::string name = std::to_string(player.port + 1) + ". " + player.name +
++                                 (player.local ? " (you)" : "") +
++                                 (mgnet::is_muted(player.port) ? " (muted)" : "");
++        ImGui::TextUnformatted(name.c_str());
++        ImGui::TableSetColumnIndex(1);
++        ImGui::TextUnformatted(player.port == 0 ? "Host"
++                               : player.ready  ? "Ready"
++                                               : "Reading the settings");
++        ImGui::TableSetColumnIndex(2);
++        if (player.ping_ms >= 0 && !player.local)
++          ImGui::Text("%d ms", player.ping_ms);
++        ImGui::TableSetColumnIndex(3);
++        if (!player.local) {
++          const bool muted = mgnet::is_muted(player.port);
++          if (ImGui::SmallButton(muted ? "Unmute" : "Mute"))
++            mgnet::set_muted(player.port, !muted);
++          if (hosting) {
++            ImGui::SameLine();
++            if (ImGui::SmallButton("Remove"))
++              mgnet::kick(player.port);
++          }
+         }
+-        ImGui::EndTable();
++        ImGui::PopID();
+       }
+-      if (players.empty())
+-        ImGui::TextDisabled("Waiting for players to join...");
++      ImGui::EndTable();
++    }
++    if (hosting && players.empty())
++      ImGui::TextDisabled("Waiting for players to join...");
++
++    if (hosting) {
+       ImGui::BeginDisabled(!any_ready);
+       if (ImGui::Button("Start", button) && mgnet::host_start())
+         started = true;
+       ImGui::EndDisabled();
+       ImGui::SameLine();
+-      leave = ImGui::Button("Leave", button);
+-      if (lobby == mgnet::Lobby::Failed)
+-        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s",
+-                           mgnet::lobby_error_text().c_str());
+-    } else {
+-      ImGui::Text("Joining %s", options.address.c_str());
+-      ImGui::Separator();
+-      if (lobby == mgnet::Lobby::Waiting) {
+-        ImGui::TextUnformatted(mgnet::host_settings_text().empty() || !mgnet::joiner_accepted()
+-                                   ? "Connecting to the host..."
+-                                   : "Ready: waiting for the host to start.");
+-      } else if (lobby == mgnet::Lobby::Found) {
+-        ImGui::TextUnformatted("The host's settings for this session:");
+-        ImGui::Indent();
+-        ImGui::TextWrapped("%s", mgnet::host_settings_text().c_str());
+-        ImGui::Unindent();
+-        if (ImGui::Button("Ready", button))
+-          mgnet::accept();
+-        ImGui::SameLine();
+-      } else if (lobby == mgnet::Lobby::Failed) {
+-        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s",
+-                           mgnet::lobby_error_text().c_str());
++    } else if (lobby == mgnet::Lobby::Found) {
++      if (ImGui::Button("Ready", button))
++        mgnet::accept();
++      ImGui::SameLine();
++    }
++    leave = ImGui::Button("Leave", button);
++
++    // The chat, while everyone waits.
++    ImGui::Separator();
++    const float input_height = ImGui::GetFrameHeightWithSpacing() * 2.0f;
++    const float log_height = std::max(ImGui::GetContentRegionAvail().y - input_height, 80.0f * scale);
++    if (ImGui::BeginChild("chat", ImVec2(0, log_height), ImGuiChildFlags_Borders)) {
++      const std::vector<std::string> lines = mgnet::chat_lines();
++      ImGui::PushTextWrapPos(0.0f);
++      for (const std::string &line : lines)
++        ImGui::TextUnformatted(line.c_str());
++      ImGui::PopTextWrapPos();
++      if (lines.size() != chat_seen) {
++        ImGui::SetScrollHereY(1.0f);
++        chat_seen = lines.size();
+       }
+-      leave = ImGui::Button("Leave", button);
+     }
++    ImGui::EndChild();
++    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 110 * scale);
++    bool send = ImGui::InputTextWithHint("##say", "Say something (/help for commands)", chat_draft.data(),
++                                         chat_draft.size(), ImGuiInputTextFlags_EnterReturnsTrue);
++    ImGui::SameLine();
++    send |= ImGui::Button("Send", ImVec2(100 * scale, 0));
++    if (send && chat_draft[0] != '\0') {
++      chat_problem = mgnet::chat_send(chat_draft.data());
++      chat_draft.fill('\0');
++    }
++    if (!chat_problem.empty())
++      ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.4f, 1.0f), "%s", chat_problem.c_str());
+ #ifdef __ANDROID__
+     ui::TouchScroll();
+ #endif
+@@ -496,6 +555,14 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+   std::cerr << "netplay: player " << mgnet::local_port() + 1 << " of "
+             << mgnet::players_playing() << ", input delay " << mgnet::input_delay() << '\n';
+ 
++  // The chat and the players over the game; savestates and pause off.
++  mgnet::overlay_install();
++#ifdef __ANDROID__
++  mgnet::chat_note("Online. Back: chat and the players.");
++#else
++  mgnet::chat_note("Online. T: chat. F2: the players.");
++#endif
++
+   int result = 0;
+   auto created = Runtime::Create(runtime_config);
+   if (!created) {
+@@ -506,6 +573,7 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+       result = 1;
+   }
+   mgnet::shutdown();
++  mgnet::overlay_uninstall();
+   created.runtime.reset();
+   File::SetUserPath(D_WIIROOT_IDX, own_wii.string());
+   std::error_code ec;
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 3965d6e..d538ed7 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -12,6 +12,7 @@
+ #endif
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <cctype>
+ #include <cmath>
+ #include <cstdio>
+@@ -512,11 +513,20 @@ NetplayAction DrawNetplay(SettingsState &state, ConfigResult &config, const fs::
+   bool changed = false;
+   if (BeginRows("netplay")) {
+     Row("Nickname");
++    // What other players will see: letters, digits and a little punctuation,
++    // 12 at most (netplay/session.cpp keeps only those).
+     if (ImGui::InputText("##nickname", state.netplay_nickname.data(),
+-                         state.netplay_nickname.size()))
++                         std::min<size_t>(state.netplay_nickname.size(), 13),
++                         ImGuiInputTextFlags_CallbackCharFilter, [](ImGuiInputTextCallbackData *data) {
++                           const ImWchar c = data->EventChar;
++                           const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++                                           (c >= '0' && c <= '9') ||
++                                           (c < 0x80 && std::strchr("'!?.,:()_-", static_cast<char>(c)) != nullptr && c != 0);
++                           return ok ? 0 : 1;
++                         }))
+       config.netplay_nickname = state.netplay_nickname.data();
+     changed |= ImGui::IsItemDeactivatedAfterEdit();
+-    RowHelp("");
++    RowHelp("Letters, digits and ' ! ? . , : ( ) _ - only, 12 at most.");
+     Row("Join code or address");
+     if (ImGui::InputText("##address", state.netplay_address.data(), state.netplay_address.size()))
+       config.netplay_address = state.netplay_address.data();

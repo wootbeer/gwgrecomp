@@ -248,6 +248,9 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
     private static native int nativePoll();
     /** config.ini's [Touch]: {mode (0 auto, 1 always, 2 off), size step, opacity %}. */
     static native int[] nativeTouchSettings(String userDirectory);
+    static native boolean nativeNetplayActive();
+    static native String nativeSendChat(String text);
+    static native void nativeTogglePlayers();
     static native void nativeSaveTouchSettings(String userDirectory, int mode, int sizeStep,
             int opacity);
 }
