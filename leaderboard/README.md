@@ -126,6 +126,10 @@ table's index. The port reads the tables from RAM once a second and sends a
 table's best that isn't one of the game's made-up entries (100,000 down to
 10,000) when it beats what was sent before.
 
-Known so far: table 4 is Trainer EIS. To find another, play its planet, set
-a new high score and look in `user/leaderboard.ini` for the `sentN` line
-that appears; add it to `BOARD_NAMES` in `src/boards.js` and redeploy.
+Table 1 is Retro Evolved. Tables 2-75 are the planets, system by system in
+the order of the game's galaxy data (Alpha's CLAEIS, TRAINER DUO and TRAINER
+EIS are 2-4; the co-op system is 66-75): the game picks a planet's table as
+2 + the planets of the systems before it + the planet's place in its system
+(code at 0x8005E4E4). The names in `src/boards.js` are the game's own. The
+multiplayer modes keep a single score outside the tables, so they have no
+board, and tables 0 and 76-101 aren't known to be written.

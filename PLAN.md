@@ -254,9 +254,16 @@ To do (Android unless noted):
    - **Leaderboards (2026-12-15).** The save holds 102 high score tables
      at file 0x78 (RAM 0x8027ABE0), 0x30 bytes apart: ten u32 scores
      divided by 25 (a fresh save: 4000 down to 400, shown as 100,000 to
-     10,000 with the developers' names), then two flag words. Table 4 is
-     Trainer EIS (found by giving each table a different top score and
-     opening its High Scores screen); the others are still to map. RAM
+     10,000 with the developers' names), then two flag words. All mapped
+     from the code at 0x8005E4E4: a planet (mode 1, or 7 in co-op) uses
+     table 2 + the planets of the systems before it + its place in its
+     system, from the galaxy data at `*(r13-0x6068)`, so 2-75 are Alpha's
+     CLAEIS through the co-op CLAAMA (`leaderboard/src/boards.js`, names
+     from the game's text table at 0x9114FB90). Any other mode uses table
+     1, which is Retro Evolved (mode 0, seen in a run); mode 5
+     (multiplayer) keeps one score at save+0x30 instead. Table 4 being
+     Trainer EIS was also checked by hand, by giving each table a different
+     top score and opening its High Scores screen. RAM
      0x8027AB74 (file 0x0C) is the last game's score, not the live one,
      and writing it changes nothing. The port's watcher
      (ModernGekko `src/runtime/leaderboard.cpp`) takes the best value in

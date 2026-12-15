@@ -38,7 +38,7 @@ test("a submitted best shows on its board", async () => {
 
   const top = await call(e, "GET", "/v1/boards/4");
   assert.equal(top.status, 200);
-  assert.equal(top.json.name, "Trainer EIS");
+  assert.equal(top.json.name, "TRAINER EIS (Alpha)");
   assert.equal(top.json.total, 1);
   assert.deepEqual(top.json.entries.map((x) => [x.rank, x.name, x.score]), [[1, "Ana", 125000]]);
   // The secret key never comes back.
@@ -156,7 +156,7 @@ test("the web page and health check", async () => {
   const p = await call(e, "GET", "/");
   assert.equal(p.status, 200);
   assert.match(p.headers.get("content-type"), /text\/html/);
-  assert.match(p.text, /Trainer EIS/);
+  assert.match(p.text, /TRAINER EIS/);
   assert.deepEqual((await call(e, "GET", "/v1/health")).json, { ok: true });
   assert.equal((await call(e, "GET", "/v1/nope")).status, 404);
   assert.equal((await call(e, "GET", "/v1/boards/999")).status, 404);
