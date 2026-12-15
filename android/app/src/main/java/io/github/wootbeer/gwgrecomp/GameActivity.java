@@ -2,7 +2,6 @@ package io.github.wootbeer.gwgrecomp;
 
 import android.app.AlertDialog;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.hardware.input.InputManager;
 import android.os.Bundle;
 import android.view.InputDevice;
@@ -23,11 +22,11 @@ import org.libsdl.app.SDLActivity;
  * The game: ModernGekko's runner (libmain.so, with Dolphin's core and SDL linked in) through
  * SDL's SDLActivity, with the touch controls (TouchControlsView) over it. SetupActivity has put
  * the game, Dolphin's Sys data and our default settings in the app's storage before this starts.
- * Back, the system bars and the overlay work as in ortarecomp's activity.
+ * The runner shows the launcher first (--launcher: Play and the settings pages, the same as the
+ * desktop launcher's), then the game. Back, the system bars and the overlay work as in
+ * ortarecomp's activity.
  */
 public class GameActivity extends SDLActivity implements InputManager.InputDeviceListener {
-    private static final String PREFS = "touch";
-
     private TouchControlsView touchControls;
 
     /** SDL is linked into libmain.so, so that is the only library to load. */
@@ -47,6 +46,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             "--module", new File(libs, "libgRGLE7D_recomp.so").getPath(),
             "--user-dir", new File(files, "user").getPath(),
             "--fullscreen",
+            "--launcher",
         };
     }
 
@@ -59,6 +59,8 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             mLayout.addView(touchControls, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             applyTouchSettings();
+            // The launcher before the game may have changed them.
+            touchControls.setOnGameStarted(this::applyTouchSettings);
             InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
             if (inputManager != null) {
                 inputManager.registerInputDeviceListener(this, null);
@@ -77,21 +79,27 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
     }
 
     // Touch controls settings: when they show (0 Auto: not while a gamepad is connected, 1 Always,
-    // 2 Off), their size (descore's nine steps) and opacity, kept in the app's preferences.
+    // 2 Off), their size (descore's nine steps) and opacity. They are in config.ini with the other
+    // settings (the launcher's Controls page has them too).
 
-    private SharedPreferences prefs() {
-        return getSharedPreferences(PREFS, MODE_PRIVATE);
+    private String userDirectory() {
+        return new File(getFilesDir(), "user").getPath();
+    }
+
+    private int[] touchSettings() {
+        int[] values = TouchControlsView.nativeTouchSettings(userDirectory());
+        return values != null && values.length == 3 ? values : new int[] {0, 2, 30};
     }
 
     private void applyTouchSettings() {
         if (touchControls != null) {
-            SharedPreferences p = prefs();
-            touchControls.setSettings(p.getInt("mode", 0), p.getInt("size", 2), p.getInt("opacity", 30));
+            int[] values = touchSettings();
+            touchControls.setSettings(values[0], values[1], values[2]);
         }
     }
 
     private void showTouchSettings() {
-        SharedPreferences p = prefs();
+        int[] current = touchSettings();
         int pad = Math.round(16 * getResources().getDisplayMetrics().density);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
@@ -105,7 +113,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             button.setText(modes[i]);
             button.setTag(i);
             mode.addView(button);
-            if (p.getInt("mode", 0) == i) {
+            if (current[0] == i) {
                 mode.check(button.getId());
             }
         }
@@ -114,11 +122,11 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         TextView sizeLabel = new TextView(this);
         SeekBar size = new SeekBar(this);
         size.setMax(8);
-        size.setProgress(p.getInt("size", 2));
+        size.setProgress(current[1]);
         TextView opacityLabel = new TextView(this);
         SeekBar opacity = new SeekBar(this);
         opacity.setMax(100);
-        opacity.setProgress(p.getInt("opacity", 30));
+        opacity.setProgress(current[2]);
         Runnable labels = () -> {
             sizeLabel.setText("Size: " + (size.getProgress() + 1) + " of 9");
             opacityLabel.setText("Opacity: " + opacity.getProgress() + "%");
@@ -131,11 +139,9 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
 
         Runnable save = () -> {
             View checked = mode.findViewById(mode.getCheckedRadioButtonId());
-            p.edit()
-                    .putInt("mode", checked != null ? (int) checked.getTag() : 0)
-                    .putInt("size", size.getProgress())
-                    .putInt("opacity", opacity.getProgress())
-                    .apply();
+            TouchControlsView.nativeSaveTouchSettings(userDirectory(),
+                    checked != null ? (int) checked.getTag() : 0, size.getProgress(),
+                    opacity.getProgress());
             labels.run();
             applyTouchSettings();
         };
@@ -164,12 +170,14 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
                 .show();
     }
 
-    // Back opens the touch controls' settings instead of closing the app (SDL's default), which on
-    // a phone is one press away in the middle of a game; the app closes from the recent apps.
+    // In the game, Back opens the touch controls' settings instead of closing the app (SDL's
+    // default), which on a phone is one press away in the middle of a game; the app closes from
+    // the recent apps. In the launcher it goes to SDL: a page back there, or quit.
     // Not a gamepad's own Back (some controllers send B as one): SDL hands that to the game.
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && !isGamepadEvent(event.getSource())) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && !isGamepadEvent(event.getSource())
+                && touchControls != null && touchControls.isGameActive()) {
             if (event.getAction() == KeyEvent.ACTION_UP) {
                 showTouchSettings();
             }

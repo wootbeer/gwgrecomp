@@ -48,6 +48,8 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
     private boolean surfaceReady;
     /** The current gesture began while the game took input, so it is ours to the end. */
     private boolean tracking;
+    /** Run when the game starts taking input (after the launcher, where settings may change). */
+    private Runnable onGameStarted;
 
     private final Runnable poll = new Runnable() {
         @Override
@@ -58,6 +60,9 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
                     nativeReleaseAll(); // paused under a finger: nothing stays held
                 }
                 active = nowActive;
+                if (active && onGameStarted != null) {
+                    onGameStarted.run();
+                }
                 redraw();
             }
             handler.postDelayed(this, POLL_MS);
@@ -72,6 +77,15 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
         fill.setStyle(Paint.Style.FILL);
         label.setTextAlign(Paint.Align.CENTER);
         label.setFakeBoldText(true);
+    }
+
+    void setOnGameStarted(Runnable action) {
+        onGameStarted = action;
+    }
+
+    /** The game takes input: its touch controls are in use (not the launcher before it). */
+    boolean isGameActive() {
+        return active;
     }
 
     /** New settings: lays the controls out again with them. */
@@ -232,4 +246,8 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
     private static native int nativeGetShapes(float[] out);
     private static native String nativeButtonLabel(int button);
     private static native int nativePoll();
+    /** config.ini's [Touch]: {mode (0 auto, 1 always, 2 off), size step, opacity %}. */
+    static native int[] nativeTouchSettings(String userDirectory);
+    static native void nativeSaveTouchSettings(String userDirectory, int mode, int sizeStep,
+            int opacity);
 }

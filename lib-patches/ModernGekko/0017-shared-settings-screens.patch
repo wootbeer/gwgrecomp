@@ -1,0 +1,1505 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index afd3d78..2b31672 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -503,6 +503,9 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         ModernGekko::Runtime core uicommon imgui ${_moderngekko_sdl_target})
+     if(ANDROID)
+         set_target_properties(moderngekko-run PROPERTIES OUTPUT_NAME main)
++        # The launcher's settings pages before the game (as the desktop launcher).
++        target_sources(moderngekko-run PRIVATE
++            tools/launcher_android.cpp tools/settings_ui.cpp)
+         target_include_directories(moderngekko-run PRIVATE
+             "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Android")
+         target_link_libraries(moderngekko-run PRIVATE android log)
+@@ -579,6 +582,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     add_executable(moderngekko-launcher
+         tools/moderngekko_launcher.cpp
+         tools/frontend_config.cpp
++        tools/settings_ui.cpp
+         tools/dol_patch.cpp
+         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdl3.cpp
+         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index e10bcaa..81a7b4a 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -397,6 +397,18 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       if (value != "quality" && value != "performance")
+         { error = "framegen_mode must be quality or performance"; return false; }
+       config.framegen_mode = value;
++    } else if (key == "touch") {
++      if (value != "auto" && value != "always" && value != "off")
++        { error = "touch must be auto, always or off"; return false; }
++      config.touch = value;
++    } else if (key == "touch_size" || key == "touch_opacity") {
++      int number = -1;
++      const int most = key == "touch_size" ? 8 : 100;
++      const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
++      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || number < 0 ||
++          number > most)
++        { error = key + " must be from 0 to " + std::to_string(most); return false; }
++      (key == "touch_size" ? config.touch_size : config.touch_opacity) = number;
+     } else if (key == "lossless_dll") {
+       config.lossless_dll = raw_value;
+     } else if (key == "nickname")
+@@ -505,6 +517,19 @@ std::string AudioLines(const ConfigResult &config) {
+   return lines.empty() ? lines : "[Audio]\n" + lines;
+ }
+ 
++std::string TouchLines(const ConfigResult &config) {
++  const ConfigResult defaults;
++  std::ostringstream out;
++  if (config.touch != defaults.touch)
++    out << "touch=" << config.touch << '\n';
++  if (config.touch_size != defaults.touch_size)
++    out << "touch_size=" << config.touch_size << '\n';
++  if (config.touch_opacity != defaults.touch_opacity)
++    out << "touch_opacity=" << config.touch_opacity << '\n';
++  const std::string lines = out.str();
++  return lines.empty() ? lines : "[Touch]\n" + lines;
++}
++
+ std::string PictureLines(const ConfigResult &config) {
+   const ConfigResult defaults;
+   std::ostringstream out;
+@@ -604,6 +629,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << (config.skip_intro != "press" ? "skip_intro=" + config.skip_intro + "\n" : std::string())
+        << PictureLines(config)
+        << AudioLines(config)
++       << TouchLines(config)
+        << (!config.hacks.empty() ? "[Hacks]\nhacks=" + config.hacks + "\n" : std::string())
+        << "[Input]\n";
+   for (std::size_t i = 0; i < config.controllers.size() && i < 4; ++i) {
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index de018a7..a7c0814 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -76,6 +76,11 @@ struct ConfigResult {
+   std::string framegen_mode = "quality";
+   std::string lossless_dll;
+   bool fullscreen = false;
++  // Android's touch controls: "auto" (hidden while a gamepad is connected),
++  // "always" or "off"; size step 0-8 (descore's nine sizes); opacity 0-100.
++  std::string touch = "auto";
++  int touch_size = 2;
++  int touch_opacity = 30;
+   std::string netplay_nickname = "Player";
+   std::string netplay_address = "127.0.0.1";
+   std::uint16_t netplay_port = 2626;
+diff --git a/tools/launcher_android.cpp b/tools/launcher_android.cpp
+new file mode 100644
+index 0000000..40d1336
+--- /dev/null
++++ b/tools/launcher_android.cpp
+@@ -0,0 +1,224 @@
++#include "launcher_android.hpp"
++
++#include "frontend_config.hpp"
++#include "launcher_savestates.hpp"
++#include "settings_ui.hpp"
++
++#include <SDL3/SDL.h>
++#include <imgui.h>
++#include <imgui_impl_sdl3.h>
++#include <imgui_impl_sdlrenderer3.h>
++
++#include <fstream>
++
++namespace moderngekko::frontend {
++namespace {
++namespace fs = std::filesystem;
++
++#ifndef MODERNGEKKO_DEFAULT_WINDOW_TITLE
++#define MODERNGEKKO_DEFAULT_WINDOW_TITLE "ModernGekko"
++#endif
++
++// The disc ID from the extracted game's boot.bin (its first six bytes).
++std::string GameId(const fs::path &game_root) {
++  std::ifstream file(game_root / "sys" / "boot.bin", std::ios::binary);
++  char id[6] = {};
++  if (!file.read(id, sizeof(id)))
++    return {};
++  return std::string(id, sizeof(id));
++}
++
++// SDL's renderer draws to the window's surface, which Android takes away
++// while the app is in the background: the renderer is made again on return.
++struct Renderer {
++  SDL_Window *window = nullptr;
++  SDL_Renderer *renderer = nullptr;
++
++  bool Open() {
++    renderer = SDL_CreateRenderer(window, "vulkan");
++    if (!renderer)
++      renderer = SDL_CreateRenderer(window, nullptr);
++    if (!renderer) {
++      SDL_Log("launcher: SDL_CreateRenderer failed: %s", SDL_GetError());
++      return false;
++    }
++    SDL_SetRenderVSync(renderer, 1);
++    ImGui_ImplSDLRenderer3_Init(renderer);
++    return true;
++  }
++  void Close() {
++    if (!renderer)
++      return;
++    ImGui_ImplSDLRenderer3_Shutdown();
++    SDL_DestroyRenderer(renderer);
++    renderer = nullptr;
++  }
++};
++} // namespace
++
++std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_directory,
++                                                           const fs::path &game_root) {
++  // A launcher that can't start (no SDL window or renderer) goes on to the
++  // game, which may still run, rather than leave the app with nothing.
++  // Back comes to the launcher (a page back, or quit on Home) instead of
++  // closing the activity.
++  SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
++  if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
++    SDL_Log("launcher: SDL_Init failed: %s", SDL_GetError());
++    return std::vector<std::string>{};
++  }
++  ConfigResult config = LoadConfig(user_directory, true);
++  std::string config_error;
++  if (!config) {
++    // A config.ini that doesn't load: say so and start from the defaults
++    // (saved over it only once a setting is changed).
++    config_error = config.error;
++    config = {};
++    config.resolution = "1920x1080";
++    config.dolphin_scale = 3;
++  }
++
++  Renderer renderer;
++  renderer.window = SDL_CreateWindow(MODERNGEKKO_DEFAULT_WINDOW_TITLE, 0, 0,
++                                     SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
++  if (!renderer.window) {
++    SDL_Log("launcher: SDL_CreateWindow failed: %s", SDL_GetError());
++    return std::vector<std::string>{};
++  }
++  // ImGui works in the window's units; the display's scale is in pixels.
++  const float density = SDL_GetWindowPixelDensity(renderer.window);
++  float scale = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(renderer.window));
++  if (scale <= 0)
++    scale = 1;
++  if (density > 0)
++    scale /= density;
++
++  IMGUI_CHECKVERSION();
++  ImGui::CreateContext();
++  ImGuiIO &io = ImGui::GetIO();
++  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
++  io.IniFilename = nullptr;
++  ui::ApplyStyle(scale);
++  ImGui_ImplSDL3_InitForSDLRenderer(renderer.window, nullptr);
++  if (!renderer.Open()) {
++    ImGui_ImplSDL3_Shutdown();
++    ImGui::DestroyContext();
++    SDL_DestroyWindow(renderer.window);
++    return std::vector<std::string>{};
++  }
++
++  const std::string game_id = GameId(game_root);
++  const std::vector<fs::path> savestates = ListLauncherSavestates(user_directory / "StateSaves");
++  int selected_savestate = -1;
++  ui::SettingsState settings;
++  enum class Result { None, Play, Quit } result = Result::None;
++  bool background = false;
++
++  while (result == Result::None) {
++    SDL_Event event;
++    while (background ? SDL_WaitEvent(&event) : SDL_PollEvent(&event)) {
++      if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_TERMINATING) {
++        result = Result::Quit;
++        break;
++      }
++      if (event.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
++        background = true;
++        renderer.Close();
++        continue;
++      }
++      if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
++        background = false;
++        if (!renderer.Open())
++          result = Result::Quit;
++        break;
++      }
++      if (!background)
++        ImGui_ImplSDL3_ProcessEvent(&event);
++    }
++    if (result != Result::None || background || !renderer.renderer)
++      continue;
++
++    ImGui_ImplSDLRenderer3_NewFrame();
++    ImGui_ImplSDL3_NewFrame();
++    ImGui::NewFrame();
++    const ImGuiViewport *viewport = ImGui::GetMainViewport();
++    ImGui::SetNextWindowPos(viewport->WorkPos);
++    ImGui::SetNextWindowSize(viewport->WorkSize);
++    ImGui::Begin("Launcher", nullptr,
++                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
++                     ImGuiWindowFlags_NoSavedSettings);
++    ImGui::TextUnformatted(MODERNGEKKO_DEFAULT_WINDOW_TITLE);
++    ImGui::Separator();
++    if (ui::DrawPage(settings, config, user_directory, game_id, scale)) {
++      ui::DrawBackButton(settings, scale);
++    } else {
++      if (!config_error.empty())
++        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "config.ini: %s",
++                           config_error.c_str());
++      if (game_id.empty())
++        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "No game found at %s",
++                           PathText(game_root).c_str());
++      else
++        ImGui::Text("Ready: [%s]", game_id.c_str());
++      if (!savestates.empty()) {
++        ImGui::TextUnformatted("Start from savestate");
++        const std::string preview =
++            selected_savestate >= 0
++                ? LauncherSavestateLabel(savestates[static_cast<std::size_t>(selected_savestate)],
++                                         selected_savestate == 0)
++                : "Normal boot";
++        if (ImGui::BeginCombo("##launch_savestate", preview.c_str())) {
++          if (ImGui::Selectable("Normal boot", selected_savestate < 0))
++            selected_savestate = -1;
++          for (std::size_t i = 0; i < savestates.size(); ++i) {
++            const std::string label = LauncherSavestateLabel(savestates[i], i == 0);
++            if (ImGui::Selectable(label.c_str(), selected_savestate == static_cast<int>(i)))
++              selected_savestate = static_cast<int>(i);
++          }
++          ImGui::EndCombo();
++        }
++      }
++      ImGui::Spacing();
++      ImGui::BeginDisabled(game_id.empty());
++      if (ImGui::Button("Play", ImVec2(180 * scale, 42 * scale)))
++        result = Result::Play;
++      ImGui::EndDisabled();
++      ImGui::SameLine();
++      if (ImGui::Button("Quit", ImVec2(120 * scale, 42 * scale)))
++        result = Result::Quit;
++      ImGui::Spacing();
++      ImGui::TextUnformatted("Settings");
++      ui::DrawPageButtons(settings, scale);
++      if (ui::BackPressed(settings))
++        result = Result::Quit;
++    }
++    ui::TouchScroll();
++    ImGui::End();
++
++    ImGui::Render();
++    SDL_SetRenderScale(renderer.renderer, io.DisplayFramebufferScale.x,
++                       io.DisplayFramebufferScale.y);
++    SDL_SetRenderDrawColor(renderer.renderer, 18, 20, 28, 255);
++    SDL_RenderClear(renderer.renderer);
++    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer.renderer);
++    SDL_RenderPresent(renderer.renderer);
++  }
++
++  renderer.Close();
++  ImGui_ImplSDL3_Shutdown();
++  ImGui::DestroyContext();
++  SDL_DestroyWindow(renderer.window);
++  // The game makes its own window; Back goes back to the activity there.
++  SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "0");
++  if (result != Result::Play)
++    return std::nullopt;
++  std::vector<std::string> arguments;
++  if (selected_savestate >= 0) {
++    arguments.emplace_back("--load-state");
++    arguments.emplace_back(
++        PathText(savestates[static_cast<std::size_t>(selected_savestate)]));
++  }
++  return arguments;
++}
++
++} // namespace moderngekko::frontend
+diff --git a/tools/launcher_android.hpp b/tools/launcher_android.hpp
+new file mode 100644
+index 0000000..229f5f4
+--- /dev/null
++++ b/tools/launcher_android.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include <filesystem>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace moderngekko::frontend {
++
++// Android's launcher, shown in the app's own window before the game: Play
++// (from a savestate if one is picked), and the settings pages that the
++// desktop launcher has (settings_ui.cpp). Returns the runner arguments to
++// add for Play, or nothing to quit the app.
++std::optional<std::vector<std::string>>
++RunAndroidLauncher(const std::filesystem::path &user_directory,
++                   const std::filesystem::path &game_root);
++
++} // namespace moderngekko::frontend
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index 59c9bde..56455b1 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -3,6 +3,7 @@
+ #include "launcher_savestates.hpp"
+ #include "moderngekko/game.hpp"
+ #include "netplay_session.hpp"
++#include "settings_ui.hpp"
+ 
+ #include "DiscIO/DiscExtractor.h"
+ #include "DiscIO/Filesystem.h"
+@@ -575,9 +576,7 @@ int main(int argc, char** argv)
+   ImGuiIO& io = ImGui::GetIO();
+   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+   io.IniFilename = nullptr;
+-  ImGui::StyleColorsDark();
+-  ImGui::GetStyle().ScaleAllSizes(scale);
+-  ImGui::GetStyle().FontScaleDpi = scale;
++  moderngekko::frontend::ui::ApplyStyle(scale);
+   ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+   ImGui_ImplSDLRenderer3_Init(renderer);
+ 
+@@ -593,19 +592,10 @@ int main(int argc, char** argv)
+           moderngekko::GameInspectResult{{}, current_dol_error};
+   if (current_metadata && !RequiredGameError(*current_metadata.metadata).empty())
+     current_metadata = {{}, RequiredGameError(*current_metadata.metadata)};
+-  const auto& resolutions = moderngekko::frontend::SupportedResolutions();
+-  const auto& graphics_backends =
+-      moderngekko::frontend::SupportedGraphicsBackends();
+-  bool show_fps_in_title = config.show_fps_in_title;
+-  // Hacks page: Gecko codes from <user>/Hacks/<game id>.txt, toggled into
+-  // config.ini's hacks= (read by the runner when Play starts a game).
+-  bool hacks_page = false;
+-  std::string hacks_game;
+-  std::vector<moderngekko::frontend::HackDefinition> hacks;
+-  std::string hacks_error;
+-  std::string hacks_save_error;
+-  std::vector<std::array<char, 9>> hack_values;
+-  bool fullscreen = config.fullscreen;
++  // The settings pages (settings_ui.cpp, shared with Android's launcher):
++  // Display, Picture, 3D, Sound, Controls, Gameplay, Advanced and Hacks.
++  namespace ui = moderngekko::frontend::ui;
++  ui::SettingsState settings;
+   std::array<char, 31> netplay_nickname{};
+   std::array<char, 256> netplay_address{};
+   std::snprintf(netplay_nickname.data(), netplay_nickname.size(), "%s",
+@@ -615,18 +605,6 @@ int main(int argc, char** argv)
+   int netplay_port = config.netplay_port;
+   bool automatic_buffer = config.netplay_buffer == "auto";
+   int manual_buffer = automatic_buffer ? 5 : std::stoi(config.netplay_buffer);
+-  int resolution_index = 0;
+-  for (std::size_t i = 0; i < resolutions.size(); ++i)
+-  {
+-    if (config.resolution == resolutions[i].text)
+-      resolution_index = static_cast<int>(i);
+-  }
+-  int graphics_backend_index = 0;
+-  for (std::size_t i = 0; i < graphics_backends.size(); ++i)
+-  {
+-    if (config.graphics_backend == graphics_backends[i].value)
+-      graphics_backend_index = static_cast<int>(i);
+-  }
+ 
+   // StateSaves is Dolphin's own state directory, so states written in-game land
+   // here without any extra configuration and show up on the next launch.
+@@ -660,20 +638,19 @@ int main(int argc, char** argv)
+       dialog.error = std::move(message);
+       return false;
+     }
++    auto updated = config;
++    updated.controller = controllers[index].device;
++    updated.controllers = {updated.controller};
+     std::string error;
+-    if (!moderngekko::frontend::SaveConfig(user_directory, resolutions[resolution_index].text,
+-                                           show_fps_in_title, controllers[index].device, &error))
++    if (!moderngekko::frontend::SaveConfig(user_directory, updated, &error))
+     {
+       std::lock_guard lock(dialog.mutex);
+       dialog.error = std::move(error);
+       return false;
+     }
+-    selected_controller = controllers[index].device;
+-    configured_controllers = {selected_controller};
+-    config.controller = selected_controller;
+-    config.controllers = configured_controllers;
+-    config.resolution = resolutions[resolution_index].text;
+-    config.show_fps_in_title = show_fps_in_title;
++    config = std::move(updated);
++    selected_controller = config.controller;
++    configured_controllers = config.controllers;
+     controller_profile_exists = true;
+     controller_status = std::move(message);
+     return true;
+@@ -799,125 +776,46 @@ int main(int argc, char** argv)
+     ImGui::TextUnformatted(MODERNGEKKO_FRONTEND_NAME);
+     ImGui::Separator();
+ 
+-    if (hacks_page)
++    const std::string game_id = current_metadata ? current_metadata.metadata->disc_id : "";
++    if (ui::DrawPage(settings, config, user_directory, game_id, scale))
+     {
+-      namespace fe = moderngekko::frontend;
+-      const std::string game_id = current_metadata ? current_metadata.metadata->disc_id : "";
+-      const fs::path hacks_file = fe::HacksFile(user_directory, game_id);
+-      if (hacks_game != game_id)
++      if (settings.page == ui::Page::Controls)
+       {
+-        hacks_game = game_id;
+-        hacks_error.clear();
+-        hacks = fe::LoadHacks(hacks_file, &hacks_error);
+-        hack_values.assign(hacks.size(), {});
+-      }
+-      auto selection = fe::ParseHackSelection(config.hacks);
+-      const auto key = [](std::string text) {
+-        for (char& c : text)
+-          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+-        return text;
+-      };
+-      const auto selected = [&](const std::string& name) {
+-        return std::find_if(selection.begin(), selection.end(),
+-                            [&](const auto& item) { return key(item.first) == key(name); });
+-      };
+-      bool changed = false;
+-
+-      ImGui::TextUnformatted("Hacks");
+-      ImGui::TextWrapped("Gecko codes, applied when the game starts. For netplay, every "
+-                         "player needs the same hacks.");
+-      ImGui::Spacing();
+-      if (!hacks_error.empty() || hacks.empty())
+-      {
+-        ImGui::TextWrapped("No codes found. Put a code list (the .txt from GameHacking.org) "
+-                           "at:\n%s", fe::PathText(hacks_file).c_str());
+-      }
+-      for (std::size_t i = 0; i < hacks.size(); ++i)
+-      {
+-        const auto& hack = hacks[i];
+-        ImGui::PushID(static_cast<int>(i));
+-        auto item = selected(hack.name);
+-        bool enabled = item != selection.end();
+-        ImGui::BeginDisabled(!hack.unsupported.empty());
+-        if (ImGui::Checkbox(hack.name.c_str(), &enabled))
+-        {
+-          if (enabled)
+-            selection.emplace_back(hack.name,
+-                                   hack.options.empty() ? std::string() : hack.options.front().first);
+-          else
+-            selection.erase(item);
+-          changed = true;
+-          item = selected(hack.name);
+-        }
+-        ImGui::EndDisabled();
+-        if (!hack.author.empty())
+-        {
+-          ImGui::SameLine();
+-          ImGui::TextDisabled("by %s", hack.author.c_str());
+-        }
+-        ImGui::Indent();
+-        if (!hack.unsupported.empty())
+-          ImGui::TextDisabled("Can't be used: %s", hack.unsupported.c_str());
+-        else if (hack.takes_value && !hack.options.empty())
++        // Desktop only: which gamepad the generated profile uses.
++        ImGui::Spacing();
++        ImGui::TextUnformatted("Controller profile");
++        const char* controller_preview = controller_index >= 0
++                                             ? controllers[controller_index].label.c_str()
++                                         : selected_controller.empty() ? "No SDL gamepad detected"
++                                                                       : selected_controller.c_str();
++        if (ImGui::BeginCombo("##controller", controller_preview))
+         {
+-          const std::string current = item != selection.end() ? item->second : hack.options.front().first;
+-          std::string preview = current;
+-          for (const auto& [value, label] : hack.options)
+-            if (key(value) == key(current))
+-              preview = value + " - " + label;
+-          ImGui::BeginDisabled(item == selection.end());
+-          ImGui::SetNextItemWidth(320 * scale);
+-          if (ImGui::BeginCombo("##value", preview.c_str()))
++          for (std::size_t i = 0; i < controllers.size(); ++i)
+           {
+-            for (const auto& [value, label] : hack.options)
++            const bool selected = controller_index == static_cast<int>(i);
++            if (ImGui::Selectable(controllers[i].label.c_str(), selected))
+             {
+-              const std::string text = value + " - " + label;
+-              if (ImGui::Selectable(text.c_str(), key(value) == key(current)) &&
+-                  item != selection.end())
+-              {
+-                item->second = value;
+-                changed = true;
+-              }
++              controller_index = static_cast<int>(i);
++              selected_controller = controllers[i].device;
++              controller_status =
++                  controller_profile_exists
++                      ? "Existing " + std::string(CONTROLLER_PROFILE_NAME) + " unchanged"
++                      : "Ready to generate controller profile";
+             }
+-            ImGui::EndCombo();
+-          }
+-          ImGui::EndDisabled();
+-        }
+-        else if (hack.takes_value)
+-        {
+-          auto& buffer = hack_values[i];
+-          if (item != selection.end() && buffer[0] == 0)
+-            std::snprintf(buffer.data(), buffer.size(), "%s", item->second.c_str());
+-          ImGui::BeginDisabled(item == selection.end());
+-          ImGui::SetNextItemWidth(120 * scale);
+-          if (ImGui::InputText("Value (hex)", buffer.data(), buffer.size(),
+-                               ImGuiInputTextFlags_CharsHexadecimal) &&
+-              item != selection.end())
+-          {
+-            item->second = buffer.data();
+-            changed = true;
++            if (selected)
++              ImGui::SetItemDefaultFocus();
+           }
+-          ImGui::EndDisabled();
++          ImGui::EndCombo();
+         }
+-        if (hack.options.empty())
+-          for (const std::string& note : hack.notes)
+-            ImGui::TextDisabled("%s", note.c_str());
+-        ImGui::Unindent();
+-        ImGui::Spacing();
+-        ImGui::PopID();
+-      }
+-      if (changed)
+-      {
+-        config.hacks = fe::FormatHackSelection(selection);
+-        hacks_save_error.clear();
+-        if (!fe::SaveConfig(user_directory, config, &hacks_save_error) && hacks_save_error.empty())
+-          hacks_save_error = "Couldn't save config.ini";
++        ImGui::BeginDisabled(controller_index < 0);
++        const std::string replace_profile =
++            "Replace with generated " + std::string(GENERATED_PROFILE_LABEL);
++        if (ImGui::Button(replace_profile.c_str()))
++          select_controller(controller_index);
++        ImGui::EndDisabled();
++        ImGui::TextWrapped("Controller: %s", controller_status.c_str());
+       }
+-      if (!hacks_save_error.empty())
+-        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", hacks_save_error.c_str());
+-      ImGui::Spacing();
+-      if (ImGui::Button("Back", ImVec2(180 * scale, 42 * scale)))
+-        hacks_page = false;
++      ui::DrawBackButton(settings, scale);
+     }
+     else
+     {
+@@ -968,9 +866,6 @@ int main(int argc, char** argv)
+         }
+       }
+       ImGui::SameLine();
+-      if (ImGui::Button("Hacks", ImVec2(120 * scale, 42 * scale)))
+-        hacks_page = true;
+-      ImGui::SameLine();
+       if (ImGui::Button("Host Netplay", ImVec2(180 * scale, 42 * scale)))
+       {
+         if (ensure_controller())
+@@ -983,8 +878,6 @@ int main(int argc, char** argv)
+                                    ? std::vector<std::string>{selected_controller}
+                                    : configured_controllers;
+           config.controller = config.controllers.front();
+-          config.resolution = resolutions[resolution_index].text;
+-          config.show_fps_in_title = show_fps_in_title;
+           std::string error;
+           if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
+           {
+@@ -1011,8 +904,6 @@ int main(int argc, char** argv)
+                                    ? std::vector<std::string>{selected_controller}
+                                    : configured_controllers;
+           config.controller = config.controllers.front();
+-          config.resolution = resolutions[resolution_index].text;
+-          config.show_fps_in_title = show_fps_in_title;
+           std::string error;
+           if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
+           {
+@@ -1033,145 +924,8 @@ int main(int argc, char** argv)
+     }
+ 
+     ImGui::Spacing();
+-    ImGui::TextUnformatted("Graphics backend");
+-    if (ImGui::BeginCombo("##graphics_backend",
+-                          graphics_backends[graphics_backend_index].text))
+-    {
+-      for (std::size_t i = 0; i < graphics_backends.size(); ++i)
+-      {
+-        const bool selected = graphics_backend_index == static_cast<int>(i);
+-        if (ImGui::Selectable(graphics_backends[i].text, selected))
+-        {
+-          const std::string previous = config.graphics_backend;
+-          config.graphics_backend = graphics_backends[i].value;
+-          config.resolution = resolutions[resolution_index].text;
+-          config.show_fps_in_title = show_fps_in_title;
+-          config.controller = selected_controller;
+-          std::string error;
+-          if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
+-          {
+-            graphics_backend_index = static_cast<int>(i);
+-          }
+-          else
+-          {
+-            config.graphics_backend = previous;
+-            std::lock_guard lock(dialog.mutex);
+-            dialog.error = std::move(error);
+-          }
+-        }
+-        if (selected)
+-          ImGui::SetItemDefaultFocus();
+-      }
+-      ImGui::EndCombo();
+-    }
+-    ImGui::Spacing();
+-    const bool previous_fullscreen = fullscreen;
+-    if (ImGui::Checkbox("Start in fullscreen", &fullscreen))
+-    {
+-      config.fullscreen = fullscreen;
+-      config.resolution = resolutions[resolution_index].text;
+-      config.show_fps_in_title = show_fps_in_title;
+-      config.controller = selected_controller;
+-      std::string error;
+-      if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
+-      {
+-        fullscreen = previous_fullscreen;
+-        config.fullscreen = previous_fullscreen;
+-        std::lock_guard lock(dialog.mutex);
+-        dialog.error = std::move(error);
+-      }
+-    }
+-    ImGui::Spacing();
+-    ImGui::TextUnformatted("Internal resolution (Dolphin EFB upscale)");
+-    if (ImGui::BeginCombo("##resolution", resolutions[resolution_index].text))
+-    {
+-      for (std::size_t i = 0; i < resolutions.size(); ++i)
+-      {
+-        const bool selected = resolution_index == static_cast<int>(i);
+-        if (ImGui::Selectable(resolutions[i].text, selected))
+-        {
+-          std::string error;
+-          if (moderngekko::frontend::SaveConfig(user_directory, resolutions[i].text,
+-                                                show_fps_in_title, selected_controller, &error))
+-          {
+-            resolution_index = static_cast<int>(i);
+-            config.resolution = resolutions[i].text;
+-          }
+-          else
+-          {
+-            std::lock_guard lock(dialog.mutex);
+-            dialog.error = std::move(error);
+-          }
+-        }
+-      }
+-      ImGui::EndCombo();
+-    }
+-    const bool previous_show_fps_in_title = show_fps_in_title;
+-    if (ImGui::Checkbox("Show FPS in window title", &show_fps_in_title))
+-    {
+-      std::string error;
+-      if (!moderngekko::frontend::SaveConfig(user_directory, resolutions[resolution_index].text,
+-                                             show_fps_in_title, selected_controller, &error))
+-      {
+-        show_fps_in_title = previous_show_fps_in_title;
+-        std::lock_guard lock(dialog.mutex);
+-        dialog.error = std::move(error);
+-      }
+-      else
+-      {
+-        config.show_fps_in_title = show_fps_in_title;
+-      }
+-    }
+-    ImGui::Spacing();
+-    ImGui::TextUnformatted("Volume");
+-    const auto volume_slider = [&](const char* label, int& value) {
+-      ImGui::SliderInt(label, &value, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+-      if (ImGui::IsItemDeactivatedAfterEdit())
+-      {
+-        std::string error;
+-        if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
+-        {
+-          std::lock_guard lock(dialog.mutex);
+-          dialog.error = std::move(error);
+-        }
+-      }
+-    };
+-    volume_slider("All", config.volume);
+-    volume_slider("Music", config.music_volume);
+-    volume_slider("Effects", config.effects_volume);
+-    if (config.audio_output != "native")
+-      ImGui::TextDisabled("Music and effects apply with audio_output=native.");
+-    ImGui::Spacing();
+-    ImGui::TextUnformatted("Controller profile");
+-    const char* controller_preview = controller_index >= 0
+-                                         ? controllers[controller_index].label.c_str()
+-                                     : selected_controller.empty() ? "No SDL gamepad detected"
+-                                                                   : selected_controller.c_str();
+-    if (ImGui::BeginCombo("##controller", controller_preview))
+-    {
+-      for (std::size_t i = 0; i < controllers.size(); ++i)
+-      {
+-        const bool selected = controller_index == static_cast<int>(i);
+-        if (ImGui::Selectable(controllers[i].label.c_str(), selected))
+-        {
+-          controller_index = static_cast<int>(i);
+-          selected_controller = controllers[i].device;
+-          controller_status =
+-              controller_profile_exists
+-                  ? "Existing " + std::string(CONTROLLER_PROFILE_NAME) + " unchanged"
+-                  : "Ready to generate controller profile";
+-        }
+-        if (selected)
+-          ImGui::SetItemDefaultFocus();
+-      }
+-      ImGui::EndCombo();
+-    }
+-    ImGui::BeginDisabled(controller_index < 0);
+-    const std::string replace_profile =
+-        "Replace with generated " + std::string(GENERATED_PROFILE_LABEL);
+-    if (ImGui::Button(replace_profile.c_str()))
+-      select_controller(controller_index);
+-    ImGui::EndDisabled();
++    ImGui::TextUnformatted("Settings");
++    ui::DrawPageButtons(settings, scale);
+     ImGui::Spacing();
+     ImGui::TextUnformatted("Netplay");
+     ImGui::SetNextItemWidth(220 * scale);
+@@ -1251,7 +1005,9 @@ int main(int argc, char** argv)
+     ImGui::Spacing();
+     ImGui::Separator();
+     ImGui::TextWrapped("Controller: %s", controller_status.c_str());
++    ui::BackPressed(settings);  // keeps its popup tracking current on Home
+     }  // main page
++    ui::TouchScroll();
+     ImGui::End();
+ 
+     ImGui::Render();
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 9870884..8245cff 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -1,6 +1,9 @@
+ #include "cache_affinity.hpp"
+ #include "frontend_config.hpp"
+ #include "disc_extract.hpp"
++#ifdef __ANDROID__
++#include "launcher_android.hpp"
++#endif
+ #include "dol_patch.hpp"
+ #include "moderngekko/game.hpp"
+ #include "moderngekko/runtime.hpp"
+@@ -9,6 +12,7 @@
+ #include "Common/FileUtil.h"
+ #include "Common/StringUtil.h"
+ 
++#include <algorithm>
+ #include <charconv>
+ #include <chrono>
+ #include <csignal>
+@@ -188,6 +192,34 @@ void TakeSysDirectory(int &argc, char **argv) {
+ int RunMain(int argc, char **argv) {
+ #ifdef __ANDROID__
+   TakeSysDirectory(argc, argv);
++  // --launcher: the launcher's settings pages first (launcher_android.cpp),
++  // as the desktop launcher comes before the game there. Play goes on with
++  // the other arguments (and a chosen savestate); Quit ends here.
++  std::vector<std::string> launcher_arguments;
++  std::vector<char *> launcher_argv;
++  if (std::find_if(argv + 1, argv + argc, [](const char *arg) {
++        return std::string_view(arg) == "--launcher";
++      }) != argv + argc) {
++    std::filesystem::path user_directory, game_root;
++    for (int i = 1; i < argc; ++i) {
++      const std::string_view arg = argv[i];
++      if (arg == "--launcher")
++        continue;
++      if ((arg == "--user-dir" || arg == "--game") && i + 1 < argc)
++        (arg == "--game" ? game_root : user_directory) = StringToPath(argv[i + 1]);
++      launcher_arguments.emplace_back(argv[i]);
++    }
++    const auto extra = moderngekko::frontend::RunAndroidLauncher(user_directory, game_root);
++    if (!extra)
++      return 0;
++    launcher_arguments.insert(launcher_arguments.end(), extra->begin(), extra->end());
++    launcher_argv.push_back(argv[0]);
++    for (std::string &arg : launcher_arguments)
++      launcher_argv.push_back(arg.data());
++    launcher_argv.push_back(nullptr);
++    argc = static_cast<int>(launcher_argv.size()) - 1;
++    argv = launcher_argv.data();
++  }
+ #endif
+   // --extract-disc <image> <folder>: the game partition into <folder> (sys/,
+   // files/), then exit. For setups with no dolphin-tool, such as Android.
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+new file mode 100644
+index 0000000..778f8b4
+--- /dev/null
++++ b/tools/settings_ui.cpp
+@@ -0,0 +1,597 @@
++#include "settings_ui.hpp"
++
++#include "launcher_savestates.hpp"
++
++#include <imgui.h>
++#include <imgui_internal.h>
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdio>
++#include <string_view>
++
++namespace moderngekko::frontend::ui {
++namespace {
++namespace fs = std::filesystem;
++
++// Where a setting or a choice is offered.
++enum : unsigned { kDesktop = 1, kAndroid = 2, kAll = kDesktop | kAndroid };
++#ifdef __ANDROID__
++constexpr unsigned kHere = kAndroid;
++#else
++constexpr unsigned kHere = kDesktop;
++#endif
++
++struct Choice {
++  const char *value;
++  const char *text;
++  unsigned on = kAll;
++};
++
++// One row of a settings page: a config.ini key (as a member of ConfigResult),
++// how it is chosen, its label and a line of help.
++struct Setting {
++  enum class Kind { Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend };
++  Kind kind;
++  const char *label;
++  const char *help;
++  unsigned on = kAll;
++  std::string ConfigResult::*text = nullptr;
++  bool ConfigResult::*flag = nullptr;
++  int ConfigResult::*integer = nullptr;
++  double ConfigResult::*number = nullptr;
++  std::vector<Choice> choices;
++  int low = 0, high = 0, shown_offset = 0;
++  const char *format = "%d";
++  double number_low = 0, number_high = 0;
++};
++
++Setting Pick(const char *label, std::string ConfigResult::*member, std::vector<Choice> choices,
++             const char *help, unsigned on = kAll) {
++  Setting s{Setting::Kind::Choice, label, help, on};
++  s.text = member;
++  s.choices = std::move(choices);
++  return s;
++}
++Setting PickNumber(const char *label, int ConfigResult::*member, std::vector<Choice> choices,
++                   const char *help, unsigned on = kAll) {
++  Setting s{Setting::Kind::IntChoice, label, help, on};
++  s.integer = member;
++  s.choices = std::move(choices);
++  return s;
++}
++Setting Toggle(const char *label, bool ConfigResult::*member, const char *help,
++               unsigned on = kAll) {
++  Setting s{Setting::Kind::Flag, label, help, on};
++  s.flag = member;
++  return s;
++}
++Setting Slide(const char *label, int ConfigResult::*member, int low, int high, const char *format,
++              const char *help, unsigned on = kAll, int shown_offset = 0) {
++  Setting s{Setting::Kind::Slider, label, help, on};
++  s.integer = member;
++  s.low = low;
++  s.high = high;
++  s.format = format;
++  s.shown_offset = shown_offset;
++  return s;
++}
++Setting Amount(const char *label, double ConfigResult::*member, double low, double high,
++               const char *help) {
++  Setting s{Setting::Kind::Number, label, help};
++  s.number = member;
++  s.number_low = low;
++  s.number_high = high;
++  return s;
++}
++Setting FilePath(const char *label, std::string ConfigResult::*member, const char *help,
++                 unsigned on) {
++  Setting s{Setting::Kind::Path, label, help, on};
++  s.text = member;
++  return s;
++}
++
++// The pages. A setting's help is one short line (it is shown, not a tooltip:
++// phones have no hover). BUILDING.md has the longer story of each key.
++const std::vector<Setting> &PageSettings(Page page) {
++  using C = ConfigResult;
++  static const std::vector<Setting> display = {
++      {Setting::Kind::Resolution, "Internal resolution",
++       "Render size. Higher is sharper and heavier."},
++      Pick("Screen shape", &C::aspect,
++           {{"auto", "Fit the screen (true widescreen)"},
++            {"16:9", "16:9"},
++            {"21:9", "21:9"},
++            {"32:9", "32:9"},
++            {"4:3", "4:3 (the game's 4:3 mode)"},
++            {"stretch", "16:9 stretched to fill"}},
++           "Auto shows more of the playfield on screens wider than 16:9."),
++      Toggle("Fullscreen", &C::fullscreen, "Start in fullscreen.", kDesktop),
++      Toggle("VSync", &C::vsync, "Wait for the display. Off can tear."),
++      Pick("Anti-aliasing", &C::antialiasing,
++           {{"off", "Off"},
++            {"msaa2", "MSAA 2x"},
++            {"msaa4", "MSAA 4x"},
++            {"msaa8", "MSAA 8x"},
++            {"ssaa2", "SSAA 2x"},
++            {"ssaa4", "SSAA 4x"},
++            {"ssaa8", "SSAA 8x"}},
++           "Smooths the thin vector lines. SSAA is sharper and much heavier."),
++      Toggle("FXAA", &C::fxaa, "Edge smoothing on the finished picture, for weak GPUs."),
++      PickNumber("Anisotropic filtering", &C::anisotropy,
++                 {{"1", "Off"}, {"2", "2x"}, {"4", "4x"}, {"8", "8x"}, {"16", "16x"}},
++                 "Sharper textures at an angle."),
++      Pick("Texture filtering", &C::texture_filter,
++           {{"game", "As the game sets it"}, {"smooth", "Smooth"}, {"sharp", "Sharp"}},
++           "Force smooth or sharp texture filtering."),
++      Pick("Scaling filter", &C::upscale_filter,
++           {{"default", "Default"},
++            {"bilinear", "Bilinear"},
++            {"bicubic", "Bicubic"},
++            {"bspline", "B-spline"},
++            {"mitchell", "Mitchell"},
++            {"sharp", "Sharp"},
++            {"area", "Area (best downscale)"}},
++           "How the picture is scaled to the screen."),
++      Toggle("Show FPS in window title", &C::show_fps_in_title, "", kDesktop),
++  };
++  static const std::vector<Setting> picture = {
++      Pick("Bloom", &C::bloom,
++           {{"game", "The game's own glow"}, {"low", "More glow"}, {"high", "Most glow"}},
++           "The game's glow works at every resolution; more adds to it."),
++      Amount("Brightness", &C::brightness, 0.5, 2.0, ""),
++      Amount("Contrast", &C::contrast, 0.5, 2.0, ""),
++      Amount("Gamma", &C::gamma, 0.5, 2.0, ""),
++      Amount("Saturation", &C::saturation, 0.0, 2.0, "0 is black and white."),
++      Toggle("CRT look", &C::crt, "A CRT's darker midtones."),
++  };
++  static const std::vector<Setting> stereo = {
++      Pick("3D", &C::stereo,
++           {{"off", "Off"},
++            {"sbs", "Side by side (3D TVs)"},
++            {"vr", "Side by side, full width (VR viewers, phone headsets)"},
++            {"tab", "Top and bottom"},
++            {"anaglyph", "Red/cyan glasses"},
++            {"passive", "Line interleaved (passive 3D monitors)"},
++            {"quadbuffer", "OpenGL quad-buffered", kDesktop}},
++           "Depth by layer: starfield behind, playfield on, HUD in front."),
++      Slide("Depth", &C::stereo_depth, 0, 100, "%d", "How far apart the eyes are."),
++      Slide("Convergence", &C::stereo_convergence, 0, 200, "%d",
++            "How far the galaxy map comes out of the screen."),
++      Toggle("Swap eyes", &C::stereo_swap, "For cross-eyed viewing."),
++  };
++  static const std::vector<Setting> sound = {
++      Slide("Volume", &C::volume, 0, 100, "%d%%", ""),
++      Slide("Music", &C::music_volume, 0, 100, "%d%%", "With the port's own sound output."),
++      Slide("Effects", &C::effects_volume, 0, 100, "%d%%", "With the port's own sound output."),
++      Pick("Speakers", &C::sound,
++           {{"stereo", "Stereo"},
++            {"surround", "Surround (5.1)"},
++            {"prologic", "Pro Logic II (for a receiver)"}},
++           "Surround decodes the game's Pro Logic II mix to 5.1."),
++      Pick("Sound output", &C::audio_output,
++           {{"native", "The port's own"}, {"dolphin", "Dolphin's mixer"}},
++           "The port's own has the music and effects volumes."),
++  };
++  static const std::vector<Setting> controls = {
++      Pick("Player 1 controls", &C::control_scheme,
++           {{"twinstick", "Twin stick (gamepad, or WASD and arrows)"},
++            {"mouse", "Keyboard and mouse (aim with the mouse)"}},
++           "Applies to a new controller profile.", kDesktop),
++      Pick("Touch controls", &C::touch,
++           {{"auto", "Auto (hidden while a gamepad is connected)"},
++            {"always", "Always"},
++            {"off", "Off"}},
++           "In game, the phone's Back button changes these too.", kAndroid),
++      Slide("Touch controls size", &C::touch_size, 0, 8, "%d of 9", "", kAndroid, 1),
++      Slide("Touch controls opacity", &C::touch_opacity, 0, 100, "%d%%", "", kAndroid),
++  };
++  static const std::vector<Setting> gameplay = {
++      Pick("Intro screens", &C::skip_intro,
++           {{"press", "Skip with any button"}, {"auto", "Skip"}, {"off", "Show them all"}},
++           "The safety screen and logos at start."),
++  };
++  static const std::vector<Setting> advanced = {
++      {Setting::Kind::Backend, "Graphics backend",
++       "Try Direct3D 11 on older Intel graphics.", kDesktop},
++      Pick("Frame generation", &C::framegen,
++           {{"off", "Off"}, {"2x", "2x"}, {"3x", "3x"}, {"4x", "4x"}},
++           "Lossless Scaling's, with your own Lossless.dll. Vulkan only.", kDesktop),
++      Pick("Frame generation mode", &C::framegen_mode,
++           {{"quality", "Quality"}, {"performance", "Performance"}},
++           "Performance is lighter and rougher in fast motion.", kDesktop),
++      FilePath("Lossless.dll", &C::lossless_dll,
++               "Empty: found in Steam or a lossless_scaling folder.", kDesktop),
++  };
++  static const std::vector<Setting> none;
++  switch (page) {
++  case Page::Display:
++    return display;
++  case Page::Picture:
++    return picture;
++  case Page::Stereo3D:
++    return stereo;
++  case Page::Sound:
++    return sound;
++  case Page::Controls:
++    return controls;
++  case Page::Gameplay:
++    return gameplay;
++  case Page::Advanced:
++    return advanced;
++  default:
++    return none;
++  }
++}
++
++struct PageInfo {
++  Page page;
++  const char *title;
++};
++constexpr PageInfo kPages[] = {
++    {Page::Display, "Display"},   {Page::Picture, "Picture"},   {Page::Stereo3D, "3D"},
++    {Page::Sound, "Sound"},       {Page::Controls, "Controls"}, {Page::Gameplay, "Gameplay"},
++    {Page::Advanced, "Advanced"}, {Page::Hacks, "Hacks"},
++};
++
++const char *Title(Page page) {
++  for (const PageInfo &info : kPages)
++    if (info.page == page)
++      return info.title;
++  return "";
++}
++
++bool Offered(const Setting &setting) { return (setting.on & kHere) != 0; }
++
++bool PageOffered(Page page) {
++  if (page == Page::Hacks)
++    return true;
++  const auto &settings = PageSettings(page);
++  return std::any_of(settings.begin(), settings.end(), Offered);
++}
++
++std::string Lower(std::string text) {
++  for (char &c : text)
++    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++  return text;
++}
++
++void Save(SettingsState &state, const fs::path &user_directory, const ConfigResult &config) {
++  state.save_error.clear();
++  if (!SaveConfig(user_directory, config, &state.save_error) && state.save_error.empty())
++    state.save_error = "Couldn't save config.ini";
++}
++
++// A dropdown of choices; returns true when one was picked.
++bool ChoiceCombo(const std::vector<Choice> &choices, std::string &value) {
++  const char *preview = value.c_str();
++  for (const Choice &choice : choices)
++    if (Lower(value) == choice.value)
++      preview = choice.text;
++  bool changed = false;
++  if (ImGui::BeginCombo("##value", preview)) {
++    for (const Choice &choice : choices) {
++      if (!(choice.on & kHere))
++        continue;
++      const bool selected = Lower(value) == choice.value;
++      if (ImGui::Selectable(choice.text, selected) && !selected) {
++        value = choice.value;
++        changed = true;
++      }
++      if (selected)
++        ImGui::SetItemDefaultFocus();
++    }
++    ImGui::EndCombo();
++  }
++  return changed;
++}
++
++// One setting's control; returns true when config changed and should be saved.
++bool DrawControl(const Setting &setting, ConfigResult &config) {
++  switch (setting.kind) {
++  case Setting::Kind::Choice:
++    return ChoiceCombo(setting.choices, config.*setting.text);
++  case Setting::Kind::IntChoice: {
++    std::string value = std::to_string(config.*setting.integer);
++    if (!ChoiceCombo(setting.choices, value))
++      return false;
++    config.*setting.integer = std::stoi(value);
++    return true;
++  }
++  case Setting::Kind::Flag:
++    return ImGui::Checkbox("##value", &(config.*setting.flag));
++  case Setting::Kind::Slider: {
++    int shown = config.*setting.integer + setting.shown_offset;
++    if (ImGui::SliderInt("##value", &shown, setting.low + setting.shown_offset,
++                         setting.high + setting.shown_offset, setting.format,
++                         ImGuiSliderFlags_AlwaysClamp))
++      config.*setting.integer = shown - setting.shown_offset;
++    return ImGui::IsItemDeactivatedAfterEdit();
++  }
++  case Setting::Kind::Number: {
++    float value = static_cast<float>(config.*setting.number);
++    if (ImGui::SliderFloat("##value", &value, static_cast<float>(setting.number_low),
++                           static_cast<float>(setting.number_high), "%.2f",
++                           ImGuiSliderFlags_AlwaysClamp))
++      config.*setting.number = std::round(value * 100.0) / 100.0;
++    return ImGui::IsItemDeactivatedAfterEdit();
++  }
++  case Setting::Kind::Path: {
++    std::array<char, 512> buffer{};
++    std::snprintf(buffer.data(), buffer.size(), "%s", (config.*setting.text).c_str());
++    if (ImGui::InputText("##value", buffer.data(), buffer.size()))
++      config.*setting.text = buffer.data();
++    return ImGui::IsItemDeactivatedAfterEdit();
++  }
++  case Setting::Kind::Resolution: {
++    std::vector<Choice> choices;
++    for (const ResolutionOption &option : SupportedResolutions())
++      choices.push_back({option.text, option.text});
++    if (!ChoiceCombo(choices, config.resolution))
++      return false;
++    for (const ResolutionOption &option : SupportedResolutions())
++      if (config.resolution == option.text)
++        config.dolphin_scale = option.dolphin_scale;
++    return true;
++  }
++  case Setting::Kind::Backend: {
++    // Matched in lower case; config.ini keeps Dolphin's name.
++    const auto &backends = SupportedGraphicsBackends();
++    std::vector<std::string> values;
++    for (const GraphicsBackendOption &option : backends)
++      values.push_back(Lower(option.value));
++    std::vector<Choice> choices;
++    for (std::size_t i = 0; i < backends.size(); ++i)
++      choices.push_back({values[i].c_str(), backends[i].text});
++    std::string value = Lower(config.graphics_backend);
++    if (!ChoiceCombo(choices, value))
++      return false;
++    for (const GraphicsBackendOption &option : backends)
++      if (Lower(option.value) == value)
++        config.graphics_backend = option.value;
++    return true;
++  }
++  }
++  return false;
++}
++
++void DrawSettings(SettingsState &state, ConfigResult &config, const fs::path &user_directory,
++                  float scale) {
++  const auto &settings = PageSettings(state.page);
++  if (!ImGui::BeginTable("settings", 2, ImGuiTableFlags_SizingStretchProp))
++    return;
++  ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthStretch, 0.38f);
++  ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 0.62f);
++  int row = 0;
++  for (const Setting &setting : settings) {
++    if (!Offered(setting))
++      continue;
++    ImGui::PushID(row++);
++    ImGui::TableNextRow();
++    ImGui::TableSetColumnIndex(0);
++    ImGui::AlignTextToFramePadding();
++    ImGui::TextWrapped("%s", setting.label);
++    ImGui::TableSetColumnIndex(1);
++    ImGui::SetNextItemWidth(-FLT_MIN);
++    if (DrawControl(setting, config))
++      Save(state, user_directory, config);
++    if (setting.help && *setting.help)
++      ImGui::TextDisabled("%s", setting.help);
++    ImGui::Dummy(ImVec2(0, 4 * scale));
++    ImGui::PopID();
++  }
++  ImGui::EndTable();
++  if (state.page == Page::Picture) {
++    if (ImGui::Button("Reset picture", ImVec2(0, 0))) {
++      const ConfigResult defaults;
++      config.bloom = defaults.bloom;
++      config.brightness = defaults.brightness;
++      config.contrast = defaults.contrast;
++      config.gamma = defaults.gamma;
++      config.saturation = defaults.saturation;
++      config.crt = defaults.crt;
++      Save(state, user_directory, config);
++    }
++  }
++}
++
++void DrawHacks(SettingsState &state, ConfigResult &config, const fs::path &user_directory,
++               const std::string &game_id, float scale) {
++  const fs::path hacks_file = HacksFile(user_directory, game_id);
++  if (!state.hacks_loaded || state.hacks_game != game_id) {
++    state.hacks_loaded = true;
++    state.hacks_game = game_id;
++    state.hacks_error.clear();
++    state.hacks = LoadHacks(hacks_file, &state.hacks_error);
++    state.hack_values.assign(state.hacks.size(), {});
++  }
++  auto selection = ParseHackSelection(config.hacks);
++  const auto selected = [&](const std::string &name) {
++    return std::find_if(selection.begin(), selection.end(),
++                        [&](const auto &item) { return Lower(item.first) == Lower(name); });
++  };
++  bool changed = false;
++
++  ImGui::TextWrapped("Gecko codes, applied when the game starts. For netplay, every "
++                     "player needs the same hacks.");
++  ImGui::Spacing();
++  if (!state.hacks_error.empty() || state.hacks.empty()) {
++    ImGui::TextWrapped("No codes found. Put a code list (the .txt from GameHacking.org) "
++                       "at:\n%s",
++                       PathText(hacks_file).c_str());
++  }
++  for (std::size_t i = 0; i < state.hacks.size(); ++i) {
++    const auto &hack = state.hacks[i];
++    ImGui::PushID(static_cast<int>(i));
++    auto item = selected(hack.name);
++    bool enabled = item != selection.end();
++    ImGui::BeginDisabled(!hack.unsupported.empty());
++    if (ImGui::Checkbox(hack.name.c_str(), &enabled)) {
++      if (enabled)
++        selection.emplace_back(hack.name,
++                               hack.options.empty() ? std::string() : hack.options.front().first);
++      else
++        selection.erase(item);
++      changed = true;
++      item = selected(hack.name);
++    }
++    ImGui::EndDisabled();
++    if (!hack.author.empty()) {
++      ImGui::SameLine();
++      ImGui::TextDisabled("by %s", hack.author.c_str());
++    }
++    ImGui::Indent();
++    if (!hack.unsupported.empty())
++      ImGui::TextDisabled("Can't be used: %s", hack.unsupported.c_str());
++    else if (hack.takes_value && !hack.options.empty()) {
++      const std::string current =
++          item != selection.end() ? item->second : hack.options.front().first;
++      std::string preview = current;
++      for (const auto &[value, label] : hack.options)
++        if (Lower(value) == Lower(current))
++          preview = value + " - " + label;
++      ImGui::BeginDisabled(item == selection.end());
++      ImGui::SetNextItemWidth(320 * scale);
++      if (ImGui::BeginCombo("##value", preview.c_str())) {
++        for (const auto &[value, label] : hack.options) {
++          const std::string text = value + " - " + label;
++          if (ImGui::Selectable(text.c_str(), Lower(value) == Lower(current)) &&
++              item != selection.end()) {
++            item->second = value;
++            changed = true;
++          }
++        }
++        ImGui::EndCombo();
++      }
++      ImGui::EndDisabled();
++    } else if (hack.takes_value) {
++      auto &buffer = state.hack_values[i];
++      if (item != selection.end() && buffer[0] == 0)
++        std::snprintf(buffer.data(), buffer.size(), "%s", item->second.c_str());
++      ImGui::BeginDisabled(item == selection.end());
++      ImGui::SetNextItemWidth(120 * scale);
++      if (ImGui::InputText("Value (hex)", buffer.data(), buffer.size(),
++                           ImGuiInputTextFlags_CharsHexadecimal) &&
++          item != selection.end()) {
++        item->second = buffer.data();
++        changed = true;
++      }
++      ImGui::EndDisabled();
++    }
++    if (hack.options.empty())
++      for (const std::string &note : hack.notes)
++        ImGui::TextDisabled("%s", note.c_str());
++    ImGui::Unindent();
++    ImGui::Spacing();
++    ImGui::PopID();
++  }
++  if (changed) {
++    config.hacks = FormatHackSelection(selection);
++    Save(state, user_directory, config);
++  }
++}
++} // namespace
++
++void ApplyStyle(float scale) {
++  ImGui::StyleColorsDark();
++  ImGuiStyle &style = ImGui::GetStyle();
++  style.FrameRounding = 4;
++  style.GrabRounding = 4;
++  style.FramePadding = ImVec2(8, 6);
++  style.ItemSpacing = ImVec2(8, 6);
++  style.GrabMinSize = 14;
++  style.Colors[ImGuiCol_PopupBg].w = 1.0f;
++#ifdef __ANDROID__
++  // Fingers: bigger targets and grabs.
++  style.FramePadding = ImVec2(10, 10);
++  style.ItemSpacing = ImVec2(10, 10);
++  style.GrabMinSize = 24;
++  style.ScrollbarSize = 20;
++  style.TouchExtraPadding = ImVec2(4, 4);
++#endif
++  style.ScaleAllSizes(scale);
++  style.FontScaleDpi = scale;
++}
++
++void DrawPageButtons(SettingsState &state, float scale) {
++  const float width = 132 * scale, height = 40 * scale;
++  const float right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
++  bool first = true;
++  for (const PageInfo &info : kPages) {
++    if (!PageOffered(info.page))
++      continue;
++    if (!first) {
++      const float next = ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width;
++      if (next <= right)
++        ImGui::SameLine();
++    }
++    first = false;
++    if (ImGui::Button(info.title, ImVec2(width, height))) {
++      state.page = info.page;
++      state.save_error.clear();
++    }
++  }
++}
++
++bool DrawPage(SettingsState &state, ConfigResult &config, const fs::path &user_directory,
++              const std::string &game_id, float scale) {
++  if (state.page == Page::Home)
++    return false;
++  ImGui::TextUnformatted(Title(state.page));
++  ImGui::Separator();
++  ImGui::Spacing();
++  if (state.page == Page::Hacks)
++    DrawHacks(state, config, user_directory, game_id, scale);
++  else
++    DrawSettings(state, config, user_directory, scale);
++  if (!state.save_error.empty())
++    ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", state.save_error.c_str());
++  return true;
++}
++
++bool BackPressed(SettingsState &state) {
++  const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
++  const bool pressed = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
++                       ImGui::IsKeyPressed(ImGuiKey_AppBack, false) ||
++                       ImGui::IsKeyPressed(ImGuiKey_Escape, false);
++  const bool back = pressed && !popup && !state.popup_was_open && !ImGui::GetIO().WantTextInput;
++  state.popup_was_open = popup;
++  return back;
++}
++
++bool DrawBackButton(SettingsState &state, float scale) {
++  ImGui::Spacing();
++  const bool clicked = ImGui::Button("Back", ImVec2(180 * scale, 42 * scale));
++  if (clicked || BackPressed(state)) {
++    state.page = Page::Home;
++    state.save_error.clear();
++    return true;
++  }
++  return false;
++}
++
++void TouchScroll() {
++  // Once a finger has moved mostly up or down it scrolls the page, and the
++  // button or dropdown it started on doesn't also get pressed.
++  static bool scrolling = false;
++  ImGuiIO &io = ImGui::GetIO();
++  if (!io.MouseDown[0]) {
++    scrolling = false;
++    return;
++  }
++  if (io.MouseSource != ImGuiMouseSource_TouchScreen ||
++      !ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
++                              ImGuiHoveredFlags_ChildWindows))
++    return;
++  const ImVec2 drag = ImGui::GetMouseDragDelta(0, 0);
++  if (!scrolling && std::abs(drag.y) > 12 * ImGui::GetStyle().FontScaleDpi &&
++      std::abs(drag.y) > 2 * std::abs(drag.x)) {
++    scrolling = true;
++    ImGui::ClearActiveID();
++  }
++  if (scrolling)
++    ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
++}
++
++} // namespace moderngekko::frontend::ui
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+new file mode 100644
+index 0000000..adcd7f9
+--- /dev/null
++++ b/tools/settings_ui.hpp
+@@ -0,0 +1,59 @@
++#pragma once
++
++// The settings screens, shared by every launcher: the desktop one
++// (moderngekko_launcher.cpp) and Android's (launcher_android.cpp). Each
++// setting is one row of a table in settings_ui.cpp (its config.ini value,
++// label, choices and the platforms it is offered on), drawn the same way
++// everywhere with Dear ImGui, so a new setting is added once for all of them.
++
++#include "frontend_config.hpp"
++
++#include <array>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++namespace moderngekko::frontend::ui {
++
++enum class Page { Home, Display, Picture, Stereo3D, Sound, Controls, Gameplay, Advanced, Hacks };
++
++struct SettingsState {
++  Page page = Page::Home;
++  std::string save_error;
++  // A popup was open at the end of the last frame: the Back that closed it
++  // isn't also a page Back.
++  bool popup_was_open = false;
++  // Hacks page: the code list of the game it was read for.
++  bool hacks_loaded = false;
++  std::string hacks_game;
++  std::vector<HackDefinition> hacks;
++  std::string hacks_error;
++  std::vector<std::array<char, 9>> hack_values;
++};
++
++// The look and sizes of the launchers (dark, scaled for the display).
++void ApplyStyle(float scale);
++
++// The buttons that open each settings page, wrapped to the window's width.
++void DrawPageButtons(SettingsState &state, float scale);
++
++// The open page's title and settings (nothing on Home). A change is written
++// to config.ini right away; a failure is shown on the page. game_id picks
++// the Hacks page's code list. Returns false on Home.
++bool DrawPage(SettingsState &state, ConfigResult &config,
++              const std::filesystem::path &user_directory, const std::string &game_id,
++              float scale);
++
++// The Back button at the bottom of a page; also BackPressed. Returns true
++// when it went Home.
++bool DrawBackButton(SettingsState &state, float scale);
++
++// Back pressed outside a popup or text field (gamepad B, Android Back,
++// Escape). Call once a frame, after the window's items.
++bool BackPressed(SettingsState &state);
++
++// Scrolls the current window by dragging a finger on it (Dear ImGui scrolls
++// with a wheel or a scrollbar only); call inside the window, after its items.
++void TouchScroll();
++
++} // namespace moderngekko::frontend::ui

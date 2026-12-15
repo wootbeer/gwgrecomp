@@ -1,7 +1,8 @@
 # Android port: plan
 
-Status (2026-12-15): steps 1-3 build an APK (`assembleDebug`: libmain.so, the
-game module, Sys, our defaults, touch controls); not yet run on a device.
+Status (2026-12-15): steps 1-4 build an APK (`assembleDebug`: libmain.so, the
+game module, Sys, our defaults, touch controls, the launcher); not yet run on a
+device.
 Build steps are in [README.md](README.md).
 
 ## Decisions
@@ -102,6 +103,27 @@ Build steps are in [README.md](README.md).
   rendering the layout over a 21:9 and a 16:9 gameplay frame).
 - Back opens the touch settings (auto/always/off, size, opacity), kept in
   the app's preferences.
+
+## Done in step 4 (settings)
+
+- The settings pages are one table (ModernGekko `tools/settings_ui.cpp`: each
+  setting's `config.ini` key, label, choices, one line of help and the
+  platforms it's on) drawn with Dear ImGui by both launchers: the desktop
+  one and Android's (`tools/launcher_android.cpp`). Same pages, same order,
+  same words; a setting that doesn't apply on a platform is left out there
+  (Android: no fullscreen, FPS in the title, backend choice or frame
+  generation, so no Advanced page; desktop: no touch controls).
+- Android's launcher runs in libmain before the game (`--launcher`, given by
+  `GameActivity`): an SDL window with SDL's Vulkan renderer, made again
+  after the app returns from the background, then closed before Dolphin
+  opens the game's. Back is trapped for it (a page back, or quit); touch
+  drags scroll a page.
+- The touch settings moved from Android preferences to `config.ini`
+  (`[Touch]`: `touch`, `touch_size`, `touch_opacity`); the in-game Back dialog
+  and the launcher's Controls page edit the same values.
+- Checked here: the desktop launcher (each page, saving, Back), and
+  Android's launcher built for Linux at a phone's scale (2400x1080, 2.75x):
+  layout, pages, Play handing over to the runner.
 
 ## Steps
 

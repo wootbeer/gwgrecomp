@@ -16,6 +16,8 @@ extern "C" {
 #include "descore/touch/descore_touch.h" // C, without guards of its own
 }
 
+#include "frontend_config.hpp"
+
 #include "Core/Core.h"
 #include "Core/System.h"
 #include "InputCommon/ControllerInterface/Touch/InputOverrider.h"
@@ -26,6 +28,7 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <string>
 
 namespace {
 
@@ -127,6 +130,22 @@ void Layout(int width, int height) {
                            false);
 }
 
+std::filesystem::path UserDirectory(JNIEnv *env, jstring path) {
+  const char *chars = env->GetStringUTFChars(path, nullptr);
+  std::filesystem::path result = chars ? chars : "";
+  if (chars)
+    env->ReleaseStringUTFChars(path, chars);
+  return result;
+}
+
+moderngekko::frontend::ConfigResult LoadUserConfig(JNIEnv *env, jstring path) {
+  return moderngekko::frontend::LoadConfig(UserDirectory(env, path), true);
+}
+
+jint TouchModeNumber(const std::string &mode) {
+  return mode == "always" ? 1 : mode == "off" ? 2 : 0;
+}
+
 } // namespace
 
 #define TOUCH_JNI(name) Java_io_github_wootbeer_gwgrecomp_TouchControlsView_##name
@@ -221,6 +240,39 @@ JNIEXPORT jint JNICALL TOUCH_JNI(nativePoll)(JNIEnv *, jclass) {
     SDL_Log("touch: controls hooked into player 1");
   }
   return running ? 1 : 0;
+}
+
+// The touch settings live in config.ini's [Touch] (touch, touch_size,
+// touch_opacity), with the launcher's other settings: its Controls page
+// and the in-game Back dialog change the same values.
+JNIEXPORT jintArray JNICALL TOUCH_JNI(nativeTouchSettings)(JNIEnv *env, jclass,
+                                                           jstring user_directory) {
+  moderngekko::frontend::ConfigResult config = LoadUserConfig(env, user_directory);
+  const moderngekko::frontend::ConfigResult defaults;
+  if (!config)
+    config = defaults;
+  const jint values[3] = {TouchModeNumber(config.touch), config.touch_size,
+                          config.touch_opacity};
+  jintArray result = env->NewIntArray(3);
+  if (result)
+    env->SetIntArrayRegion(result, 0, 3, values);
+  return result;
+}
+
+JNIEXPORT void JNICALL TOUCH_JNI(nativeSaveTouchSettings)(JNIEnv *env, jclass,
+                                                          jstring user_directory, jint mode,
+                                                          jint size_step, jint opacity) {
+  moderngekko::frontend::ConfigResult config = LoadUserConfig(env, user_directory);
+  if (!config) {
+    SDL_Log("touch: settings not saved, config.ini: %s", config.error.c_str());
+    return;
+  }
+  config.touch = mode == 1 ? "always" : mode == 2 ? "off" : "auto";
+  config.touch_size = std::clamp<int>(size_step, 0, 8);
+  config.touch_opacity = std::clamp<int>(opacity, 0, 100);
+  std::string error;
+  if (!moderngekko::frontend::SaveConfig(UserDirectory(env, user_directory), config, &error))
+    SDL_Log("touch: settings not saved: %s", error.c_str());
 }
 
 } // extern "C"

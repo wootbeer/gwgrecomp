@@ -320,10 +320,21 @@ for one run. `make run` and `build-windows.ps1 run` use the repository's
 Every setting can also be given on the command line for one run, without
 changing `config.ini`; see [COMMAND_LINE.md](COMMAND_LINE.md).
 
+## The launcher's settings
+
+`make launch` (or `build-windows.ps1 launch`) opens the launcher: Play,
+netplay, your disc image, and the settings in pages: **Display**,
+**Picture**, **3D**, **Sound**, **Controls**, **Gameplay**, **Advanced** and
+**Hacks**. A change is saved to `config.ini` right away and applies from the
+next Play. The Android app has the same launcher and pages (it leaves out
+what doesn't apply there, such as fullscreen and frame generation, and adds
+the touch controls to Controls). Both draw them from one table of settings
+in ModernGekko's `tools/settings_ui.cpp`, so a new setting goes there once.
+Back (Escape, a gamepad's B, Android's Back) leaves a page.
+
 ## Hacks
 
-`make launch` (or `build-windows.ps1 launch`) opens the launcher. Its
-**Hacks** page lists the Gecko codes in `user/Hacks/RGLE7D.txt` with a
+The launcher's **Hacks** page lists the Gecko codes in `user/Hacks/RGLE7D.txt` with a
 checkbox each, and a menu for codes that take a value (the Weapon
 Modifier's weapon). The choices are saved in `config.ini` as `hacks=` and
 apply from the next Play:

@@ -41,6 +41,9 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--effects-volume <n>` | `effects_volume` | `0` to `100`, default `100` |
 | `--skip-intro <mode>` | `skip_intro` | `press` (default: any button skips the safety and logo screens), `auto` (skip without a press), `off` |
 | `--scheme <scheme>` | `scheme` | `twinstick` (default), `mouse` |
+| `--set touch=<mode>` | `touch` | Android's touch controls: `auto` (default: hidden while a gamepad is connected), `always`, `off` |
+| `--set touch_size=<n>` | `touch_size` | `0` to `8` (default `2`) |
+| `--set touch_opacity=<n>` | `touch_opacity` | `0` to `100` (default `30`) |
 | `--show-fps`, `--hide-fps` | `show_fps_in_title` | `true`, `false` |
 | `--hack <name>[=<value>]` (repeatable) | `hacks` | turn on a code from `user/Hacks/RGLE7D.txt` as well as those in `config.ini`, e.g. `--hack "Weapon Modifier=2"` |
 | `--no-hacks` | | none of the codes in `config.ini` |
