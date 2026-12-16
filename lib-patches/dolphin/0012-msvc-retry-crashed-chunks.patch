@@ -1,0 +1,67 @@
+diff --git a/module-template/CMakeLists.txt b/module-template/CMakeLists.txt
+index 9f9a9fc..03b8f0f 100644
+--- a/module-template/CMakeLists.txt
++++ b/module-template/CMakeLists.txt
+@@ -168,6 +168,10 @@ if(MSVC)
+     # limit unoptimised (warning C4883, easy to miss); this lifts the limit.
+     # The module takes longer to build for it.
+     target_compile_options(${MODULE_NAME} PRIVATE /O2 /fp:strict /d2OptimizeHugeFunctions)
++    # Some cl.exe versions crash on a few of these functions; msvc_retry.py
++    # rebuilds just those files with lighter optimisation.
++    set_property(TARGET ${MODULE_NAME} PROPERTY C_COMPILER_LAUNCHER
++      "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/msvc_retry.py")
+   endif()
+ elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
+   target_compile_options(${MODULE_NAME} PRIVATE
+diff --git a/module-template/msvc_retry.py b/module-template/msvc_retry.py
+new file mode 100644
+index 0000000..ddbd60d
+--- /dev/null
++++ b/module-template/msvc_retry.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python3
++# Compiler launcher for MSVC module builds.
++#
++# cl.exe sometimes crashes (C1001 internal compiler error) or runs out of
++# memory (C1060, C1002) on the generated code's huge functions at /O2 with
++# /d2OptimizeHugeFunctions. When that happens this retries the one file with
++# lighter optimisation, /O1 and then /Od, so a compiler bug costs a little
++# speed in that block of game code instead of stopping the build.
++#
++# Usage (set by CMakeLists.txt as the C compiler launcher):
++#   msvc_retry.py <compiler> <arguments...>
++import subprocess
++import sys
++
++RETRY_ERRORS = (b"C1001", b"C1060", b"C1002", b"C1063", b"C1076")
++FALLBACKS = (["/O1"], ["/Od"])
++
++
++def run(command):
++    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++    return result.returncode, result.stdout
++
++
++def main():
++    command = sys.argv[1:]
++    if not command:
++        sys.stderr.write("msvc_retry.py: no compiler command\n")
++        return 2
++    code, output = run(command)
++    for extra in FALLBACKS:
++        if code == 0 or not any(error in output for error in RETRY_ERRORS):
++            break
++        source = next((a for a in reversed(command) if a.lower().endswith(".c")), "?")
++        sys.stderr.write("msvc_retry.py: compiler crashed on %s; retrying with %s\n"
++                         % (source, " ".join(extra)))
++        sys.stderr.flush()
++        # Later options win in cl.exe (warning D9025 notes the override).
++        code, output = run(command[:1] + command[1:] + extra + ["/wd9025"])
++    # Ninja reads /showIncludes lines from this output, so pass it on unchanged.
++    sys.stdout.buffer.write(output)
++    sys.stdout.flush()
++    return code
++
++
++if __name__ == "__main__":
++    sys.exit(main())
