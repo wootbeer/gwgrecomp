@@ -57,8 +57,12 @@ target_include_directories(lsfg PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/framegen/v3.1_include"
     "${CMAKE_CURRENT_SOURCE_DIR}/framegen/v3.1p_include")
 target_link_libraries(lsfg PUBLIC ${LSFG_VULKAN_TARGET} PRIVATE lsfg_dxbc)
+# Upstream code: its warnings (clang pragmas, shadowed names) aren't ours to
+# fix, and a host that builds with warnings as errors (Dolphin's /WX) would stop on them.
 if (MSVC)
-    target_compile_options(lsfg PRIVATE /EHsc)
+    target_compile_options(lsfg PRIVATE /EHsc /w)
+else()
+    target_compile_options(lsfg PRIVATE -w)
 endif()
 target_compile_options(lsfg PRIVATE ${LSFG_STD_INCLUDES})
 
