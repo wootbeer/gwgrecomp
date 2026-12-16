@@ -7,7 +7,10 @@
 #
 # Needs Node.js 20 or newer. The first time, wrangler opens the browser to
 # sign in to Cloudflare (the same account as your other Workers is fine).
-$ErrorActionPreference = 'Stop'
+# Not 'Stop': Windows PowerShell 5 turns anything a program writes to stderr
+# (wrangler's "Not logged in", npm's warnings) into a stopping error. Each
+# step's exit code is checked instead (Check), and real failures throw.
+$ErrorActionPreference = 'Continue'
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
@@ -22,11 +25,12 @@ Step 'Wrangler (Cloudflare''s tool)'
 Push-Location leaderboard
 npm install --no-fund --no-audit; Check 'npm install'
 $Wrangler = Join-Path (Get-Location) 'node_modules\.bin\wrangler.cmd'
-& $Wrangler whoami *> $null
+& $Wrangler whoami 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) {
+    # Not signed in, or the sign-in expired: the browser opens for it.
     & $Wrangler login; Check 'wrangler login'
 }
-& $Wrangler whoami
+& $Wrangler whoami; Check 'wrangler whoami'
 Pop-Location
 
 Step 'Join codes and public games (gwg-match)'
@@ -39,7 +43,7 @@ Push-Location leaderboard
 $toml = Get-Content wrangler.toml -Raw
 if ($toml -match 'database_id = "00000000-0000-0000-0000-000000000000"') {
     # The database: the one already there (an earlier run), or a new one.
-    $list = & $Wrangler d1 list --json 2>$null | Out-String
+    $list = & $Wrangler d1 list --json 2>&1 | Where-Object { $_ -is [string] } | Out-String
     $id = $null
     try { $id = ($list | ConvertFrom-Json | Where-Object { $_.name -eq 'gwg-leaderboard' } | Select-Object -First 1).uuid } catch {}
     if (-not $id) {
