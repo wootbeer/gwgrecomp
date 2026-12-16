@@ -25,10 +25,10 @@ index 9f9a9fc..55cb594 100644
    target_compile_options(${MODULE_NAME} PRIVATE
 diff --git a/module-template/msvc_retry.py b/module-template/msvc_retry.py
 new file mode 100644
-index 0000000..0f3485c
+index 0000000..2ca06c4
 --- /dev/null
 +++ b/module-template/msvc_retry.py
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,58 @@
 +#!/usr/bin/env python3
 +# Compiler launcher for MSVC module builds.
 +#
@@ -46,6 +46,9 @@ index 0000000..0f3485c
 +import sys
 +
 +FALLBACKS = (["/O1"], ["/Od"])
++# Failures that lighter optimisation can't help: files the compiler can't
++# open or write (C1083, e.g. an .obj still held by another cl.exe).
++NO_RETRY = (b"C1083",)
 +
 +
 +def first_error(output):
@@ -67,7 +70,7 @@ index 0000000..0f3485c
 +        return 2
 +    code, output = run(command)
 +    for extra in FALLBACKS:
-+        if code == 0:
++        if code == 0 or any(error in output for error in NO_RETRY):
 +            break
 +        source = next((a for a in reversed(command) if a.lower().endswith(".c")), "?")
 +        sys.stderr.write("msvc_retry.py: %s failed (exit %d: %s); retrying with %s\n"
