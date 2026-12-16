@@ -14,4 +14,4 @@ READS_PER_MINUTE = "120"
 [[d1_databases]]
 binding = "DB"
 database_name = "gwg-leaderboard"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "cfabc915-28f6-43b1-b7da-a43bcd7bbf5d"
