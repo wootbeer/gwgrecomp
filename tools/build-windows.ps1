@@ -58,7 +58,11 @@ $DolSha1  = 'a09042346f63a1569fe51b5a6da8b65e2c4f31db'
 $MgDir    = 'lib/ModernGekko'
 $MgBuild  = 'build/moderngekko'
 $PortBin  = "$MgBuild/moderngekko-port.exe"
-$DiscTool = "$MgBuild/Binaries/dolphin-tool.exe"
+# Dolphin puts its programs in <source>\Binary\x64 on Windows, named DolphinTool.exe.
+$DiscTool = @("$MgDir/Binary/x64/DolphinTool.exe", "$MgBuild/Binaries/DolphinTool.exe",
+              "$MgBuild/Binaries/dolphin-tool.exe") |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $DiscTool) { $DiscTool = "$MgDir/Binary/x64/DolphinTool.exe" }
 $GameDir  = "game/$GameId"
 $Modules  = 'modules'
 
