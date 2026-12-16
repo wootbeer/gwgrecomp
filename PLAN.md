@@ -326,6 +326,33 @@ To do (Android unless noted):
      Leave, so the others see "X left the game" at once rather than
      waiting out the timeout. Savestates and the F-key hotkeys are off
      online (F9 screenshot stays).
+   - **Public games and codes (2026-12-16).** As btgarecomp: the Netplay
+     page has Public game (and a lobby name) for the host and Browse public
+     games for joiners (the netplay window lists them, 6 a page, refreshed
+     every 15 s; Join joins by code). With a code or the list nobody's
+     address is shown: the host's lobby shows the code big, and its own
+     addresses only under a closed "Join without a code" fold. The builds
+     point at gwg-match / gwg-leaderboard on the wootbeer workers.dev
+     account; `tools/deploy-cloudflare.ps1` deploys both. Tested against
+     `wrangler dev`: host listed under a cleaned name ("Jösé's Lobby %s 🙂"
+     shows as "Jose's Lobby s"), joined from the list, the host's Remove
+     button removed the joiner.
+   - **Version, update check, About (2026-12-16).** `VERSION` (0.1.0) is
+     built in (MODERNGEKKO_APP_VERSION; the APK's versionName too), shown
+     on the Netplay page, the About page and the lobby window's title, and
+     is part of the netplay build check (the session and the public list
+     only match the same version). `tools/netplay/update_check.cpp`
+     (btgarecomp's, from PaxDino's) asks GitHub once a launch for
+     wootbeer/gwgrecomp's latest release and says when a newer one is out.
+     Releases need tags `v<VERSION>`.
+   - **Launcher look (2026-12-16).** Shared by the desktop launcher, Android
+     and the netplay window (settings_ui.cpp `ApplyStyle`, `BeginFrame`):
+     the game's colours (neon cyan outlines, green main actions, pink hover,
+     yellow headings and gamepad focus) over its blue grid, 20 px text (22
+     on Android), everything scaled with the window's height (x1 at 760
+     units, up to x3) so a TV at 1080 or 2160 lines gets it bigger, content
+     in a centred column at most 1280 units wide for ultrawide. Screenshots
+     checked at 1920x1080, 1024x768, 2560x1080 and 800x480.
    - **Security.** Everything from the network is treated as hostile:
      - Names and chat are folded to printable ASCII (`tools/netplay/text.cpp`:
        a strict UTF-8 decoder that drops overlong forms, surrogates and

@@ -1,0 +1,1205 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1e95066..aff2e49 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -55,6 +55,17 @@ set(MODERNGEKKO_MATCHMAKER_URL "" CACHE STRING
+ if(MODERNGEKKO_MATCHMAKER_URL)
+     add_compile_definitions(MODERNGEKKO_MATCHMAKER_URL="${MODERNGEKKO_MATCHMAKER_URL}")
+ endif()
++# The port's version ("0.1.0"), shown in the launcher and the netplay lobby
++# and part of the netplay build check, and its GitHub repository
++# ("owner/repo") for the update check (tools/netplay/update_check.cpp).
++set(MODERNGEKKO_APP_VERSION "" CACHE STRING "The port's version")
++if(MODERNGEKKO_APP_VERSION)
++    add_compile_definitions(MODERNGEKKO_APP_VERSION="${MODERNGEKKO_APP_VERSION}")
++endif()
++set(MODERNGEKKO_RELEASES_REPO "" CACHE STRING "GitHub owner/repo of the port's releases")
++if(MODERNGEKKO_RELEASES_REPO)
++    add_compile_definitions(MODERNGEKKO_RELEASES_REPO="${MODERNGEKKO_RELEASES_REPO}")
++endif()
+ set(MODERNGEKKO_DEFAULT_WINDOW_TITLE "" CACHE STRING
+     "Fixed game window title for branded builds")
+ option(MODERNGEKKO_PORTABLE_DEFAULT_GAME
+@@ -499,6 +510,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         tools/netplay/chat_overlay.cpp
+         tools/netplay/text.cpp
+         tools/netplay/http_get.cpp
++        tools/netplay/update_check.cpp
+         tools/netplay/upnp.cpp
+         tools/frontend_config.cpp
+         tools/dol_patch.cpp
+@@ -549,6 +561,8 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+             "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Android")
+         target_link_libraries(moderngekko-run PRIVATE android log)
+     else()
++        # The launcher's look for the netplay lobby (settings_ui.cpp).
++        target_sources(moderngekko-run PRIVATE tools/settings_ui.cpp)
+         set_target_properties(moderngekko-run PROPERTIES
+             OUTPUT_NAME "${MODERNGEKKO_RUNNER_OUTPUT_NAME}")
+     endif()
+@@ -622,6 +636,8 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         tools/moderngekko_launcher.cpp
+         tools/frontend_config.cpp
+         tools/settings_ui.cpp
++        tools/netplay/http_get.cpp
++        tools/netplay/update_check.cpp
+         tools/dol_patch.cpp
+         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdl3.cpp
+         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)
+@@ -645,6 +661,11 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         target_link_libraries(moderngekko-launcher PRIVATE
+             ModernGekko::Runtime discio imgui ${_moderngekko_sdl_target})
+     endif()
++    # The update check (tools/netplay/update_check.cpp).
++    if(NOT TARGET CURL::libcurl)
++        find_package(CURL REQUIRED)
++    endif()
++    target_link_libraries(moderngekko-launcher PRIVATE CURL::libcurl)
+     set_target_properties(moderngekko-launcher PROPERTIES
+         OUTPUT_NAME "${MODERNGEKKO_LAUNCHER_OUTPUT_NAME}")
+     target_compile_definitions(moderngekko-launcher PRIVATE
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 37b3745..bc08eda 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -428,6 +428,10 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       config.gpu_driver = raw_value;
+     } else if (key == "nickname")
+       config.netplay_nickname = raw_value;
++    else if (key == "listed")
++      config.netplay_public = raw_value == "1" || raw_value == "true";
++    else if (key == "lobby_name")
++      config.netplay_lobby_name = raw_value.substr(0, 64);
+     else if (key == "address")
+       config.netplay_address = raw_value;
+     else if (key == "port") {
+@@ -615,7 +619,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+       config.netplay_address.find_first_of("\r\n") != std::string::npos ||
+       config.netplay_port == 0 ||
+       config.leaderboard_url.find_first_of("\r\n") != std::string::npos ||
+-      config.leaderboard_name.find_first_of("\r\n") != std::string::npos) {
++      config.leaderboard_name.find_first_of("\r\n") != std::string::npos ||
++      config.netplay_lobby_name.find_first_of("\r\n") != std::string::npos) {
+     if (error)
+       *error = "invalid frontend settings";
+     return false;
+@@ -684,7 +689,10 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << "nickname=" << config.netplay_nickname << '\n'
+        << "address=" << config.netplay_address << '\n'
+        << "port=" << config.netplay_port << '\n'
+-       << "buffer=" << config.netplay_buffer << '\n';
++       << "buffer=" << config.netplay_buffer << '\n'
++       << "listed=" << (config.netplay_public ? 1 : 0) << '\n';
++  if (!config.netplay_lobby_name.empty())
++    file << "lobby_name=" << config.netplay_lobby_name << '\n';
+   return true;
+ }
+ 
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index b315d4c..caed5b0 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -94,6 +94,9 @@ struct ConfigResult {
+   std::string netplay_address = "127.0.0.1";
+   std::uint16_t netplay_port = 2626;
+   std::string netplay_buffer = "auto";
++  // The host: listed in the public games (the matchmaker's), by this name.
++  bool netplay_public = false;
++  std::string netplay_lobby_name;
+   std::string error;
+ 
+   explicit operator bool() const { return error.empty(); }
+diff --git a/tools/launcher_android.cpp b/tools/launcher_android.cpp
+index f6e371a..9e9a3a4 100644
+--- a/tools/launcher_android.cpp
++++ b/tools/launcher_android.cpp
+@@ -89,11 +89,11 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+   }
+   // ImGui works in the window's units; the display's scale is in pixels.
+   const float density = SDL_GetWindowPixelDensity(renderer.window);
+-  float scale = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(renderer.window));
+-  if (scale <= 0)
+-    scale = 1;
++  float display_scale = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(renderer.window));
++  if (display_scale <= 0)
++    display_scale = 1;
+   if (density > 0)
+-    scale /= density;
++    display_scale /= density;
+ 
+   IMGUI_CHECKVERSION();
+   ImGui::CreateContext();
+@@ -101,7 +101,7 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+   io.IniFilename = nullptr;
+   // Dolphin's on-screen display font, from the Sys folder (--sys-dir).
+-  ui::ApplyStyle(scale, fs::path(File::GetSysDirectory()) / "Resources" / "OSD_Font.ttf");
++  ui::ApplyStyle(display_scale, fs::path(File::GetSysDirectory()) / "Resources" / "OSD_Font.ttf");
+   ImGui_ImplSDL3_InitForSDLRenderer(renderer.window, nullptr);
+   if (!renderer.Open()) {
+     ImGui_ImplSDL3_Shutdown();
+@@ -145,9 +145,10 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+     ImGui_ImplSDLRenderer3_NewFrame();
+     ImGui_ImplSDL3_NewFrame();
+     ImGui::NewFrame();
+-    const ImGuiViewport *viewport = ImGui::GetMainViewport();
+-    ImGui::SetNextWindowPos(viewport->WorkPos);
+-    ImGui::SetNextWindowSize(viewport->WorkSize);
++    ImVec2 content_pos, content_size;
++    const float scale = ui::BeginFrame(&content_pos, &content_size);
++    ImGui::SetNextWindowPos(content_pos);
++    ImGui::SetNextWindowSize(content_size);
+     ImGui::Begin("Launcher", nullptr,
+                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                      ImGuiWindowFlags_NoSavedSettings);
+@@ -229,6 +230,8 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+     // Every player starts from the same boot, so no savestate.
+     if (netplay == ui::NetplayAction::Host) {
+       arguments.emplace_back("--netplay-host");
++    } else if (netplay == ui::NetplayAction::Browse) {
++      arguments.emplace_back("--netplay-browse");
+     } else {
+       arguments.emplace_back("--netplay-join");
+       arguments.emplace_back(config.netplay_address);
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index f9f237f..01ebae2 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -549,9 +549,9 @@ int main(int argc, char** argv)
+   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
+     return 1;
+ 
+-  const float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+-  SDL_Window* window = SDL_CreateWindow(MODERNGEKKO_FRONTEND_NAME, static_cast<int>(820 * scale),
+-                                        static_cast<int>(700 * scale),
++  const float display_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
++  SDL_Window* window = SDL_CreateWindow(MODERNGEKKO_FRONTEND_NAME, static_cast<int>(960 * display_scale),
++                                        static_cast<int>(760 * display_scale),
+                                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+   if (!window)
+   {
+@@ -578,7 +578,7 @@ int main(int argc, char** argv)
+   io.IniFilename = nullptr;
+   // Dolphin's on-screen display font, in the Sys folder beside the program.
+   moderngekko::frontend::ui::ApplyStyle(
+-      scale, release_directory / "Sys" / "Resources" / "OSD_Font.ttf");
++      display_scale, release_directory / "Sys" / "Resources" / "OSD_Font.ttf");
+   ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+   ImGui_ImplSDLRenderer3_Init(renderer);
+ 
+@@ -718,6 +718,7 @@ int main(int argc, char** argv)
+   };
+   bool done = false;
+   LaunchMode launch_mode = LaunchMode::None;
++  bool netplay_browse = false;
+   while (!done)
+   {
+     bool controllers_changed = false;
+@@ -764,9 +765,10 @@ int main(int argc, char** argv)
+     ImGui_ImplSDLRenderer3_NewFrame();
+     ImGui_ImplSDL3_NewFrame();
+     ImGui::NewFrame();
+-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+-    ImGui::SetNextWindowPos(viewport->WorkPos);
+-    ImGui::SetNextWindowSize(viewport->WorkSize);
++    ImVec2 content_pos, content_size;
++    const float scale = ui::BeginFrame(&content_pos, &content_size);
++    ImGui::SetNextWindowPos(content_pos);
++    ImGui::SetNextWindowSize(content_size);
+     ImGui::Begin(MODERNGEKKO_FRONTEND_NAME " Launcher", nullptr,
+                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                      ImGuiWindowFlags_NoSavedSettings);
+@@ -854,6 +856,7 @@ int main(int argc, char** argv)
+       if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
+       {
+         launch_mode = action == ui::NetplayAction::Host ? LaunchMode::Host : LaunchMode::Join;
++        netplay_browse = action == ui::NetplayAction::Browse;
+         done = true;
+       }
+       else
+@@ -1018,8 +1021,13 @@ int main(int argc, char** argv)
+         argument_storage.emplace_back("--netplay-host");
+       else if (launch_mode == LaunchMode::Join)
+       {
+-        argument_storage.emplace_back("--netplay-join");
+-        argument_storage.emplace_back(config.netplay_address);
++        if (netplay_browse)
++          argument_storage.emplace_back("--netplay-browse");
++        else
++        {
++          argument_storage.emplace_back("--netplay-join");
++          argument_storage.emplace_back(config.netplay_address);
++        }
+       }
+       if (launch_mode == LaunchMode::Host || launch_mode == LaunchMode::Join)
+       {
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 16346f9..f61de37 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -66,8 +66,9 @@ void Usage() {
+                "       [--mods <directory>] [--no-mods]\n"
+                "       [--wayland] [-X11] [--headless] [--allow-interpreter]\n"
+                "       [--cache-affinity | --no-cache-affinity]\n"
+-               "       [--netplay-host | --netplay-join <host>] "
++               "       [--netplay-host | --netplay-join <host|code> | --netplay-browse] "
+                "[--netplay-port <port>]\n"
++               "       [--netplay-public <lobby name> | --netplay-private]\n"
+                "       [--nickname <name>] [--buffer <auto|1-20>] "
+                "[--controller <device>]...\n"
+                "       Settings for this run (config.ini is not changed):\n"
+@@ -276,6 +277,9 @@ int RunMain(int argc, char **argv) {
+   std::string netplay_nickname;
+   std::string netplay_buffer;
+   std::vector<std::string> netplay_controllers;
++  bool netplay_browse = false;
++  std::optional<bool> netplay_listed;
++  std::string netplay_lobby_name;
+   for (int i = 1; i < argc; ++i) {
+     const std::string arg = argv[i];
+     const auto value = [&](const char *option) -> const char * {
+@@ -436,6 +440,14 @@ int RunMain(int argc, char **argv) {
+     else if (arg == "--netplay-join") {
+       netplay_role = moderngekko::frontend::NetplayRole::Join;
+       netplay_address = value("--netplay-join");
++    } else if (arg == "--netplay-browse") {
++      netplay_role = moderngekko::frontend::NetplayRole::Join;
++      netplay_browse = true;
++    } else if (arg == "--netplay-public") {
++      netplay_listed = true;
++      netplay_lobby_name = value("--netplay-public");
++    } else if (arg == "--netplay-private") {
++      netplay_listed = false;
+     } else if (arg == "--netplay-port") {
+       const std::string port_value = value("--netplay-port");
+       unsigned int port = 0;
+@@ -709,6 +721,10 @@ int RunMain(int argc, char **argv) {
+                            : netplay_nickname;
+     options.buffer = netplay_buffer.empty() ? frontend_config.netplay_buffer
+                                             : netplay_buffer;
++    options.listed = netplay_listed.value_or(frontend_config.netplay_public);
++    options.lobby_name = netplay_lobby_name.empty() ? frontend_config.netplay_lobby_name
++                                                    : netplay_lobby_name;
++    options.browse = netplay_browse;
+     const std::vector<std::string> configured_controllers =
+         moderngekko::frontend::ReadConfiguredControllers(config.user_directory);
+     options.controllers =
+diff --git a/tools/netplay/chat_overlay.cpp b/tools/netplay/chat_overlay.cpp
+index 8401f5b..5587602 100644
+--- a/tools/netplay/chat_overlay.cpp
++++ b/tools/netplay/chat_overlay.cpp
+@@ -217,6 +217,16 @@ namespace {
+         if (display.x <= 0 || display.y <= 0) {
+             return;
+         }
++        // The launcher's look over the game: neon cyan outlines.
++        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.20f, 0.90f, 1.00f, 0.85f));
++        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.5f);
++        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f);
++        struct PopStyle {
++            ~PopStyle() {
++                ImGui::PopStyleVar(2);
++                ImGui::PopStyleColor();
++            }
++        } pop_style;
+         const float pad = ImGui::GetFontSize() * 0.75f;
+         const mgnet::Status status = mgnet::status();
+         auto now = clock::now();
+diff --git a/tools/netplay/session.cpp b/tools/netplay/session.cpp
+index 240f008..2b964ca 100644
+--- a/tools/netplay/session.cpp
++++ b/tools/netplay/session.cpp
+@@ -1841,7 +1841,20 @@ bool mgnet::join_by_code(const std::string& text, std::string& error) {
+ 
+ void mgnet::set_public(bool listed, const std::string& name) {
+     host_public = listed;
+-    host_name = name;
++    // As the list shows it: name_char's, single spaces, 24 at most (the
++    // service cleans it again, and so does every game that lists it).
++    host_name.clear();
++    for (char c : mgnet::to_ascii(name)) {
++        if (name_char(c) && host_name.size() < 24 && !(c == ' ' && (host_name.empty() || host_name.back() == ' '))) {
++            host_name.push_back(c);
++        }
++    }
++    while (!host_name.empty() && host_name.back() == ' ') {
++        host_name.pop_back();
++    }
++    if (host_name.empty()) {
++        host_name = "Geometry Wars game";
++    }
+ }
+ 
+ void mgnet::refresh_public_games() {
+diff --git a/tools/netplay/update_check.cpp b/tools/netplay/update_check.cpp
+new file mode 100644
+index 0000000..0e62bd5
+--- /dev/null
++++ b/tools/netplay/update_check.cpp
+@@ -0,0 +1,110 @@
++// The update check (update_check.h): GitHub's latest release of the port, its
++// tag ("v0.1.12") compared with this build's version, number by number. Only
++// the tag is read from the answer, as text.
++#include "update_check.h"
++
++#include "http.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cctype>
++#include <cstdlib>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace {
++#ifdef MODERNGEKKO_APP_VERSION
++constexpr const char *kVersion = MODERNGEKKO_APP_VERSION;
++#else
++constexpr const char *kVersion = "";
++#endif
++#ifdef MODERNGEKKO_RELEASES_REPO
++constexpr const char *kRepo = MODERNGEKKO_RELEASES_REPO; // "owner/repo"
++#else
++constexpr const char *kRepo = "";
++#endif
++
++std::mutex mutex;
++std::string found; // under mutex
++std::atomic<bool> started{false};
++
++// "v0.1.12-beta" -> 0, 1, 12: the first run of digits and dots.
++std::vector<int> numbers(const std::string &text) {
++  std::vector<int> out;
++  size_t i = 0;
++  while (i < text.size() && !std::isdigit(static_cast<unsigned char>(text[i])))
++    i++;
++  while (i < text.size() && out.size() < 4) {
++    const size_t start = i;
++    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i])) && i - start < 6)
++      i++;
++    if (i == start)
++      break;
++    out.push_back(std::atoi(text.substr(start, i - start).c_str()));
++    if (i >= text.size() || text[i] != '.')
++      break;
++    i++;
++  }
++  return out;
++}
++
++bool is_newer(const std::vector<int> &a, const std::vector<int> &b) {
++  for (size_t i = 0; i < std::max(a.size(), b.size()); i++) {
++    const int x = i < a.size() ? a[i] : 0, y = i < b.size() ? b[i] : 0;
++    if (x != y)
++      return x > y;
++  }
++  return false;
++}
++
++// "tag_name":"v0.1.12" from GitHub's JSON: letters, digits and .-_ only.
++std::string tag_of(const std::string &json) {
++  size_t at = json.find("\"tag_name\"");
++  if (at == std::string::npos)
++    return "";
++  at = json.find(':', at);
++  at = at == std::string::npos ? at : json.find('"', at + 1);
++  if (at == std::string::npos)
++    return "";
++  std::string tag;
++  for (size_t i = at + 1; i < json.size() && json[i] != '"' && tag.size() < 24; i++) {
++    const char c = json[i];
++    if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_')
++      tag.push_back(c);
++  }
++  return tag;
++}
++} // namespace
++
++std::string mgnet::update::current() {
++  return *kVersion ? kVersion : "dev";
++}
++
++std::string mgnet::update::releases_url() {
++  return *kRepo ? "github.com/" + std::string(kRepo) + "/releases" : "";
++}
++
++void mgnet::update::check() {
++  if (!*kRepo || !*kVersion || started.exchange(true))
++    return;
++  const std::string mine = kVersion;
++  std::thread([mine] {
++    std::string body;
++    if (!mgnet::http::get("https://api.github.com/repos/" + std::string(kRepo) + "/releases/latest", body, 10))
++      return;
++    const std::vector<int> latest = numbers(tag_of(body)), ours = numbers(mine);
++    if (latest.empty() || ours.empty() || !is_newer(latest, ours))
++      return;
++    std::string text;
++    for (size_t i = 0; i < latest.size(); i++)
++      text += (i ? "." : "") + std::to_string(latest[i]);
++    std::lock_guard lock{mutex};
++    found = text;
++  }).detach();
++}
++
++std::string mgnet::update::newer() {
++  std::lock_guard lock{mutex};
++  return found;
++}
+diff --git a/tools/netplay/update_check.h b/tools/netplay/update_check.h
+new file mode 100644
+index 0000000..70306b1
+--- /dev/null
++++ b/tools/netplay/update_check.h
+@@ -0,0 +1,24 @@
++#ifndef MGNET_UPDATE_CHECK_H
++#define MGNET_UPDATE_CHECK_H
++
++#include <string>
++
++// Is a newer version out? (update_check.cpp, from btgarecomp's, itself from
++// PaxDino's): one anonymous request to GitHub for the port's latest release,
++// off the UI's thread, at most once a launch. Nothing is downloaded or
++// installed; the Netplay page and the lobby just say so, since everyone in a
++// game needs the same build.
++namespace mgnet::update {
++    // This build's version ("0.1.0"; MODERNGEKKO_APP_VERSION), "dev" without.
++    std::string current();
++    // Where the releases are ("github.com/<owner>/<repo>/releases"), or "".
++    std::string releases_url();
++    // Starts the check (once; later calls do nothing; nothing without a
++    // releases repository built in).
++    void check();
++    // The newer release's version ("0.1.1") once the check found one; "" while
++    // it runs, if this build is the latest, or if GitHub couldn't be reached.
++    std::string newer();
++}
++
++#endif
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index 3d3d815..a25df3d 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -6,6 +6,7 @@
+ #include "netplay/messages.h"
+ #include "netplay/session.h"
+ #include "netplay/settings.h"
++#include "netplay/update_check.h"
+ #include "netplay/upnp.h"
+ 
+ #include "Common/FileUtil.h"
+@@ -16,9 +17,7 @@
+ 
+ #include <SDL3/SDL.h>
+ #include <imgui.h>
+-#ifdef __ANDROID__
+ #include "settings_ui.hpp"
+-#endif
+ #include <imgui_impl_sdl3.h>
+ #include <imgui_impl_sdlrenderer3.h>
+ 
+@@ -54,7 +53,7 @@ std::string NetplayTitle(const char *suffix) {
+ #endif
+   if (title.empty())
+     title = "ModernGekko";
+-  return title + " Netplay" + suffix;
++  return title + " Netplay (version " + mgnet::update::current() + ")" + suffix;
+ }
+ 
+ struct ControllerOption {
+@@ -113,8 +112,8 @@ public:
+ #else
+     m_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+     m_window = SDL_CreateWindow(
+-        NetplayTitle(" Lobby").c_str(), static_cast<int>(820 * m_scale),
+-        static_cast<int>(600 * m_scale),
++        NetplayTitle(" Lobby").c_str(), static_cast<int>(960 * m_scale),
++        static_cast<int>(720 * m_scale),
+         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+     if (!m_window)
+       return false;
+@@ -124,13 +123,8 @@ public:
+     ImGuiIO &io = ImGui::GetIO();
+     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+     io.IniFilename = nullptr;
+-#ifdef __ANDROID__
++    // The launcher's look (settings_ui.cpp), on every platform.
+     ui::ApplyStyle(m_scale, fs::path(File::GetSysDirectory()) / "Resources" / "OSD_Font.ttf");
+-#else
+-    ImGui::StyleColorsDark();
+-    ImGui::GetStyle().ScaleAllSizes(m_scale);
+-    ImGui::GetStyle().FontScaleDpi = m_scale;
+-#endif
+     ImGui_ImplSDL3_InitForSDLRenderer(m_window, nullptr);
+     m_open = true;
+     return OpenRenderer();
+@@ -243,9 +237,18 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+     return false;
+   }
+   const bool hosting = options.role == NetplayRole::Host;
+-  const float scale = window.Scale();
+   const std::string lan = mgnet::lan_address();
+   bool started = false;
++  mgnet::update::check();
++  // Browsing the public games until one is picked (then joining it).
++  bool browsing = options.browse;
++  std::string joining_text = mgnet::looks_like_code(options.address)
++                                 ? "Joining with code " + options.address
++                                 : "Joining " + options.address;
++  std::string browse_problem;
++  std::size_t browse_page = 0;
++  bool addresses_opened = false; // the host's fold, opened once there's no code to give
++  auto last_list = std::chrono::steady_clock::now() - std::chrono::hours(1);
+   std::array<char, 512> chat_draft{};
+   std::string chat_problem;
+   size_t chat_seen = 0;
+@@ -253,7 +256,7 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+     bool draw = true;
+     if (!window.Frame(&draw))
+       break;
+-    const mgnet::Lobby lobby = mgnet::poll_lobby();
++    const mgnet::Lobby lobby = browsing ? mgnet::Lobby::Idle : mgnet::poll_lobby();
+     if (!hosting && lobby == mgnet::Lobby::Go) {
+       started = true;
+       break;
+@@ -261,33 +264,137 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+     if (!draw)
+       continue;
+ 
+-    const ImGuiViewport *viewport = ImGui::GetMainViewport();
+-    ImGui::SetNextWindowPos(viewport->WorkPos);
+-    ImGui::SetNextWindowSize(viewport->WorkSize);
++    ImVec2 content_pos, content_size;
++    const float scale = ui::BeginFrame(&content_pos, &content_size);
++    ImGui::SetNextWindowPos(content_pos);
++    ImGui::SetNextWindowSize(content_size);
+     ImGui::Begin(NetplayTitle("").c_str(), nullptr,
+                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                      ImGuiWindowFlags_NoSavedSettings);
+-    const ImVec2 button(150 * scale, 38 * scale);
++    const ImVec2 button(170 * scale, 46 * scale);
+     bool leave = false;
+     const ImVec4 red(1.0f, 0.35f, 0.3f, 1.0f);
++    if (browsing) {
++      // The public games: every 15 seconds, or Refresh. Only a code and a
++      // name come from the service (no addresses until one is joined).
++      const auto now = std::chrono::steady_clock::now();
++      if (now - last_list >= std::chrono::seconds(15)) {
++        mgnet::refresh_public_games();
++        last_list = now;
++      }
++      std::vector<mgnet::PublicGame> games;
++      const mgnet::ListState state = mgnet::public_games(games);
++      ImGui::TextUnformatted("Public games");
++      ImGui::SameLine();
++      if (ImGui::SmallButton("Refresh")) {
++        mgnet::refresh_public_games();
++        last_list = now;
++      }
++      ImGui::Separator();
++      if (state == mgnet::ListState::Failed)
++        ImGui::TextColored(red, "%s", "Couldn't get the list. Check your internet connection.");
++      else if (state == mgnet::ListState::Done && games.empty())
++        ImGui::TextDisabled("None open right now. Host one with Public game on.");
++      else if (games.empty())
++        ImGui::TextDisabled("Looking...");
++      constexpr std::size_t kPage = 6;
++      const std::size_t pages = std::max<std::size_t>(1, (games.size() + kPage - 1) / kPage);
++      browse_page = std::min(browse_page, pages - 1);
++      std::string picked, picked_name;
++      if (!games.empty() && ImGui::BeginTable("games", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
++        ImGui::TableSetupColumn("Game", ImGuiTableColumnFlags_WidthStretch);
++        ImGui::TableSetupColumn("Players", ImGuiTableColumnFlags_WidthFixed, 90 * scale);
++        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 110 * scale);
++        ImGui::TableHeadersRow();
++        for (std::size_t i = browse_page * kPage; i < std::min(games.size(), (browse_page + 1) * kPage); i++) {
++          const mgnet::PublicGame &game = games[i];
++          ImGui::PushID(static_cast<int>(i));
++          ImGui::TableNextRow();
++          ImGui::TableSetColumnIndex(0);
++          ImGui::TextUnformatted(game.name.c_str());
++          ImGui::TableSetColumnIndex(1);
++          ImGui::Text("%d / 4", game.players);
++          ImGui::TableSetColumnIndex(2);
++          if (ImGui::Button("Join", ImVec2(-FLT_MIN, 0))) {
++            picked = game.code;
++            picked_name = game.name;
++          }
++          ImGui::PopID();
++        }
++        ImGui::EndTable();
++      }
++      if (pages > 1) {
++        ImGui::BeginDisabled(browse_page == 0);
++        if (ImGui::Button("Previous"))
++          browse_page--;
++        ImGui::EndDisabled();
++        ImGui::SameLine();
++        ImGui::Text("Page %zu of %zu", browse_page + 1, pages);
++        ImGui::SameLine();
++        ImGui::BeginDisabled(browse_page + 1 >= pages);
++        if (ImGui::Button("Next"))
++          browse_page++;
++        ImGui::EndDisabled();
++      }
++      if (!browse_problem.empty())
++        ImGui::TextColored(red, "%s", browse_problem.c_str());
++      if (!picked.empty()) {
++        std::string problem;
++        if (mgnet::join_by_code(picked, problem)) {
++          browsing = false;
++          browse_problem.clear();
++          joining_text = "Joining " + picked_name;
++          std::cerr << "netplay: joining a public game\n";
++        } else {
++          browse_problem = problem;
++        }
++      }
++      ImGui::Spacing();
++      leave = ImGui::Button("Back", button);
++#ifdef __ANDROID__
++      ui::TouchScroll();
++#endif
++      leave |= ImGui::IsKeyPressed(ImGuiKey_AppBack, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
++      ImGui::End();
++      window.Present();
++      if (leave)
++        break;
++      continue;
++    }
+     if (hosting) {
+-      ImGui::Text("Hosting on UDP port %u", options.port);
+-      if (!lan.empty())
+-        ImGui::Text("On your network: %s", lan.c_str());
+       const std::string code = mgnet::join_code();
+-      if (!code.empty())
++      if (!code.empty()) {
++        ImGui::SetWindowFontScale(1.8f);
+         ImGui::Text("Join code: %s", code.c_str());
++        ImGui::SetWindowFontScale(1.0f);
++        ImGui::TextDisabled("Give it to the other players: they type it under Join. "
++                            "Nobody sees anyone's address.");
++      }
++      if (options.listed)
++        ImGui::TextDisabled("Listed in the public games.");
+       const std::string note = mgnet::join_code_note();
+       if (!note.empty())
+         ImGui::TextWrapped("%s", note.c_str());
+-      const std::string upnp = mgnet::upnp::status();
+-      if (!upnp.empty())
+-        ImGui::TextWrapped("%s", upnp.c_str());
++      // Addresses only on request (they'd show on a stream or a screenshot),
++      // and open from the start only if there's no code to give instead.
++      const bool no_code = code.empty() && note.rfind("Getting", 0) != 0;
++      if (no_code && !addresses_opened) {
++        ImGui::SetNextItemOpen(true); // the only way in now
++        addresses_opened = true;
++      }
++      if (ImGui::CollapsingHeader("Join without a code (shows your addresses)")) {
++        ImGui::Text("Hosting on UDP port %u", options.port);
++        if (!lan.empty())
++          ImGui::Text("On your network: %s", lan.c_str());
++        const std::string upnp = mgnet::upnp::status();
++        if (!upnp.empty())
++          ImGui::TextWrapped("%s", upnp.c_str());
++      }
+       const std::string version = mgnet::version_note_text();
+       if (!version.empty())
+         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", version.c_str());
+     } else {
+-      ImGui::Text("Joining %s", options.address.c_str());
++      ImGui::TextUnformatted(joining_text.c_str());
+       if (lobby == mgnet::Lobby::Waiting) {
+         ImGui::TextUnformatted(mgnet::host_settings_text().empty() || !mgnet::joiner_accepted()
+                                    ? "Connecting to the host..."
+@@ -301,6 +408,11 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+     }
+     if (lobby == mgnet::Lobby::Failed)
+       ImGui::TextColored(red, "%s", mgnet::lobby_error_text().c_str());
++    if (const std::string newer = mgnet::update::newer(); !newer.empty())
++      ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
++                         "Version %s is out (you have %s). Everyone in a game needs the same: %s",
++                         newer.c_str(), mgnet::update::current().c_str(),
++                         mgnet::update::releases_url().c_str());
+     ImGui::Separator();
+ 
+     // The players: everyone in the lobby, with how they're connected.
+@@ -357,12 +469,12 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+ 
+     if (hosting) {
+       ImGui::BeginDisabled(!any_ready);
+-      if (ImGui::Button("Start", button) && mgnet::host_start())
++      if (ui::PrimaryButton("Start", button.x, button.y) && mgnet::host_start())
+         started = true;
+       ImGui::EndDisabled();
+       ImGui::SameLine();
+     } else if (lobby == mgnet::Lobby::Found) {
+-      if (ImGui::Button("Ready", button))
++      if (ui::PrimaryButton("Ready", button.x, button.y))
+         mgnet::accept();
+       ImGui::SameLine();
+     }
+@@ -451,8 +563,8 @@ std::string VersionText(const RuntimeConfig &runtime_config, const GameMetadata
+   for (const char c : fingerprint)
+     hash = (hash ^ static_cast<std::uint8_t>(c)) * 0x100000001B3ull;
+   char text[80];
+-  std::snprintf(text, sizeof(text), "%.7s %016llx", Common::GetScmRevGitStr().c_str(),
+-                static_cast<unsigned long long>(hash));
++  std::snprintf(text, sizeof(text), "%.16s %.7s %016llx", mgnet::update::current().c_str(),
++                Common::GetScmRevGitStr().c_str(), static_cast<unsigned long long>(hash));
+   return text;
+ }
+ } // namespace
+@@ -505,13 +617,15 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+     if (options.buffer != "auto")
+       delay = static_cast<std::uint32_t>(std::clamp(std::atoi(options.buffer.c_str()), 1, 8));
+     mgnet::set_delay_choice(delay);
++    mgnet::set_public(options.listed, options.lobby_name.empty() ? options.nickname + "'s game"
++                                                                 : options.lobby_name);
+     std::string error;
+     std::cerr << "netplay: hosting on UDP port " << options.port << '\n';
+     if (!mgnet::host(options.port, error)) {
+       std::cerr << "netplay: " << error << '\n';
+       return finish(static_cast<int>(NetplayExitCode::Failed));
+     }
+-  } else {
++  } else if (!options.browse) {
+     std::string error;
+     const bool ok = mgnet::looks_like_code(options.address)
+                         ? mgnet::join_by_code(options.address, error)
+diff --git a/tools/netplay_session.hpp b/tools/netplay_session.hpp
+index 95bbb36..6b068c3 100644
+--- a/tools/netplay_session.hpp
++++ b/tools/netplay_session.hpp
+@@ -32,6 +32,11 @@ struct NetplayOptions {
+   std::string nickname = "Player";
+   std::string buffer = "auto";
+   std::vector<std::string> controllers;
++  // The host: listed in the public games, by this name.
++  bool listed = false;
++  std::string lobby_name;
++  // The joiner: pick a public game first (no address).
++  bool browse = false;
+ };
+ 
+ // The Dolphin device name ("SDL/0/<name>") of the first SDL gamepad, or
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index d538ed7..718180e 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -10,6 +10,7 @@
+ #ifdef __ANDROID__
+ #include "gpu_driver.hpp"
+ #endif
++#include "netplay/update_check.h"
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -259,6 +260,7 @@ constexpr PageInfo kPages[] = {
+     {Page::Advanced, "Advanced"}, {Page::Hacks, "Hacks"},       {Page::Online, "Online"},
+     {Page::Netplay, "Netplay"},
+     {Page::Disc, "Game disc"},
++    {Page::About, "About"},
+ };
+ 
+ const char *Title(Page page) {
+@@ -279,7 +281,7 @@ bool Offered(const Setting &setting) {
+ bool PageOffered(Page page) {
+   if (page == Page::Hacks)
+     return true;
+-  if (page == Page::Netplay)
++  if (page == Page::Netplay || page == Page::About)
+     return true;
+   if (page == Page::Disc)
+     return kHere == kDesktop;
+@@ -501,6 +503,55 @@ void RowHelp(const char *help) {
+ 
+ void EndRows() { ImGui::EndTable(); }
+ 
++// This build's version, and a newer release if the update check found one
++// (everyone in a game needs the same build).
++static void DrawVersionLine() {
++  mgnet::update::check();
++  const std::string newer = mgnet::update::newer();
++  ImGui::TextDisabled("Version %s", mgnet::update::current().c_str());
++  if (!newer.empty()) {
++    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
++                       "Version %s is out. Everyone in a game needs the same one:", newer.c_str());
++    const std::string url = "https://" + mgnet::update::releases_url();
++    ImGui::TextLinkOpenURL(url.c_str(), url.c_str());
++  }
++}
++
++namespace {
++void Link(const char *label, const char *url) {
++  ImGui::Bullet();
++  ImGui::TextLinkOpenURL(label, url);
++}
++} // namespace
++
++static void DrawAbout(float scale) {
++  (void)scale;
++  ImGui::TextUnformatted("Geometry Wars: Galaxies, recompiled");
++  DrawVersionLine();
++  ImGui::Spacing();
++  ImGui::TextWrapped("wootbeer's native port of the Wii game, made by static recompilation. "
++                     "It needs your own copy of the game: no game data comes with it.");
++  ImGui::Spacing();
++  Link("wootbeer on GitHub", "https://github.com/wootbeer");
++  Link("This port: source, releases and bug reports", "https://github.com/wootbeer/gwgrecomp");
++  Link("Releases", "https://github.com/wootbeer/gwgrecomp/releases");
++  ImGui::Spacing();
++  ImGui::SeparatorText("Built with");
++  Link("ModernGekko", "https://github.com/ExpansionPak/ModernGekko");
++  Link("DolRecomp", "https://github.com/ExpansionPak/DolRecomp");
++  Link("Dolphin (GPL-2.0-or-later)", "https://dolphin-emu.org");
++  Link("lsfg-vk (MIT) and DXVK's shader compiler (zlib)", "https://github.com/PancakeTAS/lsfg-vk");
++  Link("SDL, Dear ImGui, libcurl", "https://www.libsdl.org");
++  ImGui::Bullet();
++  ImGui::TextWrapped("Netplay from wootbeer's BattleTanx: Global Assault Recompiled; hacks: Gecko codes by Corey64");
++  ImGui::Spacing();
++  ImGui::SeparatorText("License");
++  ImGui::TextWrapped("GPL-3.0. Geometry Wars is a trademark of its owners; this project isn't "
++                     "affiliated with or endorsed by them. Lossless Scaling is not included: "
++                     "frame generation uses your own copy.");
++  Link("COPYING", "https://github.com/wootbeer/gwgrecomp/blob/main/COPYING");
++}
++
+ NetplayAction DrawNetplay(SettingsState &state, ConfigResult &config, const fs::path &user_directory,
+                           float scale, const std::string &why_not) {
+   if (!state.netplay_loaded) {
+@@ -509,6 +560,8 @@ NetplayAction DrawNetplay(SettingsState &state, ConfigResult &config, const fs::
+                   config.netplay_nickname.c_str());
+     std::snprintf(state.netplay_address.data(), state.netplay_address.size(), "%s",
+                   config.netplay_address.c_str());
++    std::snprintf(state.netplay_lobby_name.data(), state.netplay_lobby_name.size(), "%s",
++                  config.netplay_lobby_name.c_str());
+   }
+   bool changed = false;
+   if (BeginRows("netplay")) {
+@@ -527,11 +580,32 @@ NetplayAction DrawNetplay(SettingsState &state, ConfigResult &config, const fs::
+       config.netplay_nickname = state.netplay_nickname.data();
+     changed |= ImGui::IsItemDeactivatedAfterEdit();
+     RowHelp("Letters, digits and ' ! ? . , : ( ) _ - only, 12 at most.");
++    Row("Public game");
++    if (ImGui::Checkbox("##public", &config.netplay_public))
++      changed = true;
++    RowHelp("When you host: listed under Browse public games for anyone to join. Off: only "
++            "people you give the join code to.");
++    if (config.netplay_public) {
++      Row("Lobby name");
++      // As the list shows it (netplay/session.cpp cleans it again).
++      if (ImGui::InputTextWithHint("##lobby_name", "Geometry Wars game", state.netplay_lobby_name.data(),
++                                   state.netplay_lobby_name.size(), ImGuiInputTextFlags_CallbackCharFilter,
++                                   [](ImGuiInputTextCallbackData *data) {
++                                     const ImWchar c = data->EventChar;
++                                     const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++                                                     (c >= '0' && c <= '9') ||
++                                                     (c < 0x80 && c != 0 && std::strchr(" '!?.,:()_-", static_cast<char>(c)) != nullptr);
++                                     return ok ? 0 : 1;
++                                   }))
++        config.netplay_lobby_name = state.netplay_lobby_name.data();
++      changed |= ImGui::IsItemDeactivatedAfterEdit();
++      RowHelp("What the public list shows, 24 characters at most.");
++    }
+     Row("Join code or address");
+     if (ImGui::InputText("##address", state.netplay_address.data(), state.netplay_address.size()))
+       config.netplay_address = state.netplay_address.data();
+     changed |= ImGui::IsItemDeactivatedAfterEdit();
+-    RowHelp("To join: the code the host's lobby shows, or their IP address or name.");
++    RowHelp("To join: the code the host's lobby shows, or their IP address. Or browse the public games below.");
+     Row("UDP port");
+     int port = config.netplay_port;
+     if (ImGui::InputInt("##port", &port))
+@@ -558,14 +632,18 @@ NetplayAction DrawNetplay(SettingsState &state, ConfigResult &config, const fs::
+   if (changed)
+     Save(state, user_directory, config);
+   RowHelp("Every player needs the same disc, release and hacks.");
++  DrawVersionLine();
+   ImGui::Spacing();
+   NetplayAction action = NetplayAction::None;
+   ImGui::BeginDisabled(!why_not.empty());
+-  if (ImGui::Button("Host", ImVec2(180 * scale, 42 * scale)))
++  if (PrimaryButton("Host", 180 * scale, 48 * scale))
+     action = NetplayAction::Host;
+   ImGui::SameLine();
+-  if (ImGui::Button("Join", ImVec2(180 * scale, 42 * scale)))
++  if (PrimaryButton("Join", 180 * scale, 48 * scale))
+     action = NetplayAction::Join;
++  ImGui::SameLine();
++  if (ImGui::Button("Browse public games", ImVec2(280 * scale, 48 * scale)))
++    action = NetplayAction::Browse;
+   ImGui::EndDisabled();
+   if (!why_not.empty())
+     ImGui::TextDisabled("%s", why_not.c_str());
+@@ -723,71 +801,162 @@ void DrawHacks(SettingsState &state, ConfigResult &config, const fs::path &user_
+ }
+ } // namespace
+ 
+-// The game's colours: its grid's blue and its HUD's green.
+-constexpr ImVec4 kGreen(0.50f, 0.95f, 0.32f, 1.0f);
+-constexpr ImVec4 kGreenHover(0.62f, 1.00f, 0.45f, 1.0f);
+-constexpr ImVec4 kGreenDark(0.30f, 0.70f, 0.18f, 1.0f);
++// Geometry Wars' colours: neon on black. The grid's blue and cyan, the
++// player ship's and the HUD's green, the pink and magenta of the enemies,
++// the score's yellow.
++constexpr ImVec4 kGreen(0.40f, 1.00f, 0.35f, 1.0f);
++constexpr ImVec4 kGreenHover(0.62f, 1.00f, 0.55f, 1.0f);
++constexpr ImVec4 kGreenDark(0.16f, 0.72f, 0.20f, 1.0f);
++constexpr ImVec4 kCyan(0.20f, 0.90f, 1.00f, 1.0f);
++constexpr ImVec4 kPink(1.00f, 0.25f, 0.75f, 1.0f);
++constexpr ImVec4 kYellow(1.00f, 0.88f, 0.25f, 1.0f);
++constexpr ImVec4 kGridBlue(0.10f, 0.22f, 0.65f, 1.0f);
++
++namespace {
++ImGuiStyle g_base_style; // ApplyStyle's, before scaling
++float g_display_scale = 1.0f;
++float g_applied_scale = 0.0f;
++
++void ScaleStyle(float scale) {
++  if (std::abs(scale - g_applied_scale) < 0.01f)
++    return;
++  g_applied_scale = scale;
++  ImGuiStyle &style = ImGui::GetStyle();
++  const float font_base = style.FontSizeBase;
++  style = g_base_style;
++  style.ScaleAllSizes(scale);
++  style.FontScaleDpi = scale;
++  style.FontSizeBase = font_base;
++}
++} // namespace
+ 
+ void ApplyStyle(float scale, const fs::path &font_file) {
+   ImGui::StyleColorsDark();
+   ImGuiStyle &style = ImGui::GetStyle();
+   style.WindowRounding = 0;
+-  style.FrameRounding = 6;
+-  style.GrabRounding = 6;
+-  style.PopupRounding = 6;
+-  style.FramePadding = ImVec2(10, 7);
+-  style.ItemSpacing = ImVec2(10, 8);
+-  style.WindowPadding = ImVec2(18, 14);
+-  style.GrabMinSize = 14;
++  style.ChildRounding = 4;
++  style.FrameRounding = 4;
++  style.GrabRounding = 4;
++  style.PopupRounding = 4;
++  style.TabRounding = 4;
++  style.FrameBorderSize = 1.5f; // neon outlines
++  style.ChildBorderSize = 1.5f;
++  style.PopupBorderSize = 1.5f;
++  style.WindowBorderSize = 0;
++  style.FramePadding = ImVec2(12, 8);
++  style.ItemSpacing = ImVec2(12, 10);
++  style.ItemInnerSpacing = ImVec2(8, 6);
++  style.WindowPadding = ImVec2(24, 18);
++  style.GrabMinSize = 16;
++  style.ScrollbarSize = 18;
++  style.SeparatorTextBorderSize = 2;
+   ImVec4 *colors = style.Colors;
+-  const ImVec4 blue(0.16f, 0.27f, 0.62f, 1.0f);
+-  colors[ImGuiCol_WindowBg] = ImVec4(0.035f, 0.04f, 0.075f, 1.0f);
+-  colors[ImGuiCol_PopupBg] = ImVec4(0.06f, 0.075f, 0.14f, 1.0f);
+-  colors[ImGuiCol_Border] = ImVec4(0.20f, 0.28f, 0.55f, 0.6f);
+-  colors[ImGuiCol_Separator] = ImVec4(0.20f, 0.28f, 0.55f, 0.6f);
+-  colors[ImGuiCol_FrameBg] = ImVec4(0.08f, 0.11f, 0.22f, 1.0f);
+-  colors[ImGuiCol_FrameBgHovered] = ImVec4(0.12f, 0.17f, 0.34f, 1.0f);
+-  colors[ImGuiCol_FrameBgActive] = ImVec4(0.15f, 0.22f, 0.44f, 1.0f);
+-  colors[ImGuiCol_Button] = ImVec4(0.11f, 0.17f, 0.38f, 1.0f);
+-  colors[ImGuiCol_ButtonHovered] = blue;
+-  colors[ImGuiCol_ButtonActive] = ImVec4(0.24f, 0.38f, 0.85f, 1.0f);
+-  colors[ImGuiCol_Header] = ImVec4(0.13f, 0.20f, 0.45f, 1.0f);
+-  colors[ImGuiCol_HeaderHovered] = blue;
+-  colors[ImGuiCol_HeaderActive] = ImVec4(0.24f, 0.38f, 0.85f, 1.0f);
++  auto dim = [](ImVec4 c, float k, float a = 1.0f) { return ImVec4(c.x * k, c.y * k, c.z * k, a); };
++  colors[ImGuiCol_Text] = ImVec4(0.94f, 0.97f, 1.00f, 1.0f);
++  colors[ImGuiCol_TextDisabled] = ImVec4(0.62f, 0.70f, 0.82f, 1.0f); // still readable on a TV
++  colors[ImGuiCol_WindowBg] = ImVec4(0.0f, 0.0f, 0.02f, 0.55f);     // the grid shows through
++  colors[ImGuiCol_ChildBg] = ImVec4(0.01f, 0.015f, 0.05f, 0.85f);
++  colors[ImGuiCol_PopupBg] = ImVec4(0.01f, 0.02f, 0.07f, 0.97f);
++  colors[ImGuiCol_Border] = dim(kCyan, 0.75f, 0.85f);
++  colors[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
++  colors[ImGuiCol_Separator] = dim(kCyan, 0.6f, 0.7f);
++  colors[ImGuiCol_SeparatorHovered] = kCyan;
++  colors[ImGuiCol_SeparatorActive] = kPink;
++  colors[ImGuiCol_FrameBg] = ImVec4(0.02f, 0.05f, 0.14f, 1.0f);
++  colors[ImGuiCol_FrameBgHovered] = ImVec4(0.05f, 0.10f, 0.26f, 1.0f);
++  colors[ImGuiCol_FrameBgActive] = ImVec4(0.08f, 0.15f, 0.36f, 1.0f);
++  colors[ImGuiCol_Button] = ImVec4(0.03f, 0.08f, 0.22f, 1.0f);
++  colors[ImGuiCol_ButtonHovered] = dim(kPink, 0.55f);
++  colors[ImGuiCol_ButtonActive] = dim(kPink, 0.85f);
++  colors[ImGuiCol_Header] = dim(kGridBlue, 0.8f);
++  colors[ImGuiCol_HeaderHovered] = dim(kPink, 0.55f);
++  colors[ImGuiCol_HeaderActive] = dim(kPink, 0.85f);
+   colors[ImGuiCol_CheckMark] = kGreen;
+   colors[ImGuiCol_SliderGrab] = kGreenDark;
+   colors[ImGuiCol_SliderGrabActive] = kGreen;
+-  colors[ImGuiCol_NavCursor] = kGreen;
+-  colors[ImGuiCol_TextDisabled] = ImVec4(0.55f, 0.60f, 0.72f, 1.0f);
++  colors[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0.4f);
++  colors[ImGuiCol_ScrollbarGrab] = dim(kCyan, 0.45f);
++  colors[ImGuiCol_ScrollbarGrabHovered] = dim(kCyan, 0.7f);
++  colors[ImGuiCol_ScrollbarGrabActive] = kCyan;
++  colors[ImGuiCol_TableHeaderBg] = dim(kGridBlue, 0.55f);
++  colors[ImGuiCol_TableBorderStrong] = dim(kCyan, 0.7f, 0.8f);
++  colors[ImGuiCol_TableBorderLight] = dim(kCyan, 0.4f, 0.6f);
++  colors[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
++  colors[ImGuiCol_TableRowBgAlt] = ImVec4(0.10f, 0.20f, 0.50f, 0.10f);
++  colors[ImGuiCol_TextLink] = kCyan;
++  colors[ImGuiCol_TextSelectedBg] = dim(kPink, 0.6f, 0.6f);
++  colors[ImGuiCol_NavCursor] = kYellow; // the gamepad's focus: bright on any TV
+   colors[ImGuiCol_PlotHistogram] = kGreenDark;
++  colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.7f);
+ #ifdef __ANDROID__
+   // Fingers: bigger targets and grabs.
+-  style.FramePadding = ImVec2(10, 10);
+-  style.ItemSpacing = ImVec2(10, 10);
+-  style.GrabMinSize = 24;
+-  style.ScrollbarSize = 20;
++  style.FramePadding = ImVec2(14, 12);
++  style.ItemSpacing = ImVec2(12, 12);
++  style.GrabMinSize = 26;
++  style.ScrollbarSize = 22;
+   style.TouchExtraPadding = ImVec2(4, 4);
++  constexpr float kFontSize = 22.0f;
++#else
++  constexpr float kFontSize = 20.0f;
+ #endif
+-  style.ScaleAllSizes(scale);
+-  style.FontScaleDpi = scale;
+-  style.FontSizeBase = 17.0f;
++  g_base_style = style;
++  g_display_scale = scale > 0 ? scale : 1.0f;
++  g_applied_scale = 0;
++  style.FontSizeBase = kFontSize;
++  ScaleStyle(g_display_scale);
+ 
+   std::error_code ec;
+   if (!font_file.empty() && fs::is_regular_file(font_file, ec)) {
+     ImGuiIO &io = ImGui::GetIO();
+-    if (ImFont *font = io.Fonts->AddFontFromFileTTF(PathText(font_file).c_str(), 17.0f))
++    if (ImFont *font = io.Fonts->AddFontFromFileTTF(PathText(font_file).c_str(), kFontSize))
+       io.FontDefault = font;
+   }
+ }
+ 
++float BeginFrame(ImVec2 *pos, ImVec2 *size) {
++  const ImGuiViewport *viewport = ImGui::GetMainViewport();
++  const ImVec2 work_pos = viewport->WorkPos, work = viewport->WorkSize;
++  // 760 units tall (the window at the display's scale) is the size the
++  // pages were laid out for; taller grows everything with it, as a TV at
++  // 1080 or 2160 lines. Narrow windows (4:3, portrait) are kept by width.
++  const float design_h = 760.0f * g_display_scale, design_w = 900.0f * g_display_scale;
++  const float grow = std::clamp(std::min(work.y / design_h, work.x / design_w), 1.0f, 3.0f);
++  const float scale = g_display_scale * grow;
++  ScaleStyle(scale);
++
++  // The grid, as the game's arena: faint blue lines, a brighter one every
++  // fourth.
++  ImDrawList *draw = ImGui::GetBackgroundDrawList();
++  draw->AddRectFilled(work_pos, ImVec2(work_pos.x + work.x, work_pos.y + work.y),
++                      IM_COL32(0, 0, 6, 255));
++  const float step = 48.0f * scale;
++  const ImU32 faint = ImGui::GetColorU32(ImVec4(kGridBlue.x, kGridBlue.y, kGridBlue.z, 0.40f));
++  const ImU32 strong = ImGui::GetColorU32(ImVec4(kGridBlue.x, kGridBlue.y, kGridBlue.z, 0.75f));
++  int i = 0;
++  for (float x = work_pos.x; x < work_pos.x + work.x; x += step, i++)
++    draw->AddLine(ImVec2(x, work_pos.y), ImVec2(x, work_pos.y + work.y), i % 4 ? faint : strong);
++  i = 0;
++  for (float y = work_pos.y; y < work_pos.y + work.y; y += step, i++)
++    draw->AddLine(ImVec2(work_pos.x, y), ImVec2(work_pos.x + work.x, y), i % 4 ? faint : strong);
++
++  // The content: at most 1280 units (scaled) wide, centred.
++  const float width = std::min(work.x, 1280.0f * scale);
++  *pos = ImVec2(work_pos.x + (work.x - width) * 0.5f, work_pos.y);
++  *size = ImVec2(width, work.y);
++  return scale;
++}
++
+ void DrawHeader(const SettingsState &state, const char *title) {
+-  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5f);
++  // The title as the game's: big, neon green, with the page after it in pink.
++  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.8f);
+   ImGui::TextColored(kGreen, "%s", title);
+   ImGui::PopFont();
+   if (state.page != Page::Home) {
+     ImGui::SameLine();
+     ImGui::AlignTextToFramePadding();
+-    ImGui::TextDisabled("/  %s", Title(state.page));
++    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.3f);
++    ImGui::TextColored(kPink, "/  %s", Title(state.page));
++    ImGui::PopFont();
+   }
+   ImGui::Separator();
+   ImGui::Spacing();
+@@ -820,7 +989,9 @@ static void DrawOnline(const ConfigResult &config, float scale) {
+ 
+ void Heading(const char *text) {
+   ImGui::Spacing();
+-  ImGui::TextColored(kGreen, "%s", text);
++  ImGui::PushStyleColor(ImGuiCol_Text, kYellow);
++  ImGui::SeparatorText(text);
++  ImGui::PopStyleColor();
+ }
+ 
+ void DrawPageButtons(SettingsState &state, float scale) {
+@@ -857,6 +1028,10 @@ bool DrawPage(SettingsState &state, ConfigResult &config, const fs::path &user_d
+     return false;
+   if (state.page == Page::Netplay || state.page == Page::Disc)
+     return true;  // the launcher's own
++  if (state.page == Page::About) {
++    DrawAbout(scale);
++    return true;
++  }
+   if (state.page == Page::Hacks)
+     DrawHacks(state, config, user_directory, game_id, scale);
+   else
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+index 911b6f0..de5b3fd 100644
+--- a/tools/settings_ui.hpp
++++ b/tools/settings_ui.hpp
+@@ -10,6 +10,8 @@
+ 
+ #include <array>
+ #include <filesystem>
++
++#include <imgui.h>
+ #include <string>
+ #include <vector>
+ 
+@@ -19,7 +21,7 @@ namespace moderngekko::frontend::ui {
+ // drawn by each launcher, which starts the session.
+ enum class Page {
+   Home, Display, Picture, Stereo3D, Sound, Controls, Gameplay, Advanced, Hacks, Online, Netplay,
+-  Disc
++  Disc, About
+ };
+ 
+ struct SettingsState {
+@@ -43,15 +45,24 @@ struct SettingsState {
+   bool netplay_loaded = false;
+   std::array<char, 31> netplay_nickname{};
+   std::array<char, 256> netplay_address{};
++  std::array<char, 25> netplay_lobby_name{};
+ };
+ 
+-enum class NetplayAction { None, Host, Join };
++enum class NetplayAction { None, Host, Join, Browse };
+ 
+ // The look and sizes of the launchers: dark, with the game's neon blue and
+ // green, scaled for the display. font_file is a TrueType font (Dolphin's
+ // Sys/Resources/OSD_Font.ttf); Dear ImGui's own is used without one.
+ void ApplyStyle(float scale, const std::filesystem::path &font_file);
+ 
++// Each frame, before the window: sizes for the window's height (bigger on a
++// TV across the room, never smaller than the display's own scale), the
++// game's grid behind, and the content's place (a centred column, so an
++// ultrawide window doesn't stretch lines across it; the whole width on 4:3
++// and phones). Returns the scale to size buttons with this frame; give the
++// window pos and size to SetNextWindowPos / SetNextWindowSize.
++float BeginFrame(ImVec2 *pos, ImVec2 *size);
++
+ // The top of the window: the title, large, and the open page after it.
+ void DrawHeader(const SettingsState &state, const char *title);
+ 

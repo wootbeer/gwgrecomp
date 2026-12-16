@@ -44,7 +44,8 @@ android {
         minSdk = 30
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0"
+        // The port's version: the repository's VERSION file (as the desktop builds).
+        versionName = rootProject.file("../VERSION").readText().trim()
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -54,13 +55,15 @@ android {
             cmake {
                 arguments += listOf("-DANDROID_STL=c++_shared")
                 // The online leaderboard server built in: -PleaderboardUrl=https://...
-                (project.findProperty("leaderboardUrl") as String?)?.let {
+                ((project.findProperty("leaderboardUrl") as String?) ?: "https://gwg-leaderboard.wootbeer.workers.dev").let {
                     arguments += "-DMODERNGEKKO_LEADERBOARD_URL=$it"
                 }
                 // The netplay join-code server built in: -PmatchmakerUrl=https://...
-                (project.findProperty("matchmakerUrl") as String?)?.let {
+                ((project.findProperty("matchmakerUrl") as String?) ?: "https://gwg-match.wootbeer.workers.dev").let {
                     arguments += "-DMODERNGEKKO_MATCHMAKER_URL=$it"
                 }
+                arguments += "-DMODERNGEKKO_APP_VERSION=${rootProject.file("../VERSION").readText().trim()}"
+                arguments += "-DMODERNGEKKO_RELEASES_REPO=wootbeer/gwgrecomp"
                 if (generatedDir != null) {
                     arguments += "-DGWG_GENERATED_DIR=${generatedDir.absolutePath.replace('\\', '/')}"
                 }

@@ -18,10 +18,15 @@ JOBS         ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || ec
 RUN_ARGS     ?=
 # The online leaderboard server built in (leaderboard/README.md); empty:
 # players enter one under Settings > Online.
-LEADERBOARD_URL ?=
-# The netplay join-code server built in (tools/matchmaker/README.md); empty:
-# players join by address (GWG_MATCHMAKER sets one for a launch).
-MATCHMAKER_URL ?=
+LEADERBOARD_URL ?= https://gwg-leaderboard.wootbeer.workers.dev
+# The netplay join-code and public-games server built in
+# (tools/matchmaker/README.md); empty: players join by address
+# (GWG_MATCHMAKER sets one for a launch).
+MATCHMAKER_URL ?= https://gwg-match.wootbeer.workers.dev
+# The port's version (VERSION; a release's tag is v<it>), and where the
+# update check looks for newer releases.
+APP_VERSION  := $(shell cat VERSION)
+RELEASES_REPO ?= wootbeer/gwgrecomp
 
 MG_DIR       := lib/ModernGekko
 GAME_NAME    := Geometry Wars: Galaxies
@@ -62,6 +67,7 @@ tools: patches
 		-DMODERNGEKKO_FRONTEND_NAME="$(GAME_NAME)" -DMODERNGEKKO_DEFAULT_WINDOW_TITLE="$(GAME_NAME)" \
 		-DMODERNGEKKO_LEADERBOARD_URL="$(LEADERBOARD_URL)" \
 		-DMODERNGEKKO_MATCHMAKER_URL="$(MATCHMAKER_URL)" \
+		-DMODERNGEKKO_APP_VERSION="$(APP_VERSION)" -DMODERNGEKKO_RELEASES_REPO="$(RELEASES_REPO)" \
 		-DGWG_LSFG_DIR=$(CURDIR)/lib/lsfg -DGWG_SPIRV_HEADERS=$(CURDIR)/external/SPIRV-Headers/include
 	cmake --build $(MG_BUILD) --target moderngekko-port moderngekko-run moderngekko-launcher dolphin-tool -j$(JOBS)
 	@# The window icon (X11 reads icon.png beside the program).

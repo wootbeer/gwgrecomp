@@ -60,7 +60,10 @@ typo doesn't go unnoticed.
 | Option | `config.ini` key | |
 |-|-|-|
 | `--netplay-host` | | host a game |
-| `--netplay-join <address>` | `address` | join a game |
+| `--netplay-join <address or code>` | `address` | join a game, by the host's address or join code |
+| `--netplay-browse` | | pick a public game to join |
+| `--netplay-public <lobby name>` | `listed=1`, `lobby_name` | host: list the game in the public games, under this name (24 characters at most) |
+| `--netplay-private` | `listed=0` | host: not listed (join code or address only) |
 | `--netplay-port <port>` | `port` | default 2626 |
 | `--nickname <name>` | `nickname` | |
 | `--buffer <auto or 1-20>` | `buffer` | frames of input delay |

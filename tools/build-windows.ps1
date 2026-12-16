@@ -18,7 +18,9 @@ param(
     [string]$UserDir = 'user',
     [string]$RunArgs = '',
     # The online leaderboard server built in (leaderboard/README.md).
-    [string]$LeaderboardUrl = ''
+    [string]$LeaderboardUrl = 'https://gwg-leaderboard.wootbeer.workers.dev',
+    # The netplay join-code and public-games server built in (tools/matchmaker/README.md).
+    [string]$MatchmakerUrl = 'https://gwg-match.wootbeer.workers.dev'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -121,6 +123,9 @@ switch ($Step) {
             '-DMODERNGEKKO_FRONTEND_NAME=Geometry Wars: Galaxies',
             '-DMODERNGEKKO_DEFAULT_WINDOW_TITLE=Geometry Wars: Galaxies',
             "-DMODERNGEKKO_LEADERBOARD_URL=$LeaderboardUrl",
+            "-DMODERNGEKKO_MATCHMAKER_URL=$MatchmakerUrl",
+            "-DMODERNGEKKO_APP_VERSION=$((Get-Content VERSION -Raw).Trim())",
+            '-DMODERNGEKKO_RELEASES_REPO=wootbeer/gwgrecomp',
             # Lossless Scaling frame generation (lib/lsfg, with SPIR-V's headers).
             "-DGWG_LSFG_DIR=$((Resolve-Path 'lib/lsfg').Path -replace '\\', '/')",
             "-DGWG_SPIRV_HEADERS=$((Resolve-Path 'external/SPIRV-Headers/include').Path -replace '\\', '/')",

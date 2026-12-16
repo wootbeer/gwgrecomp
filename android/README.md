@@ -64,8 +64,9 @@ Settings are saved in `user/config.ini` as on the desktop; the touch controls' a
 ## Netplay
 
 The launcher's **Netplay** page is the desktop's: nickname, join code or host address, UDP port
-and input buffer, then **Host** or **Join**. The host's lobby shows its addresses (and a join
-code when a matchmaker is built in); the other player (on a phone or a PC) enters one, presses
+and input buffer, **Public game** (and a lobby name), then **Host**, **Join** or **Browse public
+games**. The host's lobby shows a join code (its addresses stay under a closed fold); the other
+player (on a phone or a PC) types the code, or picks the game from the public list, presses
 **Ready**, and the host presses **Start**. Each device's player is its first gamepad, or the
 touch controls without one; the touch controls drive that player's own Wii Remote. The host's
 settings and save are used for the session (your own save isn't changed). **Leave** or Back

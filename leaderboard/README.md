@@ -22,6 +22,9 @@ No email, account or IP address is kept.
 
 ## Deploying (once)
 
+On Windows, `.\tools\deploy-cloudflare.ps1` does all of this (and the
+join-code Worker) in one go; see tools/matchmaker/README.md. By hand:
+
 You need a Cloudflare account (free) and Node.js 20 or newer.
 
 ```bash

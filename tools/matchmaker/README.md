@@ -8,25 +8,26 @@ It runs on Cloudflare's free plan.
 
 ## Setting it up
 
-1. Make a free account at https://dash.cloudflare.com. Under
-   **Workers & Pages**, pick a `workers.dev` subdomain when it asks.
-2. Install Node.js (the LTS version) from https://nodejs.org.
-3. In PowerShell:
-   ```
-   cd gwgrecomp\tools\matchmaker
-   npx wrangler login
-   npx wrangler deploy
-   ```
-   `login` opens the browser to let wrangler use the account. `deploy`
-   prints the Worker's address, like
-   `https://gwg-match.<your-subdomain>.workers.dev`.
-4. Open that address in a browser: it should say
-   `Geometry Wars: Galaxies netplay join codes`.
-5. Build it in with `make tools MATCHMAKER_URL=https://gwg-match.<your-subdomain>.workers.dev`
-   (Android: `./gradlew assembleRelease -PmatchmakerUrl=...`). To try one first, set it for one launch:
-   ```
-   $env:GWG_MATCHMAKER = "https://gwg-match.<your-subdomain>.workers.dev"; .\moderngekko-run.exe ...
-   ```
+The builds already point at `https://gwg-match.wootbeer.workers.dev` (and
+the leaderboards at `https://gwg-leaderboard.wootbeer.workers.dev`), so it
+only has to be deployed to that account, once. On Windows, with Node.js 20
+or newer (https://nodejs.org):
+
+```powershell
+.\tools\deploy-cloudflare.ps1
+```
+
+It signs wrangler in to Cloudflare in the browser (skipped if you already
+are, as for another project's Workers), deploys this Worker, makes the
+leaderboard database the first time, deploys the leaderboard Worker, and
+checks both answer. Run it again after changing either Worker. Commit
+`leaderboard/wrangler.toml` afterwards if the script wrote the database id
+into it (the id isn't a secret).
+
+By hand: `npx wrangler deploy` here, and the steps in leaderboard/README.md.
+Another account or subdomain: `make tools MATCHMAKER_URL=...`
+(`-MatchmakerUrl` for tools/build-windows.ps1, `-PmatchmakerUrl` for
+Android), or `GWG_MATCHMAKER=...` for one launch.
 
 `npx wrangler deploy` again after changing `worker.js`.
 
@@ -55,6 +56,14 @@ npx wrangler dev --port 8787
 and launch both games with `GWG_MATCHMAKER=http://127.0.0.1:8787`.
 
 ## Public games
+
+In the game: **Public game** on the Netplay page (with a lobby name) lists
+a host's game; **Browse public games** shows the list (every 15 seconds, or
+Refresh), and Join joins one by its code. The list carries the code, the
+player count and the name only: no addresses are shown to anyone when
+joining by code or from the list (the games do swap addresses to connect
+directly, but they're kept off the screen; the host's own are under a
+closed "Join without a code" fold).
 
 A host with Public on is listed under its lobby name (letters, digits,
 spaces and a little punctuation, 24 characters at most, cleaned here and in
