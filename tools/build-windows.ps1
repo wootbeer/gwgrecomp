@@ -24,6 +24,35 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# MSVC, CMake and Ninja: a plain PowerShell has none of them on PATH, so
+# without cl.exe the script sets up Visual Studio's x64 developer shell itself
+# (vswhere finds it; needs "Desktop development with C++", whose "C++ CMake
+# tools for Windows" brings CMake and Ninja).
+$Compiles = $Step -in 'tools', 'recompile', 'run', 'launch'
+if ($Compiles -and -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vs = if (Test-Path $vswhere) {
+        & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    }
+    if (-not $vs) {
+        throw 'Visual Studio 2022 with "Desktop development with C++" was not found: install it (the free Community edition is fine), or run this from a "Developer PowerShell for VS 2022".'
+    }
+    Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+    Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+    Write-Host "Using Visual Studio at $vs"
+}
+foreach ($tool in 'cmake', 'ninja') {
+    if ($Compiles -and -not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+        throw "$tool was not found: add ""C++ CMake tools for Windows"" in the Visual Studio Installer (Modify, Individual components)."
+    }
+}
+# A configure that ran without a compiler leaves a cache CMake won't redo.
+$cache = 'build/moderngekko/CMakeCache.txt'
+if ((Test-Path $cache) -and -not (Select-String -Quiet -Path $cache -Pattern '^CMAKE_CXX_COMPILER:\w+=.+')) {
+    Remove-Item -Force $cache
+    Remove-Item -Recurse -Force 'build/moderngekko/CMakeFiles' -ErrorAction SilentlyContinue
+}
+
 $GameId   = 'RGLE7D'
 $DolSha1  = 'a09042346f63a1569fe51b5a6da8b65e2c4f31db'
 $MgDir    = 'lib/ModernGekko'
