@@ -44,6 +44,13 @@ if ($Compiles -and -not (Test-X64Cl)) {
     if (-not $vs) {
         throw 'Visual Studio 2022 with "Desktop development with C++" was not found: install it (the free Community edition is fine), or run this from a "Developer PowerShell for VS 2022".'
     }
+    # A "Developer PowerShell" window already holds one Visual Studio's
+    # (often 32-bit) setup: clear it, or the two sets of headers mix (C2011).
+    # vswhere picks the same Visual Studio every time, so the cache key holds.
+    foreach ($v in 'INCLUDE', 'LIB', 'LIBPATH', 'EXTERNAL_INCLUDE', 'VSCMD_ARG_TGT_ARCH', 'VSCMD_ARG_HOST_ARCH', 'VSCMD_VER', 'VCToolsInstallDir') {
+        Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+    }
+    $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and ($_ -notmatch '\\Microsoft Visual Studio\\') -and ($_ -notmatch '\\Windows Kits\\') }) -join ';'
     Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
     Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
     if (-not (Test-X64Cl)) {
