@@ -1,0 +1,17 @@
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index f61de37..2d83f65 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -734,9 +734,9 @@ int RunMain(int argc, char **argv) {
+             : netplay_controllers;
+     if (options.controllers.empty() && !frontend_config.controller.empty())
+       options.controllers.push_back(frontend_config.controller);
+-#if defined(__ANDROID__) && defined(MODERNGEKKO_WII_CLASSIC_CONTROLLERS)
+-    // Nothing chosen (Android has no controller picker): the first gamepad,
+-    // or none and the touch controls, as a game on its own starts.
++#if defined(MODERNGEKKO_WII_CLASSIC_CONTROLLERS)
++    // Nothing chosen: the first gamepad, or else the keyboard and mouse (on
++    // Android, the touch controls), as a game on its own starts.
+     if (options.controllers.empty()) {
+       const std::string gamepad = moderngekko::frontend::FirstGamepadDevice();
+       options.controllers.push_back(gamepad.empty() ? moderngekko::frontend::KeyboardDevice()

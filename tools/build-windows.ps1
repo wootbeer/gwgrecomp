@@ -29,7 +29,14 @@ $ErrorActionPreference = 'Stop'
 # (vswhere finds it; needs "Desktop development with C++", whose "C++ CMake
 # tools for Windows" brings CMake and Ninja).
 $Compiles = $Step -in 'tools', 'recompile', 'run', 'launch'
-if ($Compiles -and -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+# A "Developer PowerShell for VS" window defaults to the 32-bit compiler
+# (Hostx86\x86): it runs out of memory on the game code and builds a module the
+# 64-bit game can't load, so anything but Hostx64\x64 gets the x64 shell too.
+function Test-X64Cl {
+    $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
+    return $cl -and ($cl.Source -match '\\Hostx64\\x64\\cl\.exe$')
+}
+if ($Compiles -and -not (Test-X64Cl)) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     $vs = if (Test-Path $vswhere) {
         & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -39,7 +46,10 @@ if ($Compiles -and -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     }
     Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
     Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
-    Write-Host "Using Visual Studio at $vs"
+    if (-not (Test-X64Cl)) {
+        throw "Visual Studio's 64-bit compiler wasn't set up (cl.exe is $((Get-Command cl.exe -ErrorAction SilentlyContinue).Source)). Run this from a plain PowerShell window."
+    }
+    Write-Host "Using Visual Studio at $vs (x64)"
 }
 foreach ($tool in 'cmake', 'ninja') {
     if ($Compiles -and -not (Get-Command $tool -ErrorAction SilentlyContinue)) {
