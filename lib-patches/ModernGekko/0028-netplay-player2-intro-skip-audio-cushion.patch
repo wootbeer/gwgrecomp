@@ -1,0 +1,238 @@
+diff --git a/include/moderngekko/lockstep.hpp b/include/moderngekko/lockstep.hpp
+index 6fa6091..0a1262d 100644
+--- a/include/moderngekko/lockstep.hpp
++++ b/include/moderngekko/lockstep.hpp
+@@ -37,6 +37,9 @@ struct Bridge {
+ void SetBridge(Bridge bridge);
+ bool Active();
+ int LocalPort();
++// Holds this PC's Wii Remote A down in its next reads (the intro skip's
++// taps online: they reach every PC through the exchange, at the same sweep).
++void SetLocalPressA(bool down);
+ 
+ // Every read, this PC's own included, as the game may take it: only the
+ // answers and modes the game's own update gives, each value in its range
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index e6c1eb1..77bbb3c 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -275,6 +275,7 @@ enum class Mode { Off, Press, Auto };
+ struct State
+ {
+   Mode mode = Mode::Off;
++  bool online = false;    // netplay: A goes through the controllers' exchange
+   bool seen = false;      // the splash sequence has started
+   bool finished = false;  // and ended: nothing more to do this run
+   bool skipping = false;
+@@ -320,7 +321,10 @@ void SetA(bool down)
+   if (g_state.a_down == down)
+     return;
+   g_state.a_down = down;
+-  ciface::Touch::SetControlState(0, ciface::Touch::WIIMOTE_A_BUTTON, down ? 1.0 : 0.0);
++  if (g_state.online)
++    moderngekko::lockstep::SetLocalPressA(down);
++  else
++    ciface::Touch::SetControlState(0, ciface::Touch::WIIMOTE_A_BUTTON, down ? 1.0 : 0.0);
+ }
+ 
+ void Frame(const Core::CPUThreadGuard& guard)
+@@ -341,7 +345,7 @@ void Frame(const Core::CPUThreadGuard& guard)
+   s.seen = true;
+   if (!s.skipping)
+   {
+-    if (s.mode == Mode::Auto)
++    if (s.mode == Mode::Auto || s.online)
+       s.skipping = true;
+     else
+     {
+@@ -1326,15 +1330,25 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   {
+     // Online each PC's player is its own Wii Remote channel (the game rumbles
+     // that one): this PC's controls move from Wii Remote 1 to it.
++    // Again after each reload of the file (the boot does one), or the game
++    // finds a bare Wii Remote there: "connect a Nunchuk or Classic Controller".
+     const int port = moderngekko::lockstep::LocalPort();
+-    InputConfig* wiimotes = Wiimote::GetConfig();
+-    Common::IniFile::Section section;
+-    wiimotes->GetController(0)->SaveConfig(&section);
+-    wiimotes->GetController(port)->LoadConfig(&section);
+-    wiimotes->GetController(port)->UpdateReferences(g_controller_interface);
++    const auto move = [port] {
++      InputConfig* wiimotes = Wiimote::GetConfig();
++      Common::IniFile::Section section;
++      wiimotes->GetController(0)->SaveConfig(&section);
++      wiimotes->GetController(port)->LoadConfig(&section);
++      wiimotes->GetController(port)->UpdateReferences(g_controller_interface);
++    };
++    move();
++    Wiimote::SetAfterLoadConfig(move);
+     Config::SetCurrent(Config::GetInfoForWiimoteSource(0), WiimoteSource::None);
+     Config::SetCurrent(Config::GetInfoForWiimoteSource(port), WiimoteSource::Emulated);
+   }
++  else
++  {
++    Wiimote::SetAfterLoadConfig(nullptr);
++  }
+   impl->controllers_initialized = true;
+   EnsureAutomationDirectories(impl->config.automation.directory);
+   if (!impl->config.automation.directory.empty()) {
+@@ -1625,15 +1639,20 @@ RuntimeRunResult Runtime::Run() {
+   {
+     // Online every write to the game's memory happens at the same point in
+     // every PC's game: the 16:9 lens (the host's shape) right after the
+-    // controllers' exchange; no intro skip and no hacks.
+-    g_intro_skip = false;
++    // controllers' exchange, and the intro skip there too (its A taps go
++    // through the exchange); no hacks.
+     gecko::g_codes.clear();
+-    if (g_widescreen)
++    const bool intro = g_intro_skip, wide = g_widescreen;
++    introskip::g_state.online = true;
++    g_intro_skip = g_widescreen = false;
++    if (intro || wide)
+     {
+-      g_widescreen = false;
+-      runtime::lockstep::SetFrameWork([] {
++      runtime::lockstep::SetFrameWork([intro, wide] {
+         const Core::CPUThreadGuard guard(Core::System::GetInstance());
+-        widescreen::Frame(guard);
++        if (intro)
++          introskip::Frame(guard);
++        if (wide)
++          widescreen::Frame(guard);
+       });
+     }
+   }
+diff --git a/src/runtime/lockstep.cpp b/src/runtime/lockstep.cpp
+index d458848..8439595 100644
+--- a/src/runtime/lockstep.cpp
++++ b/src/runtime/lockstep.cpp
+@@ -262,6 +262,7 @@ void ClampS16(u8 *p, int low, int high) {
+ }
+ 
+ std::atomic<bool> g_input_blocked{false};
++bool g_press_a = false;
+ 
+ // Nothing pressed and the sticks let go (the pointer and tilt as they are).
+ void LetGo(moderngekko::lockstep::PortRead &read) {
+@@ -300,6 +301,8 @@ void NetUpdate(u32 objects) {
+   MaskHome(mine);
+   if (g_input_blocked.load())
+     LetGo(mine);
++  if (g_press_a)
++    mine.status[0] |= 0x08;  // the Wii Remote's A (0x0800)
+   moderngekko::lockstep::Sanitize(mine);
+ 
+   PortRead reads[kPorts];
+@@ -404,10 +407,12 @@ namespace moderngekko::lockstep {
+ void SetBridge(Bridge bridge) {
+   runtime::lockstep::g_net = bridge.players > 0 && static_cast<bool>(bridge.exchange);
+   runtime::lockstep::g_have_reads = false;
++  runtime::lockstep::g_press_a = false;
+   runtime::lockstep::g_bridge = std::move(bridge);
+ }
+ bool Active() { return runtime::lockstep::g_net; }
+ void SetLocalInputBlocked(bool blocked) { runtime::lockstep::g_input_blocked = blocked; }
++void SetLocalPressA(bool down) { runtime::lockstep::g_press_a = down; }
+ 
+ void Sanitize(PortRead &read) {
+   using runtime::lockstep::ClampS16;
+diff --git a/src/runtime/native_audio.cpp b/src/runtime/native_audio.cpp
+index c4e459b..44d7e96 100644
+--- a/src/runtime/native_audio.cpp
++++ b/src/runtime/native_audio.cpp
+@@ -17,8 +17,14 @@ namespace moderngekko::native_audio
+ namespace
+ {
+ // How much sound to keep queued ahead of the device, and the most before frames are dropped.
+-constexpr double kTargetMs = 60.0;
+-constexpr double kMaxMs = 250.0;
++// The game hands over its sound in bursts (a frame's worth, or more after a hitch: a shader
++// compile, a netplay wait), so the queue needs room to ride them out: run dry, the device plays
++// silence between the samples, which is heard as crackling, most on the music.
++constexpr double kTargetMs = 100.0;
++constexpr double kMaxMs = 300.0;
++// After the queue ran dry: hold the device until this much is queued again, so it doesn't run
++// dry on every following burst.
++constexpr double kRefillMs = 80.0;
+ // Decoder block for Pro Logic II, in frames: 16 ms at the AX rate.
+ constexpr u32 kSurroundBlock = 512;
+ 
+@@ -33,6 +39,9 @@ struct State
+   std::vector<float> mixed;     // this frame, stereo
+   std::vector<float> decoded;   // a decoded block, 5.1
+   float ratio = 1;
++  bool refilling = false;   // ran dry: the device is held until kRefillMs is queued
++  u32 dry = 0;              // times it ran dry, for the log
++  Uint64 last_report = 0;
+ };
+ 
+ State* g_state = nullptr;
+@@ -54,7 +63,8 @@ bool Open(State& s, int rate)
+   if (!s.stream)
+     return false;
+   s.rate = rate;
+-  SDL_ResumeAudioStreamDevice(s.stream);
++  // The device opens paused: it starts once kRefillMs is queued (Pace).
++  s.refilling = true;
+   return true;
+ }
+ 
+@@ -67,6 +77,25 @@ bool Pace(State& s)
+   if (queued < 0)
+     return true;
+   const double ms = queued / double(s.channels * sizeof(float)) * 1000.0 / s.rate;
++  if (queued == 0 && !s.refilling)
++  {
++    s.refilling = true;
++    ++s.dry;
++    SDL_PauseAudioStreamDevice(s.stream);
++  }
++  else if (s.refilling && ms >= kRefillMs)
++  {
++    s.refilling = false;
++    SDL_ResumeAudioStreamDevice(s.stream);
++  }
++  const Uint64 now = SDL_GetTicks();
++  if (s.dry != 0 && now - s.last_report >= 10000)
++  {
++    std::fprintf(stderr, "native audio: ran dry %u times in the last %llu s (the game ran slow)\n",
++                 s.dry, static_cast<unsigned long long>((now - s.last_report) / 1000));
++    s.dry = 0;
++    s.last_report = now;
++  }
+   if (ms > kMaxMs)
+     return false;
+   const float target = 1.0f + std::clamp(float((ms - kTargetMs) / 2000.0), -0.02f, 0.02f);
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 2d83f65..0e9f0c8 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -777,9 +777,8 @@ int RunMain(int argc, char **argv) {
+       std::cerr << "configuration: " << save_error << '\n';
+       return 2;
+     }
+-    // No intro skip in netplay: it writes the logo timer straight into the
+-    // game's memory, so two players with different settings would desync.
+-    config.intro_skip = "off";
++    // Every PC skips the intro the same way ("auto"; netplay_session.cpp).
++    config.intro_skip = "auto";
+     std::cerr << "netplay: runner started\n";
+ #ifdef __ANDROID__
+     // No launcher process to tell the player what went wrong: say it here.
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index a25df3d..34f09bb 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -648,7 +648,10 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+   const mgnet::SharedSettings &shared = mgnet::session_settings_in_use();
+   runtime_config.graphics.widescreen = shared.widescreen != 0;
+   runtime_config.graphics.wide_aspect = shared.aspect_milli / 1000.0;
+-  runtime_config.intro_skip = "off";
++  // The warning and logo screens skipped on every PC the same way: "auto"
++  // works from the game's own frame count and the host's A taps (which reach
++  // every PC through the exchange), never from a local key.
++  runtime_config.intro_skip = "auto";
+   runtime_config.gecko_codes.clear();
+   const fs::path session_wii = runtime_config.user_directory / "NetplaySession" / "Wii";
+   if (!PrepareSessionWiiRoot(own_wii, session_wii, mgnet::session_save())) {

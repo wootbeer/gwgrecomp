@@ -1,0 +1,54 @@
+diff --git a/Source/Core/Core/HW/Wiimote.cpp b/Source/Core/Core/HW/Wiimote.cpp
+index 97a0b5a..65412b3 100644
+--- a/Source/Core/Core/HW/Wiimote.cpp
++++ b/Source/Core/Core/HW/Wiimote.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Core/HW/Wiimote.h"
+ 
++#include <functional>
+ #include <optional>
+ 
+ #include "Common/ChunkFile.h"
+@@ -204,9 +205,20 @@ void ResetAllWiimotes()
+     static_cast<WiimoteEmu::Wiimote*>(s_config.GetController(i))->Reset();
+ }
+ 
++static std::function<void()> s_after_load_config;
++
++void SetAfterLoadConfig(std::function<void()> callback)
++{
++  s_after_load_config = std::move(callback);
++}
++
+ void LoadConfig()
+ {
+   s_config.LoadConfig();
++  // The host app's changes to what the file says (netplay: this PC's
++  // controls on its own player's Wii Remote), kept across reloads.
++  if (s_after_load_config)
++    s_after_load_config();
+   s_last_connect_request_counter.fill(0);
+ }
+ 
+diff --git a/Source/Core/Core/HW/Wiimote.h b/Source/Core/Core/HW/Wiimote.h
+index f4b34f4..3e79112 100644
+--- a/Source/Core/Core/HW/Wiimote.h
++++ b/Source/Core/Core/HW/Wiimote.h
+@@ -5,6 +5,7 @@
+ 
+ #include <array>
+ #include <atomic>
++#include <functional>
+ 
+ #include "Common/Common.h"
+ #include "Common/CommonTypes.h"
+@@ -78,6 +79,8 @@ void Shutdown();
+ void Initialize(InitializeMode init_mode);
+ void ResetAllWiimotes();
+ void LoadConfig();
++// Run after each LoadConfig (null: none).
++void SetAfterLoadConfig(std::function<void()> callback);
+ void GenerateDynamicInputTextures();
+ void Resume();
+ void Pause();

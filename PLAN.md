@@ -303,8 +303,13 @@ To do (Android unless noted):
    - **Session.** The host's settings (widescreen, aspect) and its save
      (gwgsave.dat, sent in 1 KiB chunks) go to every player; each PC plays
      from a session Wii root (`user/NetplaySession`) so its own save is not
-     changed. Intro skip and Gecko codes are off online; the widescreen
-     camera patch runs at the exchange point.
+     changed. Gecko codes are off online. The widescreen camera patch and
+     the intro skip (always "auto" online) run at the exchange point; the
+     skip's A taps go into this PC's read, so every PC gets them on the same
+     sweep (both games leave the intro at sweep 212). The joiner's controls
+     move to its own Wii Remote again after each reload of WiimoteNew.ini
+     (the boot does one; before, player 2 had a bare Wii Remote: "connect a
+     Nunchuk or Classic Controller").
    - **Tested (2026-12-15).** Two games over localhost, dual core, Null
      graphics: lobby, save transfer, Ready/Start, 12,600 read sweeps at
      input delay 1 with scripted input from both players and no state

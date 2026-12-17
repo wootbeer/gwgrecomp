@@ -76,8 +76,8 @@ In an online game, **Back** opens a menu: **Chat** (type a line and send), **Sho
 player list: who is playing, waiting or gone, ping, input delay) and **Touch controls**. Names
 and chat are plain ASCII: accents and Cyrillic are spelled out, emoji are dropped.
 
-Tested on a PC over localhost; not yet tried on phones. The intro skip is off in netplay: press
-A on the safety screens. See PLAN.md, "Netplay".
+Tested on a PC over localhost; not yet tried on phones. In netplay every player skips the safety
+and logo screens, the same way on every device. See PLAN.md, "Netplay".
 
 ## GPU drivers (Snapdragon)
 
