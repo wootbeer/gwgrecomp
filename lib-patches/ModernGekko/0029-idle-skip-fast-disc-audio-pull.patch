@@ -1,0 +1,317 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 77bbb3c..fc35bec 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -22,6 +22,7 @@
+ #include "Core/Boot/BootManager.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
++#include "Core/Config/StaticRecompSettings.h"
+ #include "Core/Core.h"
+ #include "Core/HW/GBACore.h"
+ #include "Core/HW/Memmap.h"
+@@ -102,11 +103,15 @@ u64 s_previous_net_wait_ns = 0;
+ double s_net_wait_ms_per_second = 0.0;
+ std::chrono::steady_clock::time_point s_previous_net_wait_sample;
+ 
+-std::string FormatWindowTitle(const std::string &title, double fps) {
++std::string FormatWindowTitle(const std::string &title, double fps, double speed) {
+   if (!std::isfinite(fps) || fps < 0.0)
+     fps = 0.0;
++  if (!std::isfinite(speed) || speed < 0.0)
++    speed = 0.0;
+   const auto now = std::chrono::steady_clock::now();
+-  std::string formatted_title = fmt::format("{} | {:.1f} FPS", title, fps);
++  // The speed: under 100% the game (and its sound) runs slow.
++  std::string formatted_title =
++      fmt::format("{} | {:.1f} FPS | {:.0f}% speed", title, fps, speed * 100.0);
+   const NetPlay::InputWaitTelemetry telemetry =
+       NetPlay::NetPlayClient::GetInputWaitTelemetry();
+   if (!telemetry.active) {
+@@ -167,7 +172,8 @@ void Host_UpdateTitle(const std::string &) {
+   if (s_show_fps_in_title &&
+       s_platform->GetWindowSystemInfo().type != WindowSystemType::Headless)
+     title = FormatWindowTitle(
+-        title, Core::System::GetInstance().GetPerfMetrics().GetFPS());
++        title, Core::System::GetInstance().GetPerfMetrics().GetFPS(),
++        Core::System::GetInstance().GetPerfMetrics().GetSpeed());
+   s_platform->SetTitle(title);
+ }
+ void Host_UpdateDisasmDialog() {}
+@@ -1479,6 +1485,15 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
+                   ShaderCompilationMode::AsynchronousUberShaders);
+   Config::SetBase(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, true);
++  // The game's files come off the PC's disk, not a Wii's DVD drive: no
++  // emulated seek and read times (the boot to the safety screen took ~18 s).
++  Config::SetBase(Config::MAIN_FAST_DISC_SPEED, true);
++  // Geometry Wars: Galaxies (USA): the Wii SDK's idle loop (SelectThread, interrupts on,
++  // spinning until a thread is ready). Dolphin's JIT skips such loops by itself; recompiled,
++  // it ran flat out and took most of the CPU (the game fell below full speed, its sound ran
++  // short and crackled). At this PC the CPU jumps to the next event instead.
++  Config::SetBase(Config::MAIN_STATICRECOMP_IDLE_PC,
++                  impl->metadata.disc_id == "RGLE7D" ? 0x800A0F34u : 0u);
+   const std::vector<std::string> audio_backends =
+       AudioCommon::GetSoundBackends();
+   if (impl->config.headless) {
+diff --git a/src/runtime/native_audio.cpp b/src/runtime/native_audio.cpp
+index 44d7e96..e5b1a8d 100644
+--- a/src/runtime/native_audio.cpp
++++ b/src/runtime/native_audio.cpp
+@@ -6,6 +6,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <memory>
++#include <mutex>
+ #include <vector>
+ 
+ #include "AudioCommon/NativeOutput.h"
+@@ -16,17 +17,19 @@ namespace moderngekko::native_audio
+ {
+ namespace
+ {
+-// How much sound to keep queued ahead of the device, and the most before frames are dropped.
+-// The game hands over its sound in bursts (a frame's worth, or more after a hitch: a shader
+-// compile, a netplay wait), so the queue needs room to ride them out: run dry, the device plays
+-// silence between the samples, which is heard as crackling, most on the music.
+-constexpr double kTargetMs = 100.0;
++// The game hands its sound over in bursts (an AX frame at a time, more after a hitch), and the
++// device takes it in its own: what is waiting sits in a queue of our own that the device pulls
++// from (the stream's get callback). The queue is kept near kTargetMs by playing a little faster
++// or slower (at most 2%, which nobody hears), the way Dolphin's mixer stretches; past kMaxMs the
++// oldest sound goes.
++constexpr double kTargetMs = 80.0;
+ constexpr double kMaxMs = 300.0;
+-// After the queue ran dry: hold the device until this much is queued again, so it doesn't run
+-// dry on every following burst.
+-constexpr double kRefillMs = 80.0;
+ // Decoder block for Pro Logic II, in frames: 16 ms at the AX rate.
+ constexpr u32 kSurroundBlock = 512;
++// When the queue runs dry the device still has to play something. Silence there is a step from
++// the last sample to zero and back, heard as a click (many in a row as crackling): instead the
++// last frame is held and faded out over a few milliseconds, as Dolphin's mixer does.
++constexpr float kFade = 0.995f;
+ 
+ struct State
+ {
+@@ -39,8 +42,16 @@ struct State
+   std::vector<float> mixed;     // this frame, stereo
+   std::vector<float> decoded;   // a decoded block, 5.1
+   float ratio = 1;
+-  bool refilling = false;   // ran dry: the device is held until kRefillMs is queued
+-  u32 dry = 0;              // times it ran dry, for the log
++
++  // Shared by the game's thread and the device's.
++  std::mutex lock;
++  std::vector<float> queue;     // interleaved frames, oldest first
++  size_t head = 0;              // the first sample not yet played
++  std::vector<float> last;      // the last frame played, faded while the queue is dry
++  std::vector<float> out;       // the device thread's scratch
++  bool started = false;         // the queue has reached kTargetMs once
++  u32 dry = 0;                  // device pulls the queue couldn't fill, for the log
++  u32 dropped = 0;              // frames dropped for a queue past kMaxMs
+   Uint64 last_report = 0;
+ };
+ 
+@@ -56,48 +67,98 @@ s16 ToS16(float v)
+   return static_cast<s16>(std::clamp(std::lround(v * 32767.0f), -32768L, 32767L));
+ }
+ 
+-bool Open(State& s, int rate)
++// Full scale is 1.0, and the game's own mix goes past it at its loudest. A hard clip there buzzes:
++// above 0.8 the peaks are bent smoothly into the last 0.2 instead.
++float SoftClip(float v)
+ {
+-  const SDL_AudioSpec spec{SDL_AUDIO_F32, s.channels, rate};
+-  s.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+-  if (!s.stream)
+-    return false;
+-  s.rate = rate;
+-  // The device opens paused: it starts once kRefillMs is queued (Pace).
+-  s.refilling = true;
+-  return true;
++  const float a = std::fabs(v);
++  if (a <= 0.8f)
++    return v;
++  const float bent = 0.8f + 0.2f * std::tanh((a - 0.8f) / 0.2f);
++  return v < 0 ? -bent : bent;
+ }
+ 
+-// Keeps the queue near kTargetMs by playing a little faster or slower (at most 2%, which
+-// nobody hears), the way Dolphin's own mixer stretches; returns false when the queue is so long
+-// that this frame should be dropped instead.
+-bool Pace(State& s)
++double QueuedMs(const State& s)
+ {
+-  const int queued = SDL_GetAudioStreamQueued(s.stream);
+-  if (queued < 0)
+-    return true;
+-  const double ms = queued / double(s.channels * sizeof(float)) * 1000.0 / s.rate;
+-  if (queued == 0 && !s.refilling)
++  return (s.queue.size() - s.head) / static_cast<double>(s.channels) * 1000.0 / s.rate;
++}
++
++// The device wants `additional` more bytes (in the game's format, before resampling).
++void SDLCALL Pull(void* userdata, SDL_AudioStream* stream, int additional, int)
++{
++  State& s = *static_cast<State*>(userdata);
++  if (additional <= 0)
++    return;
++  const size_t ch = static_cast<size_t>(s.channels);
++  const size_t want = static_cast<size_t>(additional) / sizeof(float) / ch * ch;
++  if (want == 0)
++    return;
++  std::lock_guard guard(s.lock);
++  s.out.resize(want);
++  const size_t have = s.started ? s.queue.size() - s.head : 0;
++  const size_t take = std::min(want, have / ch * ch);
++  std::copy_n(s.queue.begin() + static_cast<std::ptrdiff_t>(s.head), take, s.out.begin());
++  s.head += take;
++  if (take >= ch)
++    std::copy_n(s.out.begin() + static_cast<std::ptrdiff_t>(take - ch), ch, s.last.begin());
++  if (take < want)
++  {
++    if (s.started)
++      ++s.dry;
++    for (size_t i = take; i < want; i += ch)
++    {
++      for (size_t c = 0; c < ch; ++c)
++      {
++        s.last[c] *= kFade;
++        s.out[i + c] = s.last[c];
++      }
++    }
++  }
++  // Keep the vector from growing: drop what has been played once it is most of it.
++  if (s.head > 8192 && s.head * 2 > s.queue.size())
+   {
+-    s.refilling = true;
+-    ++s.dry;
+-    SDL_PauseAudioStreamDevice(s.stream);
++    s.queue.erase(s.queue.begin(), s.queue.begin() + static_cast<std::ptrdiff_t>(s.head));
++    s.head = 0;
+   }
+-  else if (s.refilling && ms >= kRefillMs)
++  SDL_PutAudioStreamData(stream, s.out.data(), static_cast<int>(want * sizeof(float)));
++}
++
++// Adds `count` samples to the queue and steers the playback speed toward kTargetMs.
++void Queue(State& s, const float* samples, size_t count)
++{
++  double ms;
++  u32 dry = 0, dropped = 0;
+   {
+-    s.refilling = false;
+-    SDL_ResumeAudioStreamDevice(s.stream);
++    std::lock_guard guard(s.lock);
++    s.queue.insert(s.queue.end(), samples, samples + count);
++    ms = QueuedMs(s);
++    if (ms > kMaxMs)
++    {
++      const size_t ch = static_cast<size_t>(s.channels);
++      const size_t keep = static_cast<size_t>(kTargetMs * s.rate / 1000.0) * ch;
++      const size_t drop = (s.queue.size() - s.head - keep) / ch * ch;
++      s.head += drop;
++      s.dropped += static_cast<u32>(drop / ch);
++      ms = QueuedMs(s);
++    }
++    if (!s.started && ms >= kTargetMs)
++      s.started = true;
++    const Uint64 now = SDL_GetTicks();
++    if (now - s.last_report >= 10000)
++    {
++      dry = s.dry;
++      dropped = s.dropped;
++      s.dry = s.dropped = 0;
++      s.last_report = now;
++    }
+   }
+-  const Uint64 now = SDL_GetTicks();
+-  if (s.dry != 0 && now - s.last_report >= 10000)
++  if (dry || dropped)
+   {
+-    std::fprintf(stderr, "native audio: ran dry %u times in the last %llu s (the game ran slow)\n",
+-                 s.dry, static_cast<unsigned long long>((now - s.last_report) / 1000));
+-    s.dry = 0;
+-    s.last_report = now;
++    std::fprintf(stderr,
++                 "native audio: in the last 10 s the sound ran out %u times (the game ran "
++                 "slower than full speed) and %u frames were dropped (it ran faster)\n",
++                 dry, dropped);
+   }
+-  if (ms > kMaxMs)
+-    return false;
+   const float target = 1.0f + std::clamp(float((ms - kTargetMs) / 2000.0), -0.02f, 0.02f);
+   const float next = s.ratio + (target - s.ratio) * 0.05f;
+   if (std::fabs(next - s.ratio) > 0.0005f)
+@@ -105,6 +166,17 @@ bool Pace(State& s)
+     s.ratio = next;
+     SDL_SetAudioStreamFrequencyRatio(s.stream, s.ratio);
+   }
++}
++
++bool Open(State& s, int rate)
++{
++  const SDL_AudioSpec spec{SDL_AUDIO_F32, s.channels, rate};
++  s.rate = rate;
++  s.last.assign(static_cast<size_t>(s.channels), 0.0f);
++  s.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, Pull, &s);
++  if (!s.stream)
++    return false;
++  SDL_ResumeAudioStreamDevice(s.stream);
+   return true;
+ }
+ 
+@@ -119,6 +191,7 @@ void OnFrame(const float* effects, const float* music, int frames, int rate)
+     // AX always runs at 32 kHz; follow it anyway rather than play at the wrong speed.
+     SDL_AudioSpec spec{SDL_AUDIO_F32, s.channels, rate};
+     SDL_SetAudioStreamFormat(s.stream, &spec, nullptr);
++    std::lock_guard guard(s.lock);
+     s.rate = rate;
+   }
+ 
+@@ -126,13 +199,11 @@ void OnFrame(const float* effects, const float* music, int frames, int rate)
+   for (size_t i = 0; i < s.mixed.size(); ++i)
+     s.mixed[i] = (effects[i] * s.effects + music[i] * s.music) * s.volume;
+ 
+-  if (!Pace(s))
+-    return;
+-
+   if (!s.decoder)
+   {
+-    SDL_PutAudioStreamData(s.stream, s.mixed.data(),
+-                           static_cast<int>(s.mixed.size() * sizeof(float)));
++    for (float& v : s.mixed)
++      v = SoftClip(v);
++    Queue(s, s.mixed.data(), s.mixed.size());
+     return;
+   }
+ 
+@@ -144,8 +215,9 @@ void OnFrame(const float* effects, const float* music, int frames, int rate)
+     s.decoder->PutFrames(s.pending.data() + used, kSurroundBlock);
+     s.decoded.resize(kSurroundBlock * 6);
+     s.decoder->ReceiveFrames(s.decoded.data(), kSurroundBlock);
+-    SDL_PutAudioStreamData(s.stream, s.decoded.data(),
+-                           static_cast<int>(s.decoded.size() * sizeof(float)));
++    for (float& v : s.decoded)
++      v = SoftClip(v);
++    Queue(s, s.decoded.data(), s.decoded.size());
+     used += kSurroundBlock * 2;
+   }
+   s.pending.erase(s.pending.begin(), s.pending.begin() + static_cast<std::ptrdiff_t>(used));
+@@ -170,6 +242,7 @@ bool Start(const Options& options, std::string* driver, std::string* error)
+     state->channels = 6;
+     state->decoder = std::make_unique<AudioCommon::SurroundDecoder>(32000, kSurroundBlock);
+   }
++  state->last_report = SDL_GetTicks();
+   if (!Open(*state, 32000))
+   {
+     if (error)
+@@ -199,6 +272,7 @@ void Stop()
+   g_state = nullptr;
+   if (!s)
+     return;
++  // Destroying the stream stops its callback before the state goes.
+   SDL_DestroyAudioStream(s->stream);
+   delete s;
+   SDL_QuitSubSystem(SDL_INIT_AUDIO);

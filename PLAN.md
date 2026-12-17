@@ -468,6 +468,19 @@ replace it (risky for no change in sound), the port took over the output:
 - Checked with SDL's disk driver: music-only output matched the playing
   .kRAW track (Loop4 Classic) at 0.9 correlation on both channels; 5.1 has
   sound in the front, centre and rears.
+- 2026-12-17, crackling on Windows (ModernGekko/0029): the game ran at 75-
+  90% speed because the recompiled CPU spun flat out in the Wii SDK's idle
+  loop (SelectThread at 0x800A0F34: interrupts on, `while (RunQueueBits ==
+  0);`), 55-60% of all dispatches on the title screen. Dolphin's JIT skips
+  such loops; here MAIN_STATICRECOMP_IDLE_PC names it, and the speed is
+  100% (also two netplay games on one PC, 7,200 sweeps in step). The output
+  now keeps its own queue (80 ms) that the device pulls from (SDL get
+  callback); when it runs dry the last frame is held and faded, as Dolphin's
+  mixer does, instead of silence (each gap was a click), and peaks past 0.8
+  are bent with tanh rather than clipped. It logs how often it ran dry.
+  The window title shows the speed. MAIN_FAST_DISC_SPEED is on: the black
+  screen before the safety screen went from ~18 s to ~6 s (emulated DVD
+  seeks).
 Possible next steps: a native AX voice mixer (the full replacement), output
 device choice, headphone virtual surround.
 
