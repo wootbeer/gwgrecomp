@@ -1,0 +1,199 @@
+diff --git a/Source/Core/DolphinNoGUI/Platform.cpp b/Source/Core/DolphinNoGUI/Platform.cpp
+index 7cf63c2..426e635 100644
+--- a/Source/Core/DolphinNoGUI/Platform.cpp
++++ b/Source/Core/DolphinNoGUI/Platform.cpp
+@@ -17,6 +17,7 @@ namespace PlatformInput
+ namespace
+ {
+ std::atomic<Hook> s_hook{nullptr};
++std::atomic<Hook> s_menu_hook{nullptr};
+ std::atomic<bool> s_typing{false};
+ std::atomic<bool> s_netplay{false};
+ std::atomic<void (*)()> s_quit_hook{nullptr};
+@@ -28,8 +29,15 @@ void SetHook(Hook hook)
+   s_hook = hook;
+ }
+ 
++void SetMenuHook(Hook hook)
++{
++  s_menu_hook = hook;
++}
++
+ bool Dispatch(Key key, const char* text)
+ {
++  if (const Hook menu = s_menu_hook.load(); menu != nullptr && menu(key, text))
++    return true;
+   const Hook hook = s_hook.load();
+   return hook != nullptr && hook(key, text);
+ }
+diff --git a/Source/Core/DolphinNoGUI/Platform.h b/Source/Core/DolphinNoGUI/Platform.h
+index b204adf..53b63fa 100644
+--- a/Source/Core/DolphinNoGUI/Platform.h
++++ b/Source/Core/DolphinNoGUI/Platform.h
+@@ -21,12 +21,15 @@ enum class Key
+   Escape,
+   Backspace,
+   Chat,       // T
+-  PlayerList  // F2
++  PlayerList, // F2
++  Menu        // F10: the in-game menu
+ };
+ // Returns true when the key (or text) was taken: the platform's own hotkeys
+ // don't see it. `text`: what it typed, UTF-8, or null.
+ using Hook = bool (*)(Key key, const char* text);
+ void SetHook(Hook hook);
++// The in-game menu's hook, asked before SetHook's.
++void SetMenuHook(Hook hook);
+ bool Dispatch(Key key, const char* text);
+ // The overlay is taking every key (typing): the platform's hotkeys are off.
+ bool Typing();
+diff --git a/Source/Core/DolphinNoGUI/PlatformWayland.cpp b/Source/Core/DolphinNoGUI/PlatformWayland.cpp
+index 450715e..572dbbc 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWayland.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWayland.cpp
+@@ -612,6 +612,8 @@ void PlatformWayland::KeyboardKey(void* data, wl_keyboard*, uint32_t, uint32_t,
+     input_key = PlatformInput::Key::Chat;
+   else if (symbol == XKB_KEY_F2)
+     input_key = PlatformInput::Key::PlayerList;
++  else if (symbol == XKB_KEY_F10)
++    input_key = PlatformInput::Key::Menu;
+   if (PlatformInput::Dispatch(input_key, printable ? text : nullptr) || PlatformInput::Typing())
+     return;
+   platform->HandleHotkey(symbol);
+diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+index 383b701..f54f76c 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+@@ -466,6 +466,9 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+     break;
+ 
+   case WM_SYSKEYDOWN:
++    // F10 is Windows' menu-bar key: it comes here, not as WM_KEYDOWN.
++    if (wParam == VK_F10 && PlatformInput::Dispatch(PlatformInput::Key::Menu, nullptr))
++      return 0;
+     if (wParam == VK_RETURN && (GetKeyState(VK_MENU) & 0x8000) != 0)
+     {
+       platform->ToggleFullscreen();
+@@ -473,6 +476,12 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+     }
+     return DefWindowProc(hwnd, msg, wParam, lParam);
+ 
++  case WM_SYSKEYUP:
++    // Its release would put the keyboard on the window's menu.
++    if (wParam == VK_F10)
++      return 0;
++    return DefWindowProc(hwnd, msg, wParam, lParam);
++
+   case WM_INITMENUPOPUP:
+     if (platform)
+       platform->RefreshMenu(reinterpret_cast<HMENU>(wParam));
+diff --git a/Source/Core/DolphinNoGUI/PlatformX11.cpp b/Source/Core/DolphinNoGUI/PlatformX11.cpp
+index 6cf7088..5f35b97 100644
+--- a/Source/Core/DolphinNoGUI/PlatformX11.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformX11.cpp
+@@ -264,6 +264,8 @@ void PlatformX11::ProcessEvents()
+         input_key = PlatformInput::Key::Chat;
+       else if (key == XK_F2)
+         input_key = PlatformInput::Key::PlayerList;
++      else if (key == XK_F10)
++        input_key = PlatformInput::Key::Menu;
+       if (PlatformInput::Dispatch(input_key, text.empty() ? nullptr : text.c_str()) ||
+           PlatformInput::Typing())
+       {
+diff --git a/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp b/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp
+index 9ddbaff..b8919e3 100644
+--- a/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp
+@@ -36,6 +36,8 @@ struct InputState
+   ControlState normal_state = 0;
+   ControlState override_state = 0;
+   bool overriding = false;
++  // Held by the port (its in-game menu): the real control doesn't end it.
++  bool locked = false;
+ };
+ 
+ using ControlsMap = std::map<std::pair<std::string_view, std::string_view>, ControlID>;
+@@ -161,7 +163,8 @@ ControllerEmu::InputOverrideFunction GetInputOverrideFunction(const ControlsMap&
+     if (input_state.normal_state != controller_state)
+     {
+       input_state.normal_state = controller_state;
+-      input_state.overriding = false;
++      if (!input_state.locked)
++        input_state.overriding = false;
+     }
+ 
+     return input_state.overriding ? std::make_optional(input_state.override_state) : std::nullopt;
+@@ -234,6 +237,16 @@ void ClearControlState(int controller_index, ControlID control)
+   InputState& input_state = s_state_arrays[controller_index][control];
+ 
+   input_state.overriding = false;
++  input_state.locked = false;
++}
++
++void LockControlState(int controller_index, ControlID control, double state)
++{
++  InputState& input_state = s_state_arrays[controller_index][control];
++
++  input_state.override_state = state;
++  input_state.overriding = true;
++  input_state.locked = true;
+ }
+ 
+ double GetGateRadiusAtAngle(int controller_index, ControlID stick, double angle)
+diff --git a/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.h b/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.h
+index 6217b44..26b636e 100644
+--- a/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.h
++++ b/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.h
+@@ -83,6 +83,9 @@ void UnregisterWiiInputOverrider(int controller_index);
+ 
+ void SetControlState(int controller_index, ControlID control, double state);
+ void ClearControlState(int controller_index, ControlID control);
++// Like SetControlState, but the real control doesn't take over until
++// ClearControlState (the port's in-game menu holds buttons with it).
++void LockControlState(int controller_index, ControlID control, double state);
+ 
+ // Angle is in radians and should be non-negative
+ double GetGateRadiusAtAngle(int controller_index, ControlID stick, double angle);
+diff --git a/Source/Core/VideoCommon/OnScreenDisplay.cpp b/Source/Core/VideoCommon/OnScreenDisplay.cpp
+index 631c3f3..ca07413 100644
+--- a/Source/Core/VideoCommon/OnScreenDisplay.cpp
++++ b/Source/Core/VideoCommon/OnScreenDisplay.cpp
+@@ -155,6 +155,7 @@ void AddMessage(std::string message, u32 ms, u32 argb,
+ namespace
+ {
+ std::atomic<void (*)()> s_overlay{nullptr};
++std::atomic<void (*)()> s_menu_overlay{nullptr};
+ }
+ 
+ void SetOverlay(void (*draw)())
+@@ -162,10 +163,17 @@ void SetOverlay(void (*draw)())
+   s_overlay = draw;
+ }
+ 
++void SetMenuOverlay(void (*draw)())
++{
++  s_menu_overlay = draw;
++}
++
+ void DrawOverlay()
+ {
+   if (void (*draw)() = s_overlay.load())
+     draw();
++  if (void (*draw)() = s_menu_overlay.load())
++    draw();
+ }
+ 
+ void DrawMessages()
+diff --git a/Source/Core/VideoCommon/OnScreenDisplay.h b/Source/Core/VideoCommon/OnScreenDisplay.h
+index 0470f25..d35e910 100644
+--- a/Source/Core/VideoCommon/OnScreenDisplay.h
++++ b/Source/Core/VideoCommon/OnScreenDisplay.h
+@@ -52,6 +52,8 @@ void DrawMessages();
+ // A front end's own overlay (gwgrecomp's netplay chat and player list), drawn
+ // with ImGui after the messages each frame, on the video thread. Null: none.
+ void SetOverlay(void (*draw)());
++// The in-game menu, drawn over everything else (the overlay included).
++void SetMenuOverlay(void (*draw)());
+ void DrawOverlay();
+ void ClearMessages();
+ 

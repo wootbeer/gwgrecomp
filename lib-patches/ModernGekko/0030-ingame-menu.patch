@@ -1,0 +1,1147 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index aff2e49..e23c7f5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -349,9 +349,10 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     else()
+         target_compile_definitions(moderngekko PRIVATE _M_GENERIC=1)
+     endif()
+-    target_link_libraries(moderngekko PRIVATE core uicommon)
++    target_link_libraries(moderngekko PRIVATE core uicommon imgui)
+     # Online leaderboards (leaderboard.cpp): Dolphin's curl, or the system's.
+-    target_sources(moderngekko PRIVATE src/runtime/leaderboard.cpp src/runtime/lockstep.cpp)
++    target_sources(moderngekko PRIVATE src/runtime/leaderboard.cpp src/runtime/lockstep.cpp
++        src/runtime/ingame_menu.cpp)
+     if(NOT TARGET CURL::libcurl)
+         find_package(CURL REQUIRED)
+     endif()
+diff --git a/include/moderngekko/lockstep.hpp b/include/moderngekko/lockstep.hpp
+index 0a1262d..75875e9 100644
+--- a/include/moderngekko/lockstep.hpp
++++ b/include/moderngekko/lockstep.hpp
+@@ -40,6 +40,9 @@ int LocalPort();
+ // Holds this PC's Wii Remote A down in its next reads (the intro skip's
+ // taps online: they reach every PC through the exchange, at the same sweep).
+ void SetLocalPressA(bool down);
++// The in-game menu is open: this PC's player presses nothing in the game
++// (kept apart from the chat's SetLocalInputBlocked).
++void SetMenuInputBlocked(bool blocked);
+ 
+ // Every read, this PC's own included, as the game may take it: only the
+ // answers and modes the game's own update gives, each value in its range
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+new file mode 100644
+index 0000000..eb9b2d2
+--- /dev/null
++++ b/include/moderngekko/menu.hpp
+@@ -0,0 +1,27 @@
++#pragma once
++
++// The in-game menu (src/runtime/ingame_menu.cpp): opened over the game with
++// the controller's Guide (Home) button or F10. What the front end
++// gives it, before the runtime starts.
++
++#include <functional>
++#include <string>
++
++namespace moderngekko::menu
++{
++// A setting the player changed in the menu, as config.ini's key and value
++// ("volume" "80", "vsync" "true"...): the front end saves it there.
++using SaveSetting = std::function<void(const std::string& key, const std::string& value)>;
++void SetSaveSetting(SaveSetting save);
++
++// Netplay: its page in the menu. `draw` fills the page above its buttons
++// (Dear ImGui, on the video thread: the players, their connections, the
++// chat); `open_chat` opens the chat line. Both empty: no Netplay page.
++struct NetplayPage
++{
++  std::function<void()> draw;
++  std::function<void()> open_chat;
++  std::function<void()> toggle_players;
++};
++void SetNetplayPage(NetplayPage page);
++}  // namespace moderngekko::menu
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index fc35bec..5a8b56a 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -7,6 +7,7 @@
+ #include "android_perf.hpp"
+ #endif
+ #include "leaderboard.hpp"
++#include "ingame_menu.hpp"
+ #include "lockstep.hpp"
+ #include "moderngekko/lockstep.hpp"
+ #include "Core/Config/WiimoteSettings.h"
+@@ -831,8 +832,11 @@ bool Install(const std::string& disc_id, double aspect)
+ bool g_intro_skip = false;
+ bool g_widescreen = false;
+ bool g_leaderboard = false;
++bool g_menu = false;
+ void FrameHook(const Core::CPUThreadGuard& guard)
+ {
++  if (g_menu)
++    runtime::ingame_menu::FrameHold();
+   if (g_intro_skip)
+     introskip::Frame(guard);
+   if (g_widescreen)
+@@ -1563,6 +1567,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+ Runtime::~Runtime() {
+   RequestStop();
+   StopAutomation();
++  runtime::ingame_menu::Uninstall();
+   if (m_impl->booted) {
+     Core::Stop(Core::System::GetInstance());
+     Core::Shutdown(Core::System::GetInstance());
+@@ -1633,6 +1638,24 @@ RuntimeRunResult Runtime::Run() {
+             RuntimeError{RuntimeErrorCode::BootFailed,
+                          "Dolphin rejected the extracted disc"}};
+   }
++  // The in-game menu (Guide, F10, Esc): not headless, nor under automation
++  // (which drives every control itself). Before the boot, for its overrider.
++  g_menu = false;
++  if (!m_impl->config.headless && m_impl->config.automation.directory.empty()) {
++    runtime::ingame_menu::Context menu;
++    menu.volume = m_impl->config.audio.volume;
++    menu.music_volume = m_impl->config.audio.music_volume;
++    menu.effects_volume = m_impl->config.audio.effects_volume;
++    menu.native_audio = !m_impl->config.audio.native_driver.empty();
++    menu.show_fps_in_title = s_show_fps_in_title;
++    menu.set_show_fps = [](bool show) { s_show_fps_in_title = show; };
++    menu.quit = [] {
++      if (s_platform)
++        s_platform->RequestShutdown();
++    };
++    runtime::ingame_menu::Install(std::move(menu));
++    g_menu = true;
++  }
+   m_impl->state_hook =
+       Core::AddOnStateChangedCallback([this](Core::State state) {
+         if (state == Core::State::Uninitialized && m_impl->platform)
+@@ -1684,7 +1707,8 @@ RuntimeRunResult Runtime::Run() {
+   PatchEngine::SetFrameHook(FrameHook);
+ #else
+   PatchEngine::SetFrameHook(
+-      g_intro_skip || g_widescreen || g_leaderboard || !gecko::g_codes.empty() ? FrameHook
++      g_menu || g_intro_skip || g_widescreen || g_leaderboard || !gecko::g_codes.empty()
++          ? FrameHook
+                                                                               : nullptr);
+ #endif
+   m_impl->present_hook =
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+new file mode 100644
+index 0000000..b37ad37
+--- /dev/null
++++ b/src/runtime/ingame_menu.cpp
+@@ -0,0 +1,729 @@
++// The in-game menu: opened over the game with the controller's Guide (Home)
++// button or F10 (+ closes it too). It is drawn with Dolphin's on-screen Dear ImGui
++// (OSD::SetMenuOverlay, on the video thread) and driven by the player's own
++// mapped controls, read here (a thread of its own, 60 times a second): the
++// D-pad or left stick moves, A chooses, B goes back, so whatever the player
++// mapped (gamepad, keyboard) works. Alone, the game pauses while it is open
++// (Dolphin redraws the last picture with the menu over it); online it plays
++// on and this player's input is held back. The game never sees the Home
++// button: it would open the Wii's HOME Menu on one PC only.
++#include "ingame_menu.hpp"
++
++#include "moderngekko/lockstep.hpp"
++#include "moderngekko/menu.hpp"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <imgui.h>
++
++#include "Common/CommonTypes.h"
++#include "Core/Config/GraphicsSettings.h"
++#include "Core/Config/MainSettings.h"
++#include "Core/Core.h"
++#include "Core/HW/Wiimote.h"
++#include "Core/HW/WiimoteEmu/Extension/Classic.h"
++#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
++#include "Core/System.h"
++#include "DolphinNoGUI/Platform.h"
++#include "InputCommon/ControllerEmu/Control/Control.h"
++#include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
++#include "InputCommon/ControllerEmu/ControllerEmu.h"
++#include "InputCommon/ControllerInterface/ControllerInterface.h"
++#include "InputCommon/ControllerInterface/Touch/InputOverrider.h"
++#include "VideoCommon/AsyncRequests.h"
++#include "VideoCommon/OnScreenDisplay.h"
++#include "VideoCommon/Present.h"
++
++#if MODERNGEKKO_NATIVE_AUDIO
++#include "native_audio.hpp"
++#endif
++
++namespace moderngekko::menu
++{
++namespace
++{
++std::mutex g_hooks_mutex;
++SaveSetting g_save;
++NetplayPage g_netplay;
++}  // namespace
++
++void SetSaveSetting(SaveSetting save)
++{
++  std::lock_guard lock(g_hooks_mutex);
++  g_save = std::move(save);
++}
++
++void SetNetplayPage(NetplayPage page)
++{
++  std::lock_guard lock(g_hooks_mutex);
++  g_netplay = std::move(page);
++}
++}  // namespace moderngekko::menu
++
++namespace moderngekko::runtime::ingame_menu
++{
++namespace
++{
++using clock = std::chrono::steady_clock;
++using ciface::Touch::ControlID;
++
++enum class Page { Main, Sound, Picture, Netplay, Controls };
++
++// Choices of the internal resolution (Dolphin's EFB scale), as the launcher
++// names them (frontend_config.cpp, SupportedResolutions).
++struct Resolution
++{
++  int scale;
++  const char* text;
++};
++constexpr Resolution kResolutions[] = {{1, "640x528"},   {2, "1280x720"}, {3, "1920x1080"},
++                                       {4, "2560x1440"}, {6, "3840x2160"}};
++
++// Held back from the game while the menu is open, and a moment after it
++// closes (the A that chose Resume is still down): every button, not the
++// sticks (the game is paused, or online held back by the exchange).
++constexpr int kButtons[] = {
++    ControlID::WIIMOTE_A_BUTTON,     ControlID::WIIMOTE_B_BUTTON,    ControlID::WIIMOTE_ONE_BUTTON,
++    ControlID::WIIMOTE_TWO_BUTTON,   ControlID::WIIMOTE_PLUS_BUTTON, ControlID::WIIMOTE_MINUS_BUTTON,
++    ControlID::WIIMOTE_DPAD_UP,      ControlID::WIIMOTE_DPAD_DOWN,   ControlID::WIIMOTE_DPAD_LEFT,
++    ControlID::WIIMOTE_DPAD_RIGHT,   ControlID::NUNCHUK_C_BUTTON,    ControlID::NUNCHUK_Z_BUTTON,
++    ControlID::CLASSIC_A_BUTTON,     ControlID::CLASSIC_B_BUTTON,    ControlID::CLASSIC_X_BUTTON,
++    ControlID::CLASSIC_Y_BUTTON,     ControlID::CLASSIC_ZL_BUTTON,   ControlID::CLASSIC_ZR_BUTTON,
++    ControlID::CLASSIC_PLUS_BUTTON,  ControlID::CLASSIC_MINUS_BUTTON, ControlID::CLASSIC_DPAD_UP,
++    ControlID::CLASSIC_DPAD_DOWN,    ControlID::CLASSIC_DPAD_LEFT,   ControlID::CLASSIC_DPAD_RIGHT,
++    ControlID::CLASSIC_L_DIGITAL,    ControlID::CLASSIC_R_DIGITAL,   ControlID::CLASSIC_L_ANALOG,
++    ControlID::CLASSIC_R_ANALOG};
++constexpr auto kHoldAfterClose = std::chrono::milliseconds(350);
++
++struct State
++{
++  Context context;
++  int port = 0;            // the player's Wii Remote (online: this PC's)
++  bool online = false;
++  bool open = false;
++  bool paused_by_us = false;
++  Page page = Page::Main;
++  int selected = 0;
++  clock::time_point closed_at{};
++  bool holding = false;    // buttons still held back after closing
++  clock::time_point quit_asked{};  // the first press of Quit, to confirm
++};
++
++std::mutex g_mutex;
++State g_state;
++std::atomic<bool> g_installed{false};
++std::atomic<bool> g_redraw_pending{false};
++// Alone, the menu holds the game: its thread waits in FrameHold().
++std::atomic<bool> g_hold{false};
++std::atomic<bool> g_holding{false};
++std::jthread g_thread;
++
++// Everything below that takes State expects g_mutex held.
++
++void Save(const std::string& key, const std::string& value)
++{
++  moderngekko::menu::SaveSetting save;
++  {
++    std::lock_guard lock(moderngekko::menu::g_hooks_mutex);
++    save = moderngekko::menu::g_save;
++  }
++  if (save)
++    save(key, value);
++}
++
++bool HasNetplayPage()
++{
++  std::lock_guard lock(moderngekko::menu::g_hooks_mutex);
++  return static_cast<bool>(moderngekko::menu::g_netplay.draw);
++}
++
++void HoldButtons(int port, bool hold)
++{
++  for (int id : kButtons)
++  {
++    if (hold)
++      ciface::Touch::LockControlState(port, static_cast<ControlID>(id), 0.0);
++    else
++      ciface::Touch::ClearControlState(port, static_cast<ControlID>(id));
++  }
++}
++
++void Open(State& s)
++{
++  if (s.open)
++    return;
++  s.open = true;
++  s.page = Page::Main;
++  s.selected = 0;
++  s.quit_asked = {};
++  HoldButtons(s.port, true);
++  s.holding = true;
++  if (s.online)
++  {
++    moderngekko::lockstep::SetMenuInputBlocked(true);
++  }
++  else
++  {
++    // The game's own thread waits in FrameHold() at its next frame.
++    s.paused_by_us = true;
++    g_hold = true;
++  }
++}
++
++void Close(State& s)
++{
++  if (!s.open)
++    return;
++  s.open = false;
++  s.closed_at = clock::now();
++  if (s.paused_by_us)
++  {
++    s.paused_by_us = false;
++    g_hold = false;
++  }
++}
++
++void ApplyVolumes(const State& s)
++{
++#if MODERNGEKKO_NATIVE_AUDIO
++  moderngekko::native_audio::SetVolumes(s.context.volume, s.context.music_volume,
++                                        s.context.effects_volume);
++#endif
++  Config::SetBase(Config::MAIN_AUDIO_VOLUME, std::clamp(s.context.volume, 0, 100));
++}
++
++int ResolutionIndex()
++{
++  const int scale = Config::Get(Config::GFX_EFB_SCALE);
++  int best = 0;
++  for (int i = 0; i < static_cast<int>(std::size(kResolutions)); ++i)
++  {
++    if (kResolutions[i].scale <= scale)
++      best = i;
++  }
++  return best;
++}
++
++// One line of a page: its label, its value (empty: a button), what Left and
++// Right do (a setting) and what A does.
++struct Item
++{
++  std::string label;
++  std::string value;
++  std::function<void(State&, int)> change;
++  std::function<void(State&)> choose;
++};
++
++Item Volume(const char* label, int Context::*field, const char* key)
++{
++  Item item;
++  item.label = label;
++  item.change = [field, key](State& s, int direction) {
++    int& value = s.context.*field;
++    const int next = std::clamp(value + direction * 5, 0, 100);
++    if (next == value)
++      return;
++    value = next;
++    ApplyVolumes(s);
++    Save(key, std::to_string(value));
++  };
++  return item;
++}
++
++Item GoTo(const char* label, Page page)
++{
++  return {label, "", nullptr, [page](State& s) {
++            s.page = page;
++            s.selected = 0;
++          }};
++}
++
++std::vector<Item> Items(const State& s)
++{
++  std::vector<Item> items;
++  const auto back = [] { return GoTo("Back", Page::Main); };
++  switch (s.page)
++  {
++  case Page::Main:
++  {
++    items.push_back({"Resume", "", nullptr, [](State& st) { Close(st); }});
++    if (s.online && HasNetplayPage())
++      items.push_back(GoTo("Netplay: players and chat", Page::Netplay));
++    items.push_back(GoTo("Sound", Page::Sound));
++    items.push_back(GoTo("Picture", Page::Picture));
++    items.push_back(GoTo("Controls", Page::Controls));
++    const bool confirming = clock::now() - s.quit_asked < std::chrono::seconds(3);
++    std::string quit = s.online ? "Leave the game" : "Quit the game";
++    if (confirming)
++      quit += ": press again to quit";
++    items.push_back({quit, "", nullptr, [](State& st) {
++                       if (clock::now() - st.quit_asked < std::chrono::seconds(3))
++                       {
++                         Close(st);
++                         if (st.context.quit)
++                           st.context.quit();
++                       }
++                       else
++                       {
++                         st.quit_asked = clock::now();
++                       }
++                     }});
++    break;
++  }
++  case Page::Sound:
++  {
++    Item volume = Volume("Volume", &Context::volume, "volume");
++    volume.value = std::to_string(s.context.volume) + "%";
++    items.push_back(volume);
++    if (s.context.native_audio)
++    {
++      Item music = Volume("Music", &Context::music_volume, "music_volume");
++      music.value = std::to_string(s.context.music_volume) + "%";
++      items.push_back(music);
++      Item effects = Volume("Effects", &Context::effects_volume, "effects_volume");
++      effects.value = std::to_string(s.context.effects_volume) + "%";
++      items.push_back(effects);
++    }
++    items.push_back(back());
++    break;
++  }
++  case Page::Picture:
++  {
++    const int resolution = ResolutionIndex();
++    items.push_back({"Internal resolution", kResolutions[resolution].text,
++                     [](State&, int direction) {
++                       const int next = std::clamp(ResolutionIndex() + direction, 0,
++                                                   static_cast<int>(std::size(kResolutions)) - 1);
++                       Config::SetBase(Config::GFX_EFB_SCALE, kResolutions[next].scale);
++                       Save("resolution", kResolutions[next].text);
++                     },
++                     nullptr});
++    const bool vsync = Config::Get(Config::GFX_VSYNC);
++    const auto toggle_vsync = [](State&) {
++      const bool next = !Config::Get(Config::GFX_VSYNC);
++      Config::SetBase(Config::GFX_VSYNC, next);
++      Save("vsync", next ? "true" : "false");
++    };
++    items.push_back({"VSync", vsync ? "On" : "Off",
++                     [toggle_vsync](State& st, int) { toggle_vsync(st); }, toggle_vsync});
++    const auto toggle_fps = [](State& st) {
++      st.context.show_fps_in_title = !st.context.show_fps_in_title;
++      if (st.context.set_show_fps)
++        st.context.set_show_fps(st.context.show_fps_in_title);
++      Save("show_fps_in_title", st.context.show_fps_in_title ? "true" : "false");
++    };
++    items.push_back({"FPS and speed in the title", s.context.show_fps_in_title ? "On" : "Off",
++                     [toggle_fps](State& st, int) { toggle_fps(st); }, toggle_fps});
++    items.push_back(back());
++    break;
++  }
++  case Page::Netplay:
++  {
++    items.push_back({"Chat: type a message", "", nullptr, [](State& st) {
++                       std::function<void()> open_chat;
++                       {
++                         std::lock_guard lock(moderngekko::menu::g_hooks_mutex);
++                         open_chat = moderngekko::menu::g_netplay.open_chat;
++                       }
++                       Close(st);
++                       if (open_chat)
++                         open_chat();
++                     }});
++    items.push_back({"Players on screen (F2)", "", nullptr, [](State&) {
++                       std::function<void()> toggle;
++                       {
++                         std::lock_guard lock(moderngekko::menu::g_hooks_mutex);
++                         toggle = moderngekko::menu::g_netplay.toggle_players;
++                       }
++                       if (toggle)
++                         toggle();
++                     }});
++    items.push_back(back());
++    break;
++  }
++  case Page::Controls:
++    items.push_back(back());
++    break;
++  }
++  return items;
++}
++
++const char* PageTitle(Page page)
++{
++  switch (page)
++  {
++  case Page::Sound: return "Sound";
++  case Page::Picture: return "Picture";
++  case Page::Netplay: return "Netplay";
++  case Page::Controls: return "Controls";
++  default: return "Paused";
++  }
++}
++
++// The player's controls, as mapped: what the menu reads.
++struct Buttons
++{
++  bool up = false, down = false, left = false, right = false;
++  bool a = false, b = false, home = false, start = false;
++};
++
++bool Held(ControllerEmu::ControlGroup* group, const char* name)
++{
++  if (!group)
++    return false;
++  for (const auto& control : group->controls)
++  {
++    if (control->name == name && control->control_ref)
++      return control->control_ref->GetState<double>() > 0.5;
++  }
++  return false;
++}
++
++Buttons Read(int port)
++{
++  using WiimoteEmu::ClassicGroup;
++  using WiimoteEmu::WiimoteGroup;
++  Buttons b;
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++  auto* buttons = Wiimote::GetClassicGroup(port, ClassicGroup::Buttons);
++  auto* dpad = Wiimote::GetClassicGroup(port, ClassicGroup::DPad);
++  auto* stick = Wiimote::GetClassicGroup(port, ClassicGroup::LeftStick);
++  auto* remote = Wiimote::GetWiimoteGroup(port, WiimoteGroup::Buttons);
++  auto* remote_dpad = Wiimote::GetWiimoteGroup(port, WiimoteGroup::DPad);
++  b.up = Held(dpad, "Up") || Held(stick, "Up") || Held(remote_dpad, "Up");
++  b.down = Held(dpad, "Down") || Held(stick, "Down") || Held(remote_dpad, "Down");
++  b.left = Held(dpad, "Left") || Held(stick, "Left") || Held(remote_dpad, "Left");
++  b.right = Held(dpad, "Right") || Held(stick, "Right") || Held(remote_dpad, "Right");
++  b.a = Held(buttons, "A") || Held(remote, "A");
++  b.b = Held(buttons, "B") || Held(remote, "B");
++  b.home = Held(buttons, "Home") || Held(remote, "Home");
++  b.start = Held(buttons, "+") || Held(remote, "+");
++  return b;
++}
++
++// Up, Down, Left and Right repeat while held.
++struct Repeat
++{
++  bool was = false;
++  clock::time_point next{};
++  bool Step(bool held, clock::time_point now)
++  {
++    if (!held)
++    {
++      was = false;
++      return false;
++    }
++    if (!was)
++    {
++      was = true;
++      next = now + std::chrono::milliseconds(400);
++      return true;
++    }
++    if (now >= next)
++    {
++      next = now + std::chrono::milliseconds(110);
++      return true;
++    }
++    return false;
++  }
++};
++
++void Poll(std::stop_token stop)
++{
++  Buttons last{};
++  bool first = true;
++  Repeat up, down, left, right;
++  while (!stop.stop_requested())
++  {
++    std::this_thread::sleep_for(std::chrono::milliseconds(16));
++    auto& system = Core::System::GetInstance();
++    // Held (or paused), nothing else reads the devices.
++    if (g_holding.load() || Core::GetState(system) == Core::State::Paused)
++      g_controller_interface.UpdateInput();
++    int port;
++    {
++      std::lock_guard lock(g_mutex);
++      port = g_state.port;
++    }
++    const Buttons now_held = Read(port);
++    if (first)
++    {
++      // A button held at the start doesn't count as a press.
++      last = now_held;
++      first = false;
++    }
++    const auto now = clock::now();
++    {
++      std::lock_guard lock(g_mutex);
++      State& s = g_state;
++      const bool home = now_held.home && !last.home;
++      if (!s.open)
++      {
++        if (home && Core::GetState(system) != Core::State::Uninitialized)
++          Open(s);
++        // Let go once the button that closed the menu is up too: the game
++        // never sees it pressed.
++        if (s.holding && now - s.closed_at >= kHoldAfterClose && !now_held.a && !now_held.b &&
++            !now_held.start && !now_held.home)
++        {
++          s.holding = false;
++          HoldButtons(s.port, false);
++          if (s.online)
++            moderngekko::lockstep::SetMenuInputBlocked(false);
++        }
++      }
++      else
++      {
++        std::vector<Item> items = Items(s);
++        const int count = static_cast<int>(items.size());
++        s.selected = std::clamp(s.selected, 0, std::max(count - 1, 0));
++        if (home || (now_held.start && !last.start))
++        {
++          Close(s);
++        }
++        else if (now_held.b && !last.b)
++        {
++          if (s.page == Page::Main)
++            Close(s);
++          else
++            items.back().choose(s);  // every other page ends with Back
++        }
++        else if (now_held.a && !last.a && count > 0)
++        {
++          Item& item = items[s.selected];
++          if (item.choose)
++            item.choose(s);
++          else if (item.change)
++            item.change(s, 1);
++        }
++        if (up.Step(now_held.up, now) && count > 0)
++          s.selected = (s.selected + count - 1) % count;
++        if (down.Step(now_held.down, now) && count > 0)
++          s.selected = (s.selected + 1) % count;
++        const bool l = left.Step(now_held.left, now), r = right.Step(now_held.right, now);
++        if ((l || r) && s.open && count > 0 && items[std::min(s.selected, count - 1)].change)
++          items[std::min(s.selected, count - 1)].change(s, l ? -1 : 1);
++      }
++    }
++    last = now_held;
++  }
++}
++
++bool OnKey(PlatformInput::Key key, const char*)
++{
++  if (!g_installed.load())
++    return false;
++  // The chat line is open: its keys.
++  if (PlatformInput::Typing())
++    return false;
++  // Esc is the game's + (pause) in the keyboard layout: only that (the
++  // window would otherwise close the game, or leave full screen, on it).
++  if (key == PlatformInput::Key::Escape)
++    return true;
++  if (key != PlatformInput::Key::Menu)
++    return false;
++  std::lock_guard lock(g_mutex);
++  if (!g_state.open)
++    Open(g_state);
++  else
++    Close(g_state);
++  return true;
++}
++
++void DrawControls()
++{
++  const char* lines[] = {
++      "Open and close this menu: Guide (Home) button or F10",
++      "Move: D-pad or left stick (WASD, arrow keys)",
++      "Choose: A (Enter)    Back: B (Backspace)",
++      "Change a setting: left and right",
++      "Fullscreen: Alt+Enter",
++      "Netplay chat: T    Players: F2",
++      "Your buttons are set in the launcher: Controls.",
++  };
++  for (const char* line : lines)
++    ImGui::TextUnformatted(line);
++  ImGui::Separator();
++}
++
++void Draw()
++{
++  if (!g_installed.load())
++    return;
++  std::vector<Item> items;
++  Page page;
++  int selected;
++  bool online;
++  {
++    std::lock_guard lock(g_mutex);
++    if (!g_state.open)
++      return;
++    items = Items(g_state);
++    page = g_state.page;
++    selected = g_state.selected;
++    online = g_state.online;
++  }
++  const ImVec2 display = ImGui::GetIO().DisplaySize;
++  if (display.x <= 0 || display.y <= 0)
++    return;
++  // Text about 3.5% of the screen's height: readable on a TV across the room.
++  const float base = ImGui::GetFontSize();
++  const float font_scale = std::max(1.0f, display.y * 0.035f / std::max(base, 1.0f));
++  const float line = base * font_scale;
++
++  // The game dimmed behind.
++  ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), display,
++                                                IM_COL32(0, 0, 0, online ? 110 : 150));
++
++  const ImVec4 cyan(0.20f, 0.90f, 1.00f, 1.0f), green(0.45f, 1.0f, 0.45f, 1.0f);
++  ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.20f, 0.90f, 1.00f, 0.9f));
++  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.03f, 0.08f, 0.92f));
++  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, std::max(1.5f, line * 0.06f));
++  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, line * 0.2f);
++  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(line * 0.9f, line * 0.7f));
++  // Wide enough for the longest row (label and value), within the screen.
++  float widest = line * 18.0f;
++  for (const Item& item : items)
++  {
++    const std::string value = item.change ? "< " + item.value + " >" : item.value;
++    widest = std::max(widest, (ImGui::CalcTextSize(("> " + item.label).c_str()).x +
++                               ImGui::CalcTextSize(value.c_str()).x) * font_scale +
++                                  line * 3.5f);
++  }
++  const char* footer = online ? "A choose   B back   Guide/F10 close   (the game plays on)"
++                              : "A choose   B back   Guide/F10 close";
++  widest = std::max(widest, ImGui::CalcTextSize(footer).x * font_scale + line * 2.2f);
++  const float width = std::min(display.x * 0.92f, widest);
++  ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
++                          ImVec2(0.5f, 0.5f));
++  ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, display.y * 0.94f));
++  constexpr ImGuiWindowFlags flags =
++      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
++      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
++      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
++  if (ImGui::Begin("##ingame_menu", nullptr, flags))
++  {
++    ImGui::SetWindowFontScale(font_scale);
++    ImGui::TextColored(green, "%s", PageTitle(page));
++    ImGui::Separator();
++    if (page == Page::Netplay)
++    {
++      std::function<void()> draw;
++      {
++        std::lock_guard lock(moderngekko::menu::g_hooks_mutex);
++        draw = moderngekko::menu::g_netplay.draw;
++      }
++      if (draw)
++        draw();
++      ImGui::Separator();
++    }
++    else if (page == Page::Controls)
++    {
++      DrawControls();
++    }
++    const float right = ImGui::GetContentRegionAvail().x;
++    for (int i = 0; i < static_cast<int>(items.size()); ++i)
++    {
++      const Item& item = items[i];
++      const bool on = i == selected;
++      const ImVec2 at = ImGui::GetCursorScreenPos();
++      if (on)
++      {
++        ImGui::GetWindowDrawList()->AddRectFilled(
++            ImVec2(at.x - line * 0.3f, at.y - line * 0.08f),
++            ImVec2(at.x + right + line * 0.3f, at.y + line * 1.08f),
++            IM_COL32(40, 200, 255, 70), line * 0.15f);
++      }
++      ImGui::TextColored(on ? cyan : ImVec4(0.85f, 0.88f, 0.95f, 1.0f), "%s%s",
++                         on ? "> " : "  ", item.label.c_str());
++      if (!item.value.empty())
++      {
++        const std::string value =
++            item.change ? "< " + item.value + " >" : item.value;
++        ImGui::SameLine(right - ImGui::CalcTextSize(value.c_str()).x);
++        ImGui::TextColored(on ? green : ImVec4(0.7f, 0.75f, 0.85f, 1.0f), "%s", value.c_str());
++      }
++    }
++    ImGui::Separator();
++    ImGui::TextDisabled("%s", footer);
++  }
++  ImGui::End();
++  ImGui::PopStyleVar(3);
++  ImGui::PopStyleColor(2);
++}
++}  // namespace
++
++void Install(Context context)
++{
++  Uninstall();
++  {
++    std::lock_guard lock(g_mutex);
++    g_state = {};
++    g_state.context = std::move(context);
++    g_state.online = moderngekko::lockstep::Active();
++    g_state.port = moderngekko::lockstep::LocalPort();
++  }
++  const int port = g_state.port;
++  // The game never sees Home (the Wii's HOME Menu): it opens this menu.
++  ciface::Touch::RegisterWiiInputOverrider(port);
++  ciface::Touch::LockControlState(port, ControlID::WIIMOTE_HOME_BUTTON, 0.0);
++  ciface::Touch::LockControlState(port, ControlID::CLASSIC_HOME_BUTTON, 0.0);
++  g_installed = true;
++  PlatformInput::SetMenuHook(&OnKey);
++  OSD::SetMenuOverlay(&Draw);
++  g_thread = std::jthread(Poll);
++}
++
++void FrameHold()
++{
++  if (!g_hold.load() || !g_installed.load())
++    return;
++  auto& system = Core::System::GetInstance();
++  g_holding = true;
++  // The game waits here while the menu is open: the last picture again, with
++  // the menu over it, 60 times a second (on the video thread: in single core
++  // that's this one).
++  while (g_hold.load() && g_installed.load() &&
++         Core::GetState(system) == Core::State::Running)
++  {
++    if (!g_redraw_pending.exchange(true))
++    {
++      AsyncRequests::GetInstance()->PushEvent([] {
++        if (g_presenter)
++          g_presenter->Present();
++        g_redraw_pending = false;
++      });
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(16));
++  }
++  g_holding = false;
++}
++
++void Uninstall()
++{
++  if (!g_installed.exchange(false))
++    return;
++  g_hold = false;
++  OSD::SetMenuOverlay(nullptr);
++  PlatformInput::SetMenuHook(nullptr);
++  if (g_thread.joinable())
++  {
++    g_thread.request_stop();
++    g_thread.join();
++  }
++  std::lock_guard lock(g_mutex);
++  if (g_state.holding || g_state.open)
++    HoldButtons(g_state.port, false);
++  if (g_state.online)
++    moderngekko::lockstep::SetMenuInputBlocked(false);
++  g_state.open = false;
++}
++}  // namespace moderngekko::runtime::ingame_menu
+diff --git a/src/runtime/ingame_menu.hpp b/src/runtime/ingame_menu.hpp
+new file mode 100644
+index 0000000..dd621e6
+--- /dev/null
++++ b/src/runtime/ingame_menu.hpp
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <functional>
++
++// The in-game menu (moderngekko/menu.hpp has what the front end gives it).
++namespace moderngekko::runtime::ingame_menu
++{
++struct Context
++{
++  int volume = 100, music_volume = 100, effects_volume = 100;
++  bool native_audio = false;  // the port's own output (music and effects volumes)
++  bool show_fps_in_title = true;
++  std::function<void(bool)> set_show_fps;
++  std::function<void()> quit;
++};
++
++// After the controllers are set up and before the boot (the input overrider
++// has to be on the player's Wii Remote by then).
++void Install(Context context);
++// On the game's thread once a frame (the frame hook): alone, it waits here
++// while the menu is open.
++void FrameHold();
++// Once emulation has stopped.
++void Uninstall();
++}  // namespace moderngekko::runtime::ingame_menu
+diff --git a/src/runtime/lockstep.cpp b/src/runtime/lockstep.cpp
+index 8439595..2e34eb5 100644
+--- a/src/runtime/lockstep.cpp
++++ b/src/runtime/lockstep.cpp
+@@ -262,6 +262,7 @@ void ClampS16(u8 *p, int low, int high) {
+ }
+ 
+ std::atomic<bool> g_input_blocked{false};
++std::atomic<bool> g_menu_blocked{false};  // the in-game menu is open
+ bool g_press_a = false;
+ 
+ // Nothing pressed and the sticks let go (the pointer and tilt as they are).
+@@ -299,7 +300,7 @@ void NetUpdate(u32 objects) {
+   else if (mine.mode == 1)
+     std::memcpy(mine.status, Pointer(base + kNunchukCur, kNunchukSize), kNunchukSize);
+   MaskHome(mine);
+-  if (g_input_blocked.load())
++  if (g_input_blocked.load() || g_menu_blocked.load())
+     LetGo(mine);
+   if (g_press_a)
+     mine.status[0] |= 0x08;  // the Wii Remote's A (0x0800)
+@@ -412,6 +413,7 @@ void SetBridge(Bridge bridge) {
+ }
+ bool Active() { return runtime::lockstep::g_net; }
+ void SetLocalInputBlocked(bool blocked) { runtime::lockstep::g_input_blocked = blocked; }
++void SetMenuInputBlocked(bool blocked) { runtime::lockstep::g_menu_blocked = blocked; }
+ void SetLocalPressA(bool down) { runtime::lockstep::g_press_a = down; }
+ 
+ void Sanitize(PortRead &read) {
+diff --git a/src/runtime/native_audio.cpp b/src/runtime/native_audio.cpp
+index e5b1a8d..9f79112 100644
+--- a/src/runtime/native_audio.cpp
++++ b/src/runtime/native_audio.cpp
+@@ -3,6 +3,7 @@
+ #include <SDL3/SDL.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <cstdio>
+ #include <memory>
+@@ -36,7 +37,8 @@ struct State
+   SDL_AudioStream* stream = nullptr;
+   int rate = 0;
+   int channels = 2;
+-  float volume = 1, music = 1, effects = 1;
++  // Set from the in-game menu while the game plays (SetVolumes).
++  std::atomic<float> volume{1}, music{1}, effects{1};
+   std::unique_ptr<AudioCommon::SurroundDecoder> decoder;
+   std::vector<s16> pending;     // stereo frames waiting for a full decoder block
+   std::vector<float> mixed;     // this frame, stereo
+@@ -196,8 +198,10 @@ void OnFrame(const float* effects, const float* music, int frames, int rate)
+   }
+ 
+   s.mixed.resize(static_cast<size_t>(frames) * 2);
++  const float volume = s.volume.load(), music_gain = s.music.load(),
++              effects_gain = s.effects.load();
+   for (size_t i = 0; i < s.mixed.size(); ++i)
+-    s.mixed[i] = (effects[i] * s.effects + music[i] * s.music) * s.volume;
++    s.mixed[i] = (effects[i] * effects_gain + music[i] * music_gain) * volume;
+ 
+   if (!s.decoder)
+   {
+@@ -265,6 +269,16 @@ bool Start(const Options& options, std::string* driver, std::string* error)
+   return true;
+ }
+ 
++void SetVolumes(int volume, int music_volume, int effects_volume)
++{
++  if (State* s = g_state)
++  {
++    s->volume = Percent(volume);
++    s->music = Percent(music_volume);
++    s->effects = Percent(effects_volume);
++  }
++}
++
+ void Stop()
+ {
+   AudioCommon::NativeOutput::g_frame_callback = nullptr;
+diff --git a/src/runtime/native_audio.hpp b/src/runtime/native_audio.hpp
+index df71508..99820b0 100644
+--- a/src/runtime/native_audio.hpp
++++ b/src/runtime/native_audio.hpp
+@@ -20,6 +20,8 @@ struct Options
+ // Opens the default output device and starts taking the game's sound. On success, `driver` is
+ // the SDL audio driver in use.
+ bool Start(const Options& options, std::string* driver, std::string* error);
++// The volumes, in percent, from now on (the in-game menu); nothing when not started.
++void SetVolumes(int volume, int music_volume, int effects_volume);
+ // Stops taking the game's sound and closes the device. Call once emulation has stopped.
+ void Stop();
+ }  // namespace moderngekko::native_audio
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 0e9f0c8..6857873 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -7,6 +7,7 @@
+ #endif
+ #include "dol_patch.hpp"
+ #include "moderngekko/game.hpp"
++#include "moderngekko/menu.hpp"
+ #include "moderngekko/runtime.hpp"
+ #include "netplay_session.hpp"
+ 
+@@ -710,6 +711,22 @@ int RunMain(int argc, char **argv) {
+   }
+ #endif
+ 
++  // The in-game menu's changes go to config.ini as they are made (on top of
++  // the file as it is on disk: settings given on the command line stay for
++  // this run only).
++  moderngekko::menu::SetSaveSetting(
++      [user_directory = config.user_directory](const std::string &key,
++                                               const std::string &value) {
++        auto saved = moderngekko::frontend::LoadConfig(user_directory, true, {{key, value}});
++        std::string error;
++        if (!saved)
++          error = saved.error;
++        else
++          moderngekko::frontend::SaveConfig(user_directory, saved, &error);
++        if (!error.empty())
++          std::cerr << "menu: " << key << " not saved: " << error << '\n';
++      });
++
+   if (netplay_role) {
+     moderngekko::frontend::NetplayOptions options;
+     options.role = *netplay_role;
+diff --git a/tools/netplay/chat_overlay.cpp b/tools/netplay/chat_overlay.cpp
+index 5587602..5e8acb0 100644
+--- a/tools/netplay/chat_overlay.cpp
++++ b/tools/netplay/chat_overlay.cpp
+@@ -320,6 +320,66 @@ void mgnet::overlay_uninstall() {
+     draft.clear();
+ }
+ 
++void mgnet::overlay_draw_menu_page() {
++    if (!installed.load()) {
++        return;
++    }
++    const mgnet::Status status = mgnet::status();
++    if (ImGui::BeginTable("##menu_players", 3, ImGuiTableFlags_SizingStretchProp)) {
++        for (const mgnet::StatusPlayer& player : status.players) {
++            ImGui::TableNextRow();
++            ImGui::TableSetColumnIndex(0);
++            std::string name = std::to_string(player.port + 1) + ". " + player.name + (player.host ? " (host)" : "") +
++                (mgnet::is_muted(player.port) ? " (muted)" : "");
++            ImGui::TextUnformatted(name.c_str());
++            ImGui::TableSetColumnIndex(1);
++            ImGui::TextColored(state_color(player), "%s", state_text(player));
++            ImGui::TableSetColumnIndex(2);
++            if (!player.local && player.ping_ms >= 0 && player.state == mgnet::StatusPlayer::State::Playing) {
++                ImGui::Text("%d ms", player.ping_ms);
++            }
++        }
++        ImGui::EndTable();
++    }
++    ImGui::TextDisabled("Input delay %u frame%s", status.delay, status.delay == 1 ? "" : "s");
++    if (status.desync) {
++        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", "Out of step (desync)");
++    }
++    ImGui::Separator();
++    std::vector<mgnet::ChatLine> lines = mgnet::chat_recent(kTypingLines);
++    if (lines.empty()) {
++        ImGui::TextDisabled("%s", "No chat yet.");
++    }
++    ImGui::PushTextWrapPos(0.0f);
++    for (const mgnet::ChatLine& line : lines) {
++        if (line.port < 0) {
++            ImGui::TextColored(ImVec4(0.7f, 0.85f, 1.0f, 1.0f), "%s", line.text.c_str());
++        }
++        else {
++            std::string text = line.who + ": " + line.text;
++            ImGui::TextColored(ImVec4(0.75f, 1.0f, 0.75f, 1.0f), "%s", text.c_str());
++        }
++    }
++    ImGui::PopTextWrapPos();
++}
++
++void mgnet::overlay_open_chat() {
++    if (!installed.load()) {
++        return;
++    }
++    std::lock_guard lock{ mutex };
++    if (open) {
++        return;
++    }
++    open = true;
++    draft.clear();
++    problem.clear();
++    swallow_text = false;
++    PlatformInput::SetTyping(true);
++    input_blocked = true;
++    moderngekko::lockstep::SetLocalInputBlocked(true);
++}
++
+ void mgnet::overlay_toggle_players() {
+     std::lock_guard lock{ mutex };
+     show_players = !show_players;
+diff --git a/tools/netplay/chat_overlay.h b/tools/netplay/chat_overlay.h
+index 056b1ec..8a313d4 100644
+--- a/tools/netplay/chat_overlay.h
++++ b/tools/netplay/chat_overlay.h
+@@ -15,6 +15,12 @@ namespace mgnet {
+     // Each controller read sweep (the game's thread): lets the game have this
+     // player's input again a moment after the chat closes.
+     void overlay_tick();
++    // The in-game menu's Netplay page: the players, their connections, the
++    // input delay and the chat's latest lines, drawn into the menu's window
++    // (the video thread).
++    void overlay_draw_menu_page();
++    // Opens the chat line, as T does.
++    void overlay_open_chat();
+ }
+ 
+ #endif
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index 34f09bb..c362613 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -13,6 +13,7 @@
+ #include "Common/Version.h"
+ #include "UICommon/UICommon.h"
+ #include "moderngekko/lockstep.hpp"
++#include "moderngekko/menu.hpp"
+ #include "runtime/dolphin_runtime_internal.hpp"
+ 
+ #include <SDL3/SDL.h>
+@@ -674,10 +675,12 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+ 
+   // The chat and the players over the game; savestates and pause off.
+   mgnet::overlay_install();
++  moderngekko::menu::SetNetplayPage(
++      {mgnet::overlay_draw_menu_page, mgnet::overlay_open_chat, mgnet::overlay_toggle_players});
+ #ifdef __ANDROID__
+   mgnet::chat_note("Online. Back: chat and the players.");
+ #else
+-  mgnet::chat_note("Online. T: chat. F2: the players.");
++  mgnet::chat_note("Online. T: chat. F2: the players. Guide or F10: the menu.");
+ #endif
+ 
+   int result = 0;
+@@ -690,6 +693,7 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+       result = 1;
+   }
+   mgnet::shutdown();
++  moderngekko::menu::SetNetplayPage({});
+   mgnet::overlay_uninstall();
+   created.runtime.reset();
+   File::SetUserPath(D_WIIROOT_IDX, own_wii.string());

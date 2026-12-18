@@ -331,6 +331,25 @@ To do (Android unless noted):
      Leave, so the others see "X left the game" at once rather than
      waiting out the timeout. Savestates and the F-key hotkeys are off
      online (F9 screenshot stays).
+   - **In-game menu (2026-12-18).** The controller's Guide (Home) button
+     or F10 opens it (`src/runtime/ingame_menu.cpp`, ModernGekko 0030,
+     dolphin 0014); + or Guide/F10 closes it, B goes back. Pages: Sound
+     (volume, music, effects), Picture (internal resolution, VSync, FPS
+     and speed in the title), Controls (help), Quit (press twice), and
+     online Netplay (players, state, ping, input delay, desync, the last
+     chat lines; Chat opens the chat line, Players toggles the F2 list).
+     Changes apply at once and go to config.ini. It reads the player's own
+     mapped buttons, so any gamepad or the keyboard works. Alone the game
+     waits at its next frame while the menu is open (this build runs the
+     CPU and GPU on one thread, so Dolphin's pause can't redraw; the frame
+     hook holds instead and redraws the last picture with the menu).
+     Online the game plays on and this player's input is held back. The
+     game never sees Home (it would open the Wii's HOME Menu on one PC),
+     and the button that closes the menu is held from the game until it's
+     let go: Dolphin's touch overrider gained a locked hold the real
+     control can't cancel. Esc is the game's + in the keyboard layout and
+     no longer closes the game in a window on Windows. Not yet: a touch
+     way in on Android (a gamepad's Guide works).
    - **Public games and codes (2026-12-16).** As btgarecomp: the Netplay
      page has Public game (and a lobby name) for the host and Browse public
      games for joiners (the netplay window lists them, 6 a page, refreshed
