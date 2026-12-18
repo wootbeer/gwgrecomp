@@ -1,0 +1,17 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 5a8b56a..671c70b 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1492,6 +1492,12 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   // The game's files come off the PC's disk, not a Wii's DVD drive: no
+   // emulated seek and read times (the boot to the safety screen took ~18 s).
+   Config::SetBase(Config::MAIN_FAST_DISC_SPEED, true);
++  // The GPU on its own thread (Dolphin's dual core; this Dolphin's default
++  // is single core off Android). Single core, every shader compile or heavy
++  // frame stopped the game too: it slowed and the sound ran out (the drone
++  // select screen). The game's state only depends on the controller reads
++  // (PLAN.md: a game recorded dual core replays the same), so netplay too.
++  Config::SetBase(Config::MAIN_CPU_THREAD, true);
+   // Geometry Wars: Galaxies (USA): the Wii SDK's idle loop (SelectThread, interrupts on,
+   // spinning until a thread is ready). Dolphin's JIT skips such loops by itself; recompiled,
+   // it ran flat out and took most of the CPU (the game fell below full speed, its sound ran

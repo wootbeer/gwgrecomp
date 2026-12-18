@@ -300,6 +300,11 @@ To do (Android unless noted):
      headless at full speed: the rand state matched on all 7,936 frames and
      the replay ended on the same 6,600 results screen. The game's state
      only depends on the controller reads, not on CPU/GPU timing.
+     Correction (2026-12-18): this Dolphin's default is single core off
+     Android and nothing set it, so desktop runs were single core (the
+     drone select screen slowed and the sound ran out on a GPU stall). The
+     runtime now sets dual core (ModernGekko 0031); two games over
+     localhost ran 9,000 sweeps at full speed with no mismatch.
    - **Session.** The host's settings (widescreen, aspect) and its save
      (gwgsave.dat, sent in 1 KiB chunks) go to every player; each PC plays
      from a session Wii root (`user/NetplaySession`) so its own save is not
@@ -340,9 +345,9 @@ To do (Android unless noted):
      chat lines; Chat opens the chat line, Players toggles the F2 list).
      Changes apply at once and go to config.ini. It reads the player's own
      mapped buttons, so any gamepad or the keyboard works. Alone the game
-     waits at its next frame while the menu is open (this build runs the
-     CPU and GPU on one thread, so Dolphin's pause can't redraw; the frame
-     hook holds instead and redraws the last picture with the menu).
+     waits at its next frame while the menu is open (the frame hook holds
+     it and redraws the last picture with the menu; Dolphin's own pause
+     can't redraw single core).
      Online the game plays on and this player's input is held back. The
      game never sees Home (it would open the Wii's HOME Menu on one PC),
      and the button that closes the menu is held from the game until it's
