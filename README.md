@@ -37,6 +37,15 @@ You need your own disc image of Geometry Wars: Galaxies (USA), RGLE7D
 ## Building
 See [BUILDING.md](BUILDING.md).
 
+## Reporting a crash
+Everything the game prints goes to `log.txt` in the user folder (the run
+before it is kept as `log-previous.txt`). When it crashes it saves a report
+to `crash_log.txt` there, and keeps the last ten in `crash-logs/` (on Windows
+each with a `.dmp` minidump). Please attach `crash_log.txt`, `log.txt` and
+the `.dmp` when reporting a problem. The report has the build's version, where
+it crashed (with function names on Windows when `moderngekko-run.pdb` is
+beside the exe), the game's own CPU state, and the last lines printed.
+
 ## Credits
 - [ModernGekko](https://github.com/ExpansionPak/ModernGekko) and
   [DolRecomp](https://github.com/ExpansionPak/DolRecomp), on

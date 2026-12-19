@@ -526,3 +526,21 @@ device choice, headphone virtual surround.
   which keeps its 16:9 places (tested on a 1280x800 screen, reverted).
 - Tested here with a stub distrobox: the script runs end to end, and both
   launch scripts start. Not yet tried on a real Deck.
+
+## Crash reports (2026-12-19)
+ModernGekko patch 0034 (tools/crash_report.cpp, after btgarecomp's crash
+handler). The runner copies all its output to `log.txt` in the user folder
+(`log-previous.txt` for the run before). On a crash (CPU exception,
+std::terminate, abort, a CRT invalid parameter, or a fatal error caught in
+main) it writes `crash-logs/crash-<UTC date>-<time>.txt`, copies it to
+`crash_log.txt`, and on Windows writes a `.dmp` minidump beside it; the newest
+ten are kept. The report: version, time, exception, fault address as
+module+offset (with function and line from the .pdb on Windows, dladdr names
+on Linux), thread name, host call stack, the game's PowerPC state found
+through the host registers (pc, lr, ctr, cr, msr, r0-r31, a back-chain walk
+of the guest stack), the guest address of a faulting access, and the last 80
+lines printed. Windows builds now compile with /Z7 and link moderngekko-run
+with /DEBUG:FULL /OPT:REF /OPT:ICF, so moderngekko-run.pdb sits beside the exe
+(the game module is built separately and is not rebuilt). Tested on Linux by
+raising SIGILL in a running game; the Windows path is checked with a cross
+compiler only.

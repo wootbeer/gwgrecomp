@@ -172,6 +172,10 @@ switch ($Step) {
     'tools' {
         Install-Patches
         Invoke-Checked cmake @('-S', $MgDir, '-B', $MgBuild, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+            # Debug info in every object (/Z7) and a .pdb beside each program,
+            # so crash reports name the functions. Still fully optimised; the
+            # game module is built separately and doesn't change.
+            '-DCMAKE_C_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Z7', '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Z7',
             '-DBUILD_TESTING=OFF', '-DMODERNGEKKO_ENABLE_DISC_TOOL=ON', '-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON',
             '-DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp',
             '-DMODERNGEKKO_FRONTEND_NAME=Geometry Wars: Galaxies',

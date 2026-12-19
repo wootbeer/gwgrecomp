@@ -1,0 +1,966 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e23c7f5..2f149b8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -502,6 +502,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     endif()
+     target_sources(moderngekko-run PRIVATE
+         tools/moderngekko_run.cpp
++        tools/crash_report.cpp
+         tools/disc_extract.cpp
+         tools/netplay_compatibility.cpp
+         tools/netplay_session.cpp
+@@ -551,7 +552,12 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     endif()
+     target_link_libraries(moderngekko-run PRIVATE CURL::libcurl)
+     if(WIN32)
+-        target_link_libraries(moderngekko-run PRIVATE ws2_32 iphlpapi)
++        target_link_libraries(moderngekko-run PRIVATE ws2_32 iphlpapi dbghelp)
++    endif()
++    if(MSVC)
++        # A .pdb beside the exe, so crash reports (tools/crash_report.cpp)
++        # name the functions; still a fully optimised release build.
++        target_link_options(moderngekko-run PRIVATE /DEBUG:FULL /OPT:REF /OPT:ICF)
+     endif()
+     if(ANDROID)
+         set_target_properties(moderngekko-run PROPERTIES OUTPUT_NAME main)
+diff --git a/tools/crash_report.cpp b/tools/crash_report.cpp
+new file mode 100644
+index 0000000..8a600b9
+--- /dev/null
++++ b/tools/crash_report.cpp
+@@ -0,0 +1,860 @@
++// Crash reports for the runner: see crash_report.hpp.
++// (Modelled on btgarecomp's src/main/crash_handler.cpp.)
++#include "crash_report.hpp"
++
++#include "moderngekko/cpu_state.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cinttypes>
++#include <csignal>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <exception>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#if defined(_WIN32)
++#include <windows.h>
++#include <dbghelp.h>
++#include <fcntl.h>
++#include <io.h>
++#include <share.h>
++#elif defined(__linux__) || defined(__ANDROID__)
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <sys/stat.h>
++#include <sys/uio.h>
++#include <ucontext.h>
++#include <unistd.h>
++#if !defined(__ANDROID__)
++#include <execinfo.h>
++#endif
++#endif
++
++#ifndef MODERNGEKKO_APP_VERSION
++#define MODERNGEKKO_APP_VERSION "unknown"
++#endif
++
++namespace moderngekko::frontend::crash_report
++{
++namespace
++{
++// ---- Output capture: the last lines printed, and log.txt -------------------
++
++// The last 32 KB printed, for the crash report. Written by the capture
++// thread; the crash handler reads it as it is (best effort).
++constexpr size_t kRecentSize = 32 * 1024;
++char recent[kRecentSize];
++std::atomic<size_t> recent_total{0};  // bytes ever written
++
++std::mutex log_mutex;
++FILE* log_file = nullptr;
++std::string early_output;  // printed before the user folder was known
++bool user_directory_known = false;
++
++// The user folder, as a narrow (UTF-8 on Linux) or wide (Windows) path, for
++// the crash handler (which shouldn't allocate).
++#if defined(_WIN32)
++wchar_t crash_dir[MAX_PATH] = L"";
++wchar_t user_dir[MAX_PATH] = L"";
++#else
++char crash_dir[4096] = "";
++char user_dir[4096] = "";
++#endif
++
++void Record(const char* data, size_t size)
++{
++  size_t total = recent_total.load(std::memory_order_relaxed);
++  for (size_t i = 0; i < size; i++)
++    recent[(total + i) % kRecentSize] = data[i];
++  recent_total.store(total + size, std::memory_order_release);
++  std::lock_guard lock(log_mutex);
++  if (log_file != nullptr)
++  {
++    fwrite(data, 1, size, log_file);
++    fflush(log_file);
++  }
++  else if (!user_directory_known && early_output.size() < 1024 * 1024)
++  {
++    early_output.append(data, size);
++  }
++}
++
++int original_stdout = -1;
++
++#if !defined(__ANDROID__)
++// Sends stdout and stderr through a pipe: a thread copies what comes out to
++// the console (as before), the recent buffer and log.txt.
++void StartCapture()
++{
++#if defined(_WIN32)
++  int fds[2];
++  if (_pipe(fds, 64 * 1024, _O_BINARY) != 0)
++    return;
++  // Without a console (started from the launcher) stdout has no descriptor.
++  if (_fileno(stdout) < 0)
++    freopen("NUL", "w", stdout);
++  if (_fileno(stderr) < 0)
++    freopen("NUL", "w", stderr);
++  original_stdout = _dup(_fileno(stdout));
++  fflush(stdout);
++  fflush(stderr);
++  _dup2(fds[1], _fileno(stdout));
++  _dup2(fds[1], _fileno(stderr));
++  _close(fds[1]);
++  // A pipe makes stdio buffer whole blocks; keep lines coming as printed.
++  // (MSVC's line buffering is full buffering, so none.)
++  setvbuf(stdout, nullptr, _IONBF, 0);
++  setvbuf(stderr, nullptr, _IONBF, 0);
++  const int read_fd = fds[0];
++  std::thread([read_fd] {
++    char buffer[4096];
++    int count;
++    while ((count = _read(read_fd, buffer, sizeof(buffer))) > 0)
++    {
++      if (original_stdout >= 0)
++        _write(original_stdout, buffer, count);
++      Record(buffer, (size_t)count);
++    }
++  }).detach();
++#else
++  int fds[2];
++  if (pipe(fds) != 0)
++    return;
++  original_stdout = dup(STDOUT_FILENO);
++  fflush(stdout);
++  fflush(stderr);
++  dup2(fds[1], STDOUT_FILENO);
++  dup2(fds[1], STDERR_FILENO);
++  close(fds[1]);
++  setvbuf(stdout, nullptr, _IOLBF, 0);
++  setvbuf(stderr, nullptr, _IONBF, 0);
++  const int read_fd = fds[0];
++  std::thread([read_fd] {
++    char buffer[4096];
++    ssize_t count;
++    while ((count = read(read_fd, buffer, sizeof(buffer))) > 0)
++    {
++      if (original_stdout >= 0)
++      {
++        ssize_t done = 0;
++        while (done < count)
++        {
++          ssize_t n = write(original_stdout, buffer + done, count - done);
++          if (n <= 0)
++            break;
++          done += n;
++        }
++      }
++      Record(buffer, (size_t)count);
++    }
++  }).detach();
++#endif
++}
++#endif
++
++// ---- The report -------------------------------------------------------------
++
++constexpr int kMaxFrames = 48;
++uintptr_t host_frames[kMaxFrames];
++int host_frame_count = 0;
++uintptr_t host_regs[16];
++int host_reg_count = 0;
++char thread_name[128] = "";
++
++// Whether `size` bytes at `addr` can be read without faulting.
++bool Readable(uintptr_t addr, size_t size)
++{
++  if (addr == 0)
++    return false;
++#if defined(_WIN32)
++  MEMORY_BASIC_INFORMATION info;
++  if (VirtualQuery(reinterpret_cast<const void*>(addr), &info, sizeof(info)) == 0)
++    return false;
++  const DWORD ok = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
++                   PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++  return info.State == MEM_COMMIT && (info.Protect & ok) != 0 &&
++         (info.Protect & PAGE_GUARD) == 0 &&
++         addr + size <= (uintptr_t)info.BaseAddress + info.RegionSize;
++#else
++  static char buffer[sizeof(CPUState)];
++  size = std::min(size, sizeof(buffer));
++  struct iovec local{buffer, size};
++  struct iovec remote{reinterpret_cast<void*>(addr), size};
++  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
++#endif
++}
++
++bool GuestAddress(uint32_t a)
++{
++  return (a >= 0x80000000u && a < 0x81800000u) || (a >= 0x90000000u && a < 0x94000000u);
++}
++
++// The recompiled code takes the CPU state as its argument and keeps it in a
++// register, so one usually still points at it: the one whose pc and stack
++// pointer are game addresses and whose memory pointers are set.
++const CPUState* FindGuestState()
++{
++  for (int i = 0; i < host_reg_count; i++)
++  {
++    const uintptr_t p = host_regs[i];
++    if ((p & 7) != 0 || !Readable(p, sizeof(CPUState)))
++      continue;
++    const CPUState* s = reinterpret_cast<const CPUState*>(p);
++    if (GuestAddress(s->pc) && GuestAddress(s->gpr[1]) && s->ram != nullptr &&
++        s->ram_size >= 0x01800000u && s->instruction_fallback != nullptr)
++      return s;
++  }
++  return nullptr;
++}
++
++const char* FileName(const char* path)
++{
++  const char* name = path;
++  for (const char* p = path; *p != '\0'; p++)
++    if (*p == '/' || *p == '\\')
++      name = p + 1;
++  return name;
++}
++
++#if defined(_WIN32)
++bool symbols_ready = false;
++
++void InitSymbols()
++{
++  if (symbols_ready)
++    return;
++  // Look for the .pdb beside the exe (and where the build left it).
++  SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES | SYMOPT_FAIL_CRITICAL_ERRORS);
++  symbols_ready = SymInitialize(GetCurrentProcess(), nullptr, TRUE) != FALSE;
++}
++#endif
++
++// "module+0xoffset", and the function (and line) when symbols are there.
++void DescribeHostAddress(uintptr_t addr, char* out, size_t size)
++{
++  uintptr_t base = 0;
++  const char* name = nullptr;
++#if defined(_WIN32)
++  char path[MAX_PATH] = "";
++  HMODULE module = nullptr;
++  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                         (LPCSTR)addr, &module) &&
++      GetModuleFileNameA(module, path, sizeof(path)) != 0)
++  {
++    base = (uintptr_t)module;
++    name = FileName(path);
++  }
++#else
++  Dl_info dl{};
++  if (dladdr((void*)addr, &dl) != 0 && dl.dli_fname != nullptr)
++  {
++    base = (uintptr_t)dl.dli_fbase;
++    name = FileName(dl.dli_fname);
++  }
++#endif
++  int used = name != nullptr ? snprintf(out, size, "%s+0x%" PRIxPTR, name, addr - base) :
++                               snprintf(out, size, "0x%" PRIxPTR, addr);
++  if (used < 0 || (size_t)used >= size)
++    return;
++#if defined(_WIN32)
++  if (!symbols_ready)
++    return;
++  IMAGEHLP_MODULE64 module_info{};
++  module_info.SizeOfStruct = sizeof(module_info);
++  if (!SymGetModuleInfo64(GetCurrentProcess(), addr, &module_info) ||
++      (module_info.SymType != SymPdb && module_info.SymType != SymDia))
++    return;  // exports alone would name the wrong function
++  alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 256];
++  SYMBOL_INFO* symbol = reinterpret_cast<SYMBOL_INFO*>(buffer);
++  symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
++  symbol->MaxNameLen = 255;
++  DWORD64 displacement = 0;
++  if (!SymFromAddr(GetCurrentProcess(), addr, &displacement, symbol))
++    return;
++  int n = snprintf(out + used, size - used, "  %s+0x%llx", symbol->Name,
++                   (unsigned long long)displacement);
++  if (n < 0 || (size_t)(used + n) >= size)
++    return;
++  used += n;
++  IMAGEHLP_LINE64 line{};
++  line.SizeOfStruct = sizeof(line);
++  DWORD line_displacement = 0;
++  if (SymGetLineFromAddr64(GetCurrentProcess(), addr, &line_displacement, &line))
++    snprintf(out + used, size - used, " (%s:%lu)", FileName(line.FileName), line.LineNumber);
++#else
++  if (dl.dli_sname != nullptr && dl.dli_saddr != nullptr)
++    snprintf(out + used, size - used, "  %s+0x%" PRIxPTR, dl.dli_sname,
++             addr - (uintptr_t)dl.dli_saddr);
++#endif
++}
++
++struct Fault
++{
++  const char* what;
++  uint32_t code;
++  const char* detail;  // C++ exception type and message, or the fatal message
++  uintptr_t pc;        // 0 when not a CPU exception
++  bool has_access;
++  uintptr_t access;
++  bool write;
++};
++
++void WriteRecentOutput(FILE* out)
++{
++  const size_t total = recent_total.load(std::memory_order_acquire);
++  const size_t start = total - std::min(total, kRecentSize);
++  // The last 80 lines at most, from a line start.
++  size_t from = total;
++  int lines = 0;
++  while (from > start)
++  {
++    if (recent[(from - 1) % kRecentSize] == '\n' && from != total && ++lines >= 80)
++      break;
++    from--;
++  }
++  fprintf(out, "\nLast output:\n");
++  for (size_t i = from; i < total; i++)
++    fputc(recent[i % kRecentSize], out);
++  if (total > 0 && recent[(total - 1) % kRecentSize] != '\n')
++    fputc('\n', out);
++}
++
++void Report(FILE* out, const Fault& fault)
++{
++  time_t now = time(nullptr);
++  char when[64] = "";
++  strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S UTC", gmtime(&now));
++  fprintf(out, "Geometry Wars: Galaxies Recompiled crashed.\n");
++  fprintf(out, "Version: %s\n", MODERNGEKKO_APP_VERSION);
++  fprintf(out, "Time: %s\n", when);
++  fprintf(out, "Exception: %s (code 0x%08X)\n", fault.what, fault.code);
++  if (fault.detail != nullptr && fault.detail[0] != '\0')
++    fprintf(out, "Details: %s\n", fault.detail);
++  if (fault.pc != 0)
++  {
++    char where[512];
++    DescribeHostAddress(fault.pc, where, sizeof(where));
++    fprintf(out, "Fault address: %s\n", where);
++  }
++  const CPUState* guest = FindGuestState();
++  if (fault.has_access)
++  {
++    const uintptr_t a = fault.access;
++    if (guest != nullptr && a >= (uintptr_t)guest->ram && a - (uintptr_t)guest->ram < guest->ram_size)
++      fprintf(out, "%s game address 0x%08X (main memory)\n", fault.write ? "Writing" : "Reading",
++              (uint32_t)(a - (uintptr_t)guest->ram) + 0x80000000u);
++    else if (guest != nullptr && guest->exram != nullptr && a >= (uintptr_t)guest->exram &&
++             a - (uintptr_t)guest->exram < guest->exram_size)
++      fprintf(out, "%s game address 0x%08X (MEM2)\n", fault.write ? "Writing" : "Reading",
++              (uint32_t)(a - (uintptr_t)guest->exram) + 0x90000000u);
++    else
++      fprintf(out, "%s host address 0x%" PRIxPTR "\n", fault.write ? "Writing" : "Reading", a);
++  }
++  if (thread_name[0] != '\0')
++    fprintf(out, "Thread: %s\n", thread_name);
++  if (host_frame_count > 0)
++  {
++    fprintf(out, "Host call stack (most recent first):\n");
++    for (int i = 0; i < host_frame_count; i++)
++    {
++      char where[512];
++      DescribeHostAddress(host_frames[i], where, sizeof(where));
++      fprintf(out, "  %s\n", where);
++    }
++  }
++  if (guest != nullptr)
++  {
++    fprintf(out, "Game CPU (recompiled code): pc %08X  lr %08X  ctr %08X  cr %08X  msr %08X\n",
++            guest->pc, guest->lr, guest->ctr, guest->cr, guest->msr);
++    for (int i = 0; i < 32; i++)
++      fprintf(out, "  r%-2d %08X%s", i, guest->gpr[i], (i % 4 == 3) ? "\n" : "");
++    // A few return addresses up the game's stack (its back chain).
++    fprintf(out, "Game call stack (back chain, best effort):\n  %08X\n  %08X\n", guest->pc, guest->lr);
++    uint32_t sp = guest->gpr[1];
++    for (int depth = 0; depth < 16 && sp >= 0x80000000u && sp + 8 <= 0x80000000u + guest->ram_size; depth++)
++    {
++      const uint8_t* frame = guest->ram + (sp - 0x80000000u);
++      if (!Readable((uintptr_t)frame, 8))
++        break;
++      const uint32_t next = (uint32_t)frame[0] << 24 | (uint32_t)frame[1] << 16 | (uint32_t)frame[2] << 8 | frame[3];
++      if (next <= sp || next >= 0x80000000u + guest->ram_size)
++        break;
++      const uint8_t* lr_slot = guest->ram + (next + 4 - 0x80000000u);
++      const uint32_t lr = (uint32_t)lr_slot[0] << 24 | (uint32_t)lr_slot[1] << 16 |
++                          (uint32_t)lr_slot[2] << 8 | lr_slot[3];
++      if (GuestAddress(lr))
++        fprintf(out, "  %08X\n", lr);
++      sp = next;
++    }
++  }
++  WriteRecentOutput(out);
++  fflush(out);
++}
++
++#if defined(_WIN32)
++void WriteReports(const Fault& fault, EXCEPTION_POINTERS* info)
++{
++  InitSymbols();
++  wchar_t text_path[MAX_PATH] = L"";
++  wchar_t dump_path[MAX_PATH] = L"";
++  if (crash_dir[0] != L'\0')
++  {
++    CreateDirectoryW(crash_dir, nullptr);
++    SYSTEMTIME t;
++    GetSystemTime(&t);
++    _snwprintf_s(text_path, MAX_PATH, _TRUNCATE, L"%s\\crash-%04u%02u%02u-%02u%02u%02u.txt", crash_dir,
++                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
++    _snwprintf_s(dump_path, MAX_PATH, _TRUNCATE, L"%s\\crash-%04u%02u%02u-%02u%02u%02u.dmp", crash_dir,
++                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
++  }
++  if (original_stdout >= 0)
++  {
++    // To the console too (stdout itself goes through the capture thread).
++    FILE* console = _fdopen(_dup(original_stdout), "w");
++    if (console != nullptr)
++    {
++      Report(console, fault);
++      fclose(console);
++    }
++  }
++  if (text_path[0] != L'\0')
++  {
++    if (FILE* f = _wfopen(text_path, L"w"))
++    {
++      Report(f, fault);
++      fclose(f);
++    }
++    wchar_t latest[MAX_PATH];
++    _snwprintf_s(latest, MAX_PATH, _TRUNCATE, L"%s\\crash_log.txt", user_dir);
++    CopyFileW(text_path, latest, FALSE);
++  }
++  if (dump_path[0] != L'\0' && info != nullptr)
++  {
++    HANDLE file = CreateFileW(dump_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (file != INVALID_HANDLE_VALUE)
++    {
++      MINIDUMP_EXCEPTION_INFORMATION exception{GetCurrentThreadId(), info, FALSE};
++      MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
++                        (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory |
++                                        MiniDumpWithUnloadedModules),
++                        &exception, nullptr, nullptr);
++      CloseHandle(file);
++    }
++  }
++}
++
++void ShowMessage()
++{
++  wchar_t text[MAX_PATH + 256];
++  _snwprintf_s(text, sizeof(text) / sizeof(text[0]), _TRUNCATE,
++               L"The game crashed. A report was saved to crash_log.txt in\n%s\n\n"
++               L"Please include that file (and the crash-logs folder beside it) when reporting the problem.",
++               user_dir[0] != L'\0' ? user_dir : L"the game's folder");
++  MessageBoxW(nullptr, text, L"Geometry Wars: Galaxies Recompiled", MB_OK | MB_ICONERROR | MB_TOPMOST);
++}
++
++constexpr DWORD kCppExceptionCode = 0xE06D7363;
++
++const char* ExceptionName(DWORD code)
++{
++  switch (code)
++  {
++  case EXCEPTION_ACCESS_VIOLATION: return "access violation";
++  case EXCEPTION_ILLEGAL_INSTRUCTION: return "illegal instruction";
++  case EXCEPTION_INT_DIVIDE_BY_ZERO: return "integer divide by zero";
++  case EXCEPTION_STACK_OVERFLOW: return "stack overflow";
++  case EXCEPTION_IN_PAGE_ERROR: return "in-page error";
++  case EXCEPTION_PRIV_INSTRUCTION: return "privileged instruction";
++  case EXCEPTION_DATATYPE_MISALIGNMENT: return "misaligned data";
++  case EXCEPTION_BREAKPOINT: return "breakpoint";
++  case 0xC0000409: return "stack buffer overrun / fast fail";
++  case 0xC0000374: return "heap corruption";
++  case kCppExceptionCode: return "uncaught C++ exception";
++  default: return "unhandled exception";
++  }
++}
++
++// For a C++ exception: the thrown type and, for a std::exception, its message.
++void CppExceptionDetail(const EXCEPTION_RECORD* rec, char* out, size_t size)
++{
++  out[0] = '\0';
++  if (rec->ExceptionCode != kCppExceptionCode || rec->NumberParameters < 4)
++    return;
++  __try
++  {
++    const uint8_t* object = (const uint8_t*)rec->ExceptionInformation[1];
++    const uint8_t* throw_info = (const uint8_t*)rec->ExceptionInformation[2];
++    const uint8_t* image = (const uint8_t*)rec->ExceptionInformation[3];
++    if (object == nullptr || throw_info == nullptr || image == nullptr)
++      return;
++    const uint8_t* types = image + *(const int32_t*)(throw_info + 12);
++    const int32_t count = *(const int32_t*)types;
++    const char* thrown = "unknown type";
++    const char* message = nullptr;
++    for (int32_t i = 0; i < count && i < 32; i++)
++    {
++      const uint8_t* type = image + *(const int32_t*)(types + 4 + 4 * i);
++      const char* name = (const char*)(image + *(const int32_t*)(type + 4) + 16);
++      if (i == 0)
++        thrown = name;
++      if (strcmp(name, ".?AVexception@std@@") == 0)
++        message = ((const std::exception*)(object + *(const int32_t*)(type + 8)))->what();
++    }
++    snprintf(out, size, "C++ exception %s%s%s", thrown, message != nullptr ? ": " : "",
++             message != nullptr ? message : "");
++  }
++  __except (EXCEPTION_EXECUTE_HANDLER)
++  {
++    snprintf(out, size, "C++ exception (details unreadable)");
++  }
++}
++
++void CaptureThreadName()
++{
++  // Looked up, as Dolphin's SetThreadDescription is (Windows 10 1607 on).
++  using GetDescription = HRESULT(WINAPI*)(HANDLE, PWSTR*);
++  const auto get_description = reinterpret_cast<GetDescription>(reinterpret_cast<void*>(
++      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
++  PWSTR name = nullptr;
++  if (get_description != nullptr && SUCCEEDED(get_description(GetCurrentThread(), &name)) &&
++      name != nullptr)
++  {
++    WideCharToMultiByte(CP_UTF8, 0, name, -1, thread_name, sizeof(thread_name), nullptr, nullptr);
++    LocalFree(name);
++  }
++}
++
++LONG WINAPI UnhandledFilter(EXCEPTION_POINTERS* info)
++{
++  static volatile LONG entered = 0;
++  if (InterlockedExchange(&entered, 1) != 0)
++  {
++    Sleep(INFINITE);  // another thread is writing the report
++  }
++  const EXCEPTION_RECORD* rec = info->ExceptionRecord;
++  const CONTEXT* c = info->ContextRecord;
++  const DWORD64 regs[16] = {c->Rax, c->Rcx, c->Rdx, c->Rbx, c->Rsp, c->Rbp, c->Rsi, c->Rdi,
++                            c->R8,  c->R9,  c->R10, c->R11, c->R12, c->R13, c->R14, c->R15};
++  for (int i = 0; i < 16; i++)
++    host_regs[i] = (uintptr_t)regs[i];
++  host_reg_count = 16;
++  CaptureThreadName();
++  {
++    // The call stack by the x64 unwind data (every function has it).
++    CONTEXT ctx = *c;
++    for (host_frame_count = 0; host_frame_count < kMaxFrames && ctx.Rip != 0; host_frame_count++)
++    {
++      host_frames[host_frame_count] = (uintptr_t)ctx.Rip;
++      DWORD64 image_base = 0;
++      PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
++      if (fn != nullptr)
++      {
++        PVOID handler_data = nullptr;
++        DWORD64 frame = 0;
++        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &frame, nullptr);
++      }
++      else
++      {
++        if (!Readable((uintptr_t)ctx.Rsp, sizeof(DWORD64)))
++          break;
++        ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
++        ctx.Rsp += sizeof(DWORD64);
++      }
++      if (!Readable((uintptr_t)ctx.Rsp, sizeof(DWORD64)))
++      {
++        host_frame_count++;
++        break;
++      }
++    }
++  }
++  char detail[512];
++  CppExceptionDetail(rec, detail, sizeof(detail));
++  const bool has_access = (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
++                           rec->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
++                          rec->NumberParameters >= 2;
++  Fault fault{ExceptionName(rec->ExceptionCode),
++              (uint32_t)rec->ExceptionCode,
++              detail,
++              (uintptr_t)rec->ExceptionAddress,
++              has_access,
++              has_access ? (uintptr_t)rec->ExceptionInformation[1] : 0,
++              has_access && rec->ExceptionInformation[0] == 1};
++  WriteReports(fault, info);
++  ShowMessage();
++  return EXCEPTION_CONTINUE_SEARCH;
++}
++
++void ReportWithoutException(const char* what, uint32_t code, const char* detail)
++{
++  static volatile LONG entered = 0;
++  if (InterlockedExchange(&entered, 1) != 0)
++    return;
++  CaptureThreadName();
++  CONTEXT c{};
++  RtlCaptureContext(&c);
++  host_frame_count = 0;
++  void* frames[kMaxFrames];
++  const USHORT n = RtlCaptureStackBackTrace(1, kMaxFrames, frames, nullptr);
++  for (USHORT i = 0; i < n; i++)
++    host_frames[host_frame_count++] = (uintptr_t)frames[i];
++  Fault fault{what, code, detail, 0, false, 0, false};
++  // A dump with this thread's own context.
++  EXCEPTION_RECORD record{};
++  record.ExceptionCode = code;
++  record.ExceptionAddress = (PVOID)c.Rip;
++  EXCEPTION_POINTERS pointers{&record, &c};
++  WriteReports(fault, &pointers);
++  ShowMessage();
++}
++#else  // Linux, Steam Deck, Android
++
++void WriteReports(const Fault& fault)
++{
++  if (original_stdout >= 0)
++  {
++    if (FILE* console = fdopen(dup(original_stdout), "w"))
++    {
++      Report(console, fault);
++      fclose(console);
++    }
++  }
++  else
++  {
++    Report(stderr, fault);
++  }
++  if (crash_dir[0] == '\0')
++    return;
++  mkdir(crash_dir, 0755);
++  time_t now = time(nullptr);
++  struct tm t;
++  gmtime_r(&now, &t);
++  char path[sizeof(crash_dir) + 64];
++  snprintf(path, sizeof(path), "%s/crash-%04d%02d%02d-%02d%02d%02d.txt", crash_dir, t.tm_year + 1900,
++           t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
++  if (FILE* f = fopen(path, "w"))
++  {
++    Report(f, fault);
++    fclose(f);
++  }
++  char latest[sizeof(user_dir) + 32];
++  snprintf(latest, sizeof(latest), "%s/crash_log.txt", user_dir);
++  if (FILE* f = fopen(latest, "w"))
++  {
++    Report(f, fault);
++    fclose(f);
++  }
++}
++
++void CaptureStack(uintptr_t pc)
++{
++  host_frame_count = 0;
++#if !defined(__ANDROID__)
++  // From the handler: its own frames and the signal trampoline come first,
++  // then the faulting frame (the pc) and its callers.
++  void* frames[kMaxFrames + 8];
++  const int n = backtrace(frames, kMaxFrames + 8);
++  int first = 0;
++  for (int i = 0; i < n; i++)
++  {
++    if ((uintptr_t)frames[i] == pc)
++    {
++      first = i;
++      break;
++    }
++  }
++  for (int i = first; i < n && host_frame_count < kMaxFrames; i++)
++    host_frames[host_frame_count++] = (uintptr_t)frames[i];
++#else
++  if (pc != 0)
++    host_frames[host_frame_count++] = pc;
++#endif
++}
++
++std::atomic_flag entered = ATOMIC_FLAG_INIT;
++
++void SignalHandler(int sig, siginfo_t* info, void* uctx_void)
++{
++  // One report: another thread faulting meanwhile waits here.
++  if (entered.test_and_set())
++  {
++    for (;;)
++      pause();
++  }
++  ucontext_t* uctx = static_cast<ucontext_t*>(uctx_void);
++  uintptr_t pc = 0;
++#if defined(__x86_64__)
++  pc = (uintptr_t)uctx->uc_mcontext.gregs[REG_RIP];
++  const int regs[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
++                        REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
++  for (int i = 0; i < 16; i++)
++    host_regs[i] = (uintptr_t)uctx->uc_mcontext.gregs[regs[i]];
++  host_reg_count = 16;
++#elif defined(__aarch64__)
++  pc = (uintptr_t)uctx->uc_mcontext.pc;
++  for (int i = 0; i < 8; i++)
++  {
++    host_regs[i] = (uintptr_t)uctx->uc_mcontext.regs[i];       // arguments x0..x7
++    host_regs[8 + i] = (uintptr_t)uctx->uc_mcontext.regs[19 + i];  // callee-saved x19..x26
++  }
++  host_reg_count = 16;
++#endif
++  pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
++  CaptureStack(pc);
++  const char* what = sig == SIGSEGV ? "segmentation fault" :
++                     sig == SIGBUS  ? "bus error" :
++                     sig == SIGILL  ? "illegal instruction" :
++                     sig == SIGFPE  ? "floating point exception" :
++                                      "abort";
++  const bool access = sig == SIGSEGV || sig == SIGBUS;
++  Fault fault{what, (uint32_t)sig, "", pc, access, access ? (uintptr_t)info->si_addr : 0, false};
++  WriteReports(fault);
++  signal(sig, SIG_DFL);
++  raise(sig);
++}
++
++void ReportWithoutException(const char* what, uint32_t code, const char* detail)
++{
++  if (entered.test_and_set())
++    return;
++  pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
++  CaptureStack(0);
++  Fault fault{what, code, detail, 0, false, 0, false};
++  WriteReports(fault);
++}
++#endif
++
++[[noreturn]] void OnTerminate()
++{
++  char detail[512] = "std::terminate called";
++  if (std::exception_ptr current = std::current_exception())
++  {
++    try
++    {
++      std::rethrow_exception(current);
++    }
++    catch (const std::exception& e)
++    {
++      snprintf(detail, sizeof(detail), "uncaught exception: %s", e.what());
++    }
++    catch (...)
++    {
++      snprintf(detail, sizeof(detail), "uncaught exception of an unknown type");
++    }
++  }
++  ReportWithoutException("std::terminate", 0xE0000001u, detail);
++  std::_Exit(3);
++}
++
++#if defined(_WIN32)
++void OnAbort(int)
++{
++  ReportWithoutException("abort", 0xE0000002u, "abort() was called");
++  std::_Exit(3);
++}
++
++void OnInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t)
++{
++  ReportWithoutException("invalid parameter", 0xE0000003u,
++                         "a C runtime function was given an invalid parameter");
++  std::_Exit(3);
++}
++#endif
++}  // namespace
++
++void Install()
++{
++#if !defined(__ANDROID__)
++  StartCapture();
++#endif
++  std::set_terminate(OnTerminate);
++#if defined(_WIN32)
++  SetUnhandledExceptionFilter(UnhandledFilter);
++  signal(SIGABRT, OnAbort);
++  _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
++  _set_invalid_parameter_handler(OnInvalidParameter);
++  // Room for the handler on a stack overflow.
++  ULONG guarantee = 64 * 1024;
++  SetThreadStackGuarantee(&guarantee);
++#else
++  // Dolphin installs its own SIGSEGV handler later (for fast memory); on a
++  // fault it doesn't handle it puts this one back and the fault repeats.
++  static std::vector<char> alt_stack(64 * 1024);
++  stack_t ss{};
++  ss.ss_sp = alt_stack.data();
++  ss.ss_size = alt_stack.size();
++  sigaltstack(&ss, nullptr);
++  struct sigaction sa{};
++  sa.sa_sigaction = SignalHandler;
++  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
++  sigemptyset(&sa.sa_mask);
++  for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT})
++    sigaction(sig, &sa, nullptr);
++#endif
++}
++
++void SetUserDirectory(const std::filesystem::path& user_directory)
++{
++  std::error_code error;
++  std::filesystem::create_directories(user_directory, error);
++  const std::filesystem::path crashes = user_directory / "crash-logs";
++#if defined(_WIN32)
++  wcsncpy_s(user_dir, user_directory.wstring().c_str(), _TRUNCATE);
++  wcsncpy_s(crash_dir, crashes.wstring().c_str(), _TRUNCATE);
++#else
++  snprintf(user_dir, sizeof(user_dir), "%s", user_directory.string().c_str());
++  snprintf(crash_dir, sizeof(crash_dir), "%s", crashes.string().c_str());
++#endif
++  // Keep the newest 10 reports (dumps can be some MB each).
++  {
++    std::vector<std::filesystem::path> files;
++    for (const auto& entry : std::filesystem::directory_iterator(crashes, error))
++      if (entry.is_regular_file(error))
++        files.push_back(entry.path());
++    std::sort(files.begin(), files.end());  // names hold the date
++    std::vector<std::filesystem::path> stems;
++    for (const auto& f : files)
++      if (stems.empty() || stems.back() != f.stem())
++        stems.push_back(f.stem());
++    for (size_t i = 0; i + 10 < stems.size(); i++)
++      for (const auto& f : files)
++        if (f.stem() == stems[i])
++          std::filesystem::remove(f, error);
++  }
++  const std::filesystem::path log = user_directory / "log.txt";
++  std::filesystem::rename(log, user_directory / "log-previous.txt", error);
++  std::lock_guard lock(log_mutex);
++  if (log_file != nullptr)
++    return;
++#if defined(_WIN32)
++  log_file = _wfsopen(log.wstring().c_str(), L"w", _SH_DENYWR);
++#else
++  log_file = fopen(log.string().c_str(), "w");
++#endif
++  user_directory_known = true;
++  if (log_file != nullptr)
++  {
++    fwrite(early_output.data(), 1, early_output.size(), log_file);
++    fflush(log_file);
++  }
++  early_output.clear();
++  early_output.shrink_to_fit();
++}
++
++void ReportFatalError(const char* message)
++{
++  fflush(stdout);
++  fflush(stderr);
++  // Let the capture thread take what was just printed.
++  std::this_thread::sleep_for(std::chrono::milliseconds(100));
++  ReportWithoutException("fatal error", 0xE0000000u, message);
++}
++}  // namespace moderngekko::frontend::crash_report
+diff --git a/tools/crash_report.hpp b/tools/crash_report.hpp
+new file mode 100644
+index 0000000..7b1814f
+--- /dev/null
++++ b/tools/crash_report.hpp
+@@ -0,0 +1,33 @@
++// Crash reports for the runner, written to files in the user folder.
++//
++// When the game crashes (a CPU exception, an uncaught C++ exception, abort),
++// it writes crash-logs/crash-<date>-<time>.txt in the user folder, and on
++// Windows a minidump (.dmp) beside it, then copies the text to
++// crash_log.txt there (the latest one). The text holds the build's version,
++// the exception and its offset in the exe (as Windows' Event Viewer reports
++// it), the faulting thread's name and host call stack as module+offset (and
++// function names when the exe's .pdb is beside it), the game's PowerPC
++// state (pc, lr, registers) when a host register still points at the
++// recompiled CPU state, the guest address of a faulting memory access, and
++// the last lines the game printed.
++//
++// Everything the runner prints also goes to log.txt in the user folder (the
++// previous run's to log-previous.txt), so a crash after hours unattended
++// still leaves its log behind.
++#pragma once
++
++#include <filesystem>
++
++namespace moderngekko::frontend::crash_report
++{
++// Installs the handlers and starts copying the output. Call first in main.
++void Install();
++
++// Where the crash reports and log.txt go, once the user folder is known.
++// Output printed before this is kept and written to log.txt then.
++void SetUserDirectory(const std::filesystem::path& user_directory);
++
++// Reports a fatal error that isn't a CPU exception (an exception caught in
++// main): writes a crash report holding the message.
++void ReportFatalError(const char* message);
++}  // namespace moderngekko::frontend::crash_report
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 6857873..c860495 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -1,4 +1,5 @@
+ #include "cache_affinity.hpp"
++#include "crash_report.hpp"
+ #include "frontend_config.hpp"
+ #include "disc_extract.hpp"
+ #ifdef __ANDROID__
+@@ -479,6 +480,7 @@ int RunMain(int argc, char **argv) {
+   if (!user_directory_given)
+     config.user_directory =
+         ChooseUserDirectory(executable_directory, force_portable);
++  moderngekko::frontend::crash_report::SetUserDirectory(config.user_directory);
+   if (config.game_root.empty())
+     config.game_root =
+         ReadDefaultGame(config.user_directory, executable_directory);
+@@ -963,13 +965,16 @@ int main(int argc, char **argv) {
+ #ifdef __ANDROID__
+   RedirectOutputToLogcat();
+ #endif
++  moderngekko::frontend::crash_report::Install();
+   try {
+     PinProcessToLargestCache(argc, argv);
+     return RunMain(argc, argv);
+   } catch (const std::exception &error) {
+     std::cerr << "fatal error: " << error.what() << '\n';
++    moderngekko::frontend::crash_report::ReportFatalError(error.what());
+   } catch (...) {
+     std::cerr << "fatal error: unknown exception\n";
++    moderngekko::frontend::crash_report::ReportFatalError("unknown exception");
+   }
+   return 1;
+ }
