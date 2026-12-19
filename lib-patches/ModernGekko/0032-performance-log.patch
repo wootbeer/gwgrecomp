@@ -1,0 +1,70 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 671c70b..a73b901 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -56,6 +56,8 @@
+ #include "picture_shader.hpp"
+ #include "VideoCommon/FrameGeneration.h"
+ #include "VideoCommon/VideoEvents.h"
++#include "VideoCommon/Statistics.h"
++#include "VideoCommon/VideoBackendBase.h"
+ #include "VideoCommon/VideoConfig.h"
+ #include "automation_protocol.hpp"
+ #include "dolphin_runtime_internal.hpp"
+@@ -1743,7 +1745,56 @@ RuntimeRunResult Runtime::Run() {
+       }
+     });
+   }
++  // Every 10 s of play, the speed and what the graphics did, on the console:
++  // the slow spots of one test run, told from the log alone.
++  std::jthread perf_thread([](std::stop_token stop_token) {
++    bool told = false;
++    double sum = 0, slowest = 1e9;
++    int seconds = 0, shaders_before = -1;
++    while (!stop_token.stop_requested()) {
++      for (int i = 0; i < 10 && !stop_token.stop_requested(); ++i)
++        std::this_thread::sleep_for(std::chrono::milliseconds(100));
++      auto &system = Core::System::GetInstance();
++      if (Core::GetState(system) != Core::State::Running)
++        continue;
++      if (!told && g_video_backend) {
++        told = true;
++        std::string adapter = g_backend_info.AdapterName;
++        if (adapter.empty() && g_ActiveConfig.iAdapter >= 0 &&
++            g_ActiveConfig.iAdapter < static_cast<int>(g_backend_info.Adapters.size()))
++          adapter = g_backend_info.Adapters[g_ActiveConfig.iAdapter];
++        std::cout << fmt::format(
++                         "graphics: {} on {}, internal resolution {}x, {}",
++                         g_video_backend->GetDisplayName(),
++                         adapter.empty() ? "the default GPU" : adapter,
++                         Config::Get(Config::GFX_EFB_SCALE),
++                         system.IsDualCoreMode() ? "dual core (GPU on its own thread)"
++                                                 : "single core")
++                  << std::endl;
++      }
++      const auto &perf = system.GetPerfMetrics();
++      const double speed = perf.GetSpeed() * 100.0;
++      sum += speed;
++      slowest = std::min(slowest, speed);
++      if (++seconds < 10)
++        continue;
++      const int shaders =
++          g_stats.num_pixel_shaders_created + g_stats.num_vertex_shaders_created;
++      std::cout << fmt::format("performance: last 10 s {:.0f}% speed (slowest second {:.0f}%), "
++                               "{:.0f} FPS, {} new shaders",
++                               sum / seconds, slowest, perf.GetFPS(),
++                               shaders_before < 0 ? 0 : std::max(shaders - shaders_before, 0))
++                << std::endl;
++      shaders_before = shaders;
++      sum = 0;
++      slowest = 1e9;
++      seconds = 0;
++    }
++  });
+   m_impl->platform->MainLoop();
++  perf_thread.request_stop();
++  if (perf_thread.joinable())
++    perf_thread.join();
+   title_thread.request_stop();
+   if (title_thread.joinable())
+     title_thread.join();
