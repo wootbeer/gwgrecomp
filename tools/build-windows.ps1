@@ -204,6 +204,21 @@ switch ($Step) {
     'recompile' {
         Test-Game
         Invoke-Checked $PortBin @('build', $GameDir, '--backend', $Backend, '--toolchain', 'msvc', '--output', $Modules)
+        # Files cl.exe failed on and how each was built in the end
+        # (module-template/msvc_retry.py); /Od blocks run several times slower.
+        $active = "$Modules/$GameId/active-module.txt"
+        if (Test-Path $active) {
+            $retries = Join-Path (Split-Path (Get-Content $active -TotalCount 1)) 'module-build/msvc-retries.txt'
+            if (Test-Path $retries) {
+                Write-Host 'The compiler failed on some files and they were built again:'
+                Get-Content $retries | Where-Object { $_ -match ': built with' } | ForEach-Object { Write-Host "  $_" }
+                if (Select-String -Path $retries -Pattern 'built with /O' -Quiet) {
+                    Write-Warning 'Some game code was built with less optimisation and may run slower. Running recompile again after deleting that module folder may build it fully.'
+                }
+            } else {
+                Write-Host 'Every file of the module was built with full optimisation.'
+            }
+        }
     }
     'run' {
         Test-Game

@@ -1,0 +1,16 @@
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index 9e00b8d..c88a151 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -678,7 +678,10 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+       (options.state_in_memory ? std::string("|state_in_memory=1") : std::string()) +
+       "|patches=" + patches.fingerprint + "|dolrecomp_binary=" +
+       *dolrecomp_hash + "|" + moderngekko::pgo::PgoCacheIdentity(options.pgo) +
+-      DolRecompCodegenIdentity();
++      DolRecompCodegenIdentity() +
++      // MSVC: modules built before msvc_retry.py retried at full optimisation
++      // first may hold blocks of game code built with none (/Od).
++      (flags.rfind("compile:/O", 0) == 0 ? std::string("|msvc_retry=2") : std::string());
+   std::ostringstream key_tail;
+   key_tail << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity);
+   const std::string cache_key = game.dol_sha256 + "-" + key_tail.str();

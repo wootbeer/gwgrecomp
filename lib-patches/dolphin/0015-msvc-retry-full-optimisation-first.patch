@@ -1,0 +1,114 @@
+diff --git a/module-template/msvc_retry.py b/module-template/msvc_retry.py
+index 2ca06c4..2b2fef9 100644
+--- a/module-template/msvc_retry.py
++++ b/module-template/msvc_retry.py
+@@ -4,20 +4,33 @@
+ # cl.exe sometimes crashes (C1001 internal compiler error, or the process
+ # dies outright) or runs out of memory (C1060, C1002) on the generated code's
+ # huge functions at /O2 with /d2OptimizeHugeFunctions, and which files it
+-# trips on varies from run to run. The generated code itself builds with
+-# every compiler, so when a file fails this retries it with lighter
+-# optimisation, /O1 and then /Od: a compiler problem costs a little speed in
+-# that block of game code instead of stopping the build.
++# trips on varies from run to run (often memory: several of these compiles
++# run at once). So a file that fails is first built again at full
++# optimisation with no other retry running, then without the huge-function
++# optimisation, and only then with lighter optimisation (/O1, /Od as a last
++# resort: that block of game code then runs several times slower).
++# Every retry is written to msvc-retries.txt in the build folder, and the
++# Windows build script prints it, so a slow module can be told apart.
+ #
+ # Usage (set by CMakeLists.txt as the C compiler launcher):
+ #   msvc_retry.py <compiler> <arguments...>
++import os
+ import subprocess
+ import sys
++import time
+ 
+-FALLBACKS = (["/O1"], ["/Od"])
++# (what to change, how the log names it)
++FALLBACKS = (
++    ([], [], "full optimisation"),
++    (["/d2OptimizeHugeFunctions"], [], "full optimisation without /d2OptimizeHugeFunctions"),
++    ([], ["/O1"], "/O1 (lighter optimisation)"),
++    ([], ["/Od"], "/Od (NO optimisation: this game code runs several times slower)"),
++)
+ # Failures that lighter optimisation can't help: files the compiler can't
+ # open or write (C1083, e.g. an .obj still held by another cl.exe).
+ NO_RETRY = (b"C1083",)
++LOG = "msvc-retries.txt"
++LOCK = "msvc-retry.lock"
+ 
+ 
+ def first_error(output):
+@@ -32,22 +45,61 @@ def run(command):
+     return result.returncode, result.stdout
+ 
+ 
++class RetryLock:
++    """One retry at a time across this build's compiles (Windows only)."""
++
++    def __enter__(self):
++        self.file = None
++        try:
++            import msvcrt
++        except ImportError:
++            return self
++        self.file = open(LOCK, "a+b")
++        while True:
++            try:
++                self.file.seek(0)
++                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
++                return self
++            except OSError:
++                time.sleep(1)
++
++    def __exit__(self, *exc):
++        if self.file is not None:
++            import msvcrt
++            self.file.seek(0)
++            msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
++            self.file.close()
++
++
++def note(source, text):
++    sys.stderr.write("msvc_retry.py: %s: %s\n" % (source, text))
++    sys.stderr.flush()
++    with open(LOG, "a", encoding="utf-8") as log:
++        log.write("%s: %s\n" % (source, text))
++
++
+ def main():
+     command = sys.argv[1:]
+     if not command:
+         sys.stderr.write("msvc_retry.py: no compiler command\n")
+         return 2
+     code, output = run(command)
+-    for extra in FALLBACKS:
+-        if code == 0 or any(error in output for error in NO_RETRY):
+-            break
++    if code != 0 and not any(error in output for error in NO_RETRY):
+         source = next((a for a in reversed(command) if a.lower().endswith(".c")), "?")
+-        sys.stderr.write("msvc_retry.py: %s failed (exit %d: %s); retrying with %s\n"
+-                         % (source.replace("\\", "/").rsplit("/", 1)[-1], code,
+-                            first_error(output), " ".join(extra)))
+-        sys.stderr.flush()
+-        # Later options win in cl.exe (warning D9025 notes the override).
+-        code, output = run(command + extra)
++        source = source.replace("\\", "/").rsplit("/", 1)[-1]
++        error = first_error(output)
++        with RetryLock():
++            for remove, extra, name in FALLBACKS:
++                note(source, "failed (exit %d: %s); building with %s" % (code, error, name))
++                attempt = [a for a in command if a not in remove] + extra
++                # Later options win in cl.exe (warning D9025 notes the override).
++                code, output = run(attempt)
++                if code == 0:
++                    note(source, "built with " + name)
++                    break
++                if any(e in output for e in NO_RETRY):
++                    break
++                error = first_error(output)
+     # Ninja reads /showIncludes lines from this output, so pass it on unchanged.
+     sys.stdout.buffer.write(output)
+     sys.stdout.flush()
