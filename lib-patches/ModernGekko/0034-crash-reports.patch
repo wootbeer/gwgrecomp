@@ -26,10 +26,10 @@ index e23c7f5..2f149b8 100644
          set_target_properties(moderngekko-run PROPERTIES OUTPUT_NAME main)
 diff --git a/tools/crash_report.cpp b/tools/crash_report.cpp
 new file mode 100644
-index 0000000..8a600b9
+index 0000000..2045105
 --- /dev/null
 +++ b/tools/crash_report.cpp
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,868 @@
 +// Crash reports for the runner: see crash_report.hpp.
 +// (Modelled on btgarecomp's src/main/crash_handler.cpp.)
 +#include "crash_report.hpp"
@@ -264,8 +264,16 @@ index 0000000..8a600b9
 +  if (symbols_ready)
 +    return;
 +  // Look for the .pdb beside the exe (and where the build left it).
-+  SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES | SYMOPT_FAIL_CRITICAL_ERRORS);
-+  symbols_ready = SymInitialize(GetCurrentProcess(), nullptr, TRUE) != FALSE;
++  // Not deferred: a module whose symbols weren't loaded yet reads as having
++  // none (SymDeferred), and the report would show no names.
++  SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_FAIL_CRITICAL_ERRORS);
++  char exe_dir[MAX_PATH] = "";
++  if (GetModuleFileNameA(nullptr, exe_dir, sizeof(exe_dir)) != 0)
++  {
++    if (char* slash = strrchr(exe_dir, '\\'))
++      *slash = '\0';
++  }
++  symbols_ready = SymInitialize(GetCurrentProcess(), exe_dir[0] != '\0' ? exe_dir : nullptr, TRUE) != FALSE;
 +}
 +#endif
 +
