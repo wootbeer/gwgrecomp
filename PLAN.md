@@ -615,3 +615,34 @@ log: every thread's CPU use over the window (driver threads included), each
 sampled thread's time by module and by function (names from the .pdb), and the
 game addresses where the CPU thread spent its time. Windows only; a no-op
 elsewhere.
+
+### What the profiler found (2026-12-20)
+
+The slow part is the animation after picking a drone (lines sweeping with
+the camera), not Drone Select itself. It reproduces on Linux with
+`--graphics Null`: about a third of full speed for a few seconds. Dolphin's
+own JIT (`MODERNGEKKO_STATICRECOMP=0`) runs the same seconds at full speed. The
+game's CPU is nearly fully busy there, and the line drawing calls tiny game
+functions per vertex (the GX FIFO writers at 80052dc0/80052dd0, the game's
+`floor` at 800d3420), each in another chunk: 13 million dispatches a second
+against 2.4 million elsewhere. The CPU thread's time: the exact float
+helpers about a third, the game code itself a third, the graphics FIFO 12%,
+the dispatcher 10%, mod-hook checks 4%.
+
+Fixed so far:
+- Mod-hook checks run only when there are mods (dolphin_runtime, MG 0039).
+- `CPUManager::m_state`, read on every dispatch, sat on the cache line the
+  GPU thread writes the command processor registers to (System lays them out
+  next to each other): its own line now (dolphin 0020).
+- Windows: the module was built `/fp:strict`, and MSVC's C library made
+  `isnan`/`isinf`/`signbit`/`fma` calls into ucrtbase (11% of the profile).
+  Now `/fp:precise` (the same assumptions as the Linux clang build) and
+  `GXRuntime/include/core/host_math.h`: bit tests and the FMA3 instruction,
+  checked exact against the C library over 20 million inputs. `ldexp` in the
+  quantised loads and stores is an exact power-of-two multiply everywhere.
+  `|gxruntime=2` in the module identity rebuilds old modules.
+
+Still slower than the JIT here: cross-chunk calls return through the
+dispatcher (each a huge chunk function's entry and exit), and every float
+instruction is a call into the runtime. Both are DolRecomp code generation
+changes: direct calls between chunks, and the common float cases inline.

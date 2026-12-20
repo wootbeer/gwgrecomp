@@ -1,0 +1,216 @@
+diff --git a/GXRuntime/include/core/host_math.h b/GXRuntime/include/core/host_math.h
+new file mode 100644
+index 0000000..21b72c3
+--- /dev/null
++++ b/GXRuntime/include/core/host_math.h
+@@ -0,0 +1,108 @@
++#ifndef GXRUNTIME_HOST_MATH_H
++#define GXRUNTIME_HOST_MATH_H
++
++/* Fast, exact replacements for the C library's floating-point tests and
++ * fused multiply-add, for the runtime's floating-point code.
++ *
++ * MSVC's C library makes isnan(), isinf() and signbit() calls into
++ * ucrtbase.dll (in C, unlike C++, they are not inlined), and fma() a call
++ * too. The emulated floating-point instructions use them on every operation,
++ * so in float-heavy scenes they took a good share of the game's thread. Here
++ * they are a few bit tests, and fma() the processor's own instruction where
++ * it has one (FMA3), which rounds exactly as fma() does.
++ *
++ * Clang and GCC already inline all of these; they keep the library's. Define
++ * GXRUNTIME_HOST_MATH to use these anyway (to test them). Include after
++ * <math.h>. */
++
++#include <math.h>
++#include <string.h>
++
++#if defined(_MSC_VER) && !defined(__clang__) && !defined(__cplusplus) && !defined(GXRUNTIME_HOST_MATH)
++#define GXRUNTIME_HOST_MATH 1
++#endif
++
++#if defined(GXRUNTIME_HOST_MATH)
++
++#if defined(_MSC_VER)
++#include <intrin.h>
++#define GX_HOST_INLINE static __forceinline
++#else
++#include <cpuid.h>
++#define GX_HOST_INLINE static inline __attribute__((always_inline))
++#endif
++#if defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>
++#define GX_HOST_X64 1
++#endif
++
++GX_HOST_INLINE unsigned long long gx_host_bits(double value) {
++    unsigned long long bits;
++    memcpy(&bits, &value, sizeof(bits));
++    return bits;
++}
++
++/* A float argument widens to double exactly (a NaN stays a NaN, an infinity
++ * an infinity, and the sign is kept), so one double version serves both. */
++GX_HOST_INLINE int gx_host_isnan(double value) {
++    return (gx_host_bits(value) & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0000000000000ull;
++}
++GX_HOST_INLINE int gx_host_isinf(double value) {
++    return (gx_host_bits(value) & 0x7FFFFFFFFFFFFFFFull) == 0x7FF0000000000000ull;
++}
++GX_HOST_INLINE int gx_host_signbit(double value) {
++    return (int)(gx_host_bits(value) >> 63);
++}
++
++#if defined(GX_HOST_X64)
++/* 1: the processor and the OS support FMA3 (and the AVX state it needs). */
++static int gx_host_fma3 = -1;
++
++static int gx_host_detect_fma3(void) {
++    int has = 0;
++#if defined(_MSC_VER)
++    int info[4];
++    __cpuid(info, 1);
++    const unsigned ecx = (unsigned)info[2];
++    if ((ecx & (1u << 12)) && (ecx & (1u << 27)) && (ecx & (1u << 28)))
++        has = (_xgetbv(0) & 6u) == 6u;
++#else
++    unsigned eax, ebx, ecx, edx;
++    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & (1u << 12)) && (ecx & (1u << 27)) &&
++        (ecx & (1u << 28))) {
++        unsigned lo, hi;
++        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
++        has = (lo & 6u) == 6u;
++    }
++#endif
++    gx_host_fma3 = has;
++    return has;
++}
++
++#if !defined(_MSC_VER)
++__attribute__((target("fma")))
++#endif
++static double gx_host_fma_hw(double a, double b, double c) {
++    return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)));
++}
++#endif
++
++GX_HOST_INLINE double gx_host_fma(double a, double b, double c) {
++#if defined(GX_HOST_X64)
++    if (gx_host_fma3 > 0 || (gx_host_fma3 < 0 && gx_host_detect_fma3()))
++        return gx_host_fma_hw(a, b, c);
++#endif
++    return fma(a, b, c);
++}
++
++#undef isnan
++#undef isinf
++#undef signbit
++#define isnan(x) gx_host_isnan((double)(x))
++#define isinf(x) gx_host_isinf((double)(x))
++#define signbit(x) gx_host_signbit((double)(x))
++#define fma(a, b, c) gx_host_fma((a), (b), (c))
++
++#endif /* GXRUNTIME_HOST_MATH */
++
++#endif /* GXRUNTIME_HOST_MATH_H */
+diff --git a/GXRuntime/src/core/cpu.c b/GXRuntime/src/core/cpu.c
+index 345b960..368ad82 100644
+--- a/GXRuntime/src/core/cpu.c
++++ b/GXRuntime/src/core/cpu.c
+@@ -4,6 +4,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <math.h>
++#include "core/host_math.h"
+ #if defined(__x86_64__) || defined(_M_X64)
+ #include <immintrin.h>
+ #endif
+@@ -191,10 +192,24 @@ static u32 psq_type_size(u8 type) {
+  *  - Quantization: round the lane to f32 first, multiply by the f32
+  *    power-of-two scale, clamp in f32, truncate. NaN quantizes to 0
+  *    (matching SType(NaN-after-clamp) in release Dolphin on arm64). */
++/* 2^exponent for the scales a GQR holds (-32..31): exact, so value * it is
++ * exactly ldexp(value, exponent) for these small integers, without the
++ * library call. */
++static inline f64 psq_pow2(s32 exponent) {
++    return f64_value((u64)(1023 + exponent) << 52);
++}
++
++static inline f32 psq_pow2f(s32 exponent) {
++    u32 bits = (u32)(127 + exponent) << 23;
++    f32 value;
++    memcpy(&value, &bits, sizeof(value));
++    return value;
++}
++
+ static f64 psq_dequant(f64 value, s32 scale) {
+     if (scale == 0)
+         return (f64)(f32)value;
+-    return (f64)(f32)ldexp(value, -scale);
++    return (f64)(f32)(value * psq_pow2(-scale));
+ }
+ 
+ static f64 psq_load_value(CPUState* cpu, u32 ea, u8 type, s32 scale) {
+@@ -215,7 +230,7 @@ static f64 psq_load_value(CPUState* cpu, u32 ea, u8 type, s32 scale) {
+ }
+ 
+ static s64 psq_quantize_int(f64 value, s64 min_value, s64 max_value, s32 scale) {
+-    f32 conv = (f32)value * ldexpf(1.0f, scale);
++    f32 conv = (f32)value * psq_pow2f(scale);
+     if (isnan(conv))
+         return 0;
+     if (conv <= (f32)min_value)
+diff --git a/GXRuntime/src/core/cpu_interpreter_private.h b/GXRuntime/src/core/cpu_interpreter_private.h
+index 09afe03..53ae8e7 100644
+--- a/GXRuntime/src/core/cpu_interpreter_private.h
++++ b/GXRuntime/src/core/cpu_interpreter_private.h
+@@ -3,6 +3,7 @@
+ 
+ #include "core/cpu.h"
+ #include <math.h>
++#include "core/host_math.h"
+ 
+ #if defined(__x86_64__) || defined(_M_X64)
+ #include <immintrin.h>
+diff --git a/Source/Core/Core/HW/CPU.h b/Source/Core/Core/HW/CPU.h
+index 1cd5905..7d1fc82 100644
+--- a/Source/Core/Core/HW/CPU.h
++++ b/Source/Core/Core/HW/CPU.h
+@@ -113,7 +113,12 @@ private:
+   // CPU Thread execution state.
+   // Requires m_state_change_lock to modify the value.
+   // Read access is unsynchronized.
+-  State m_state = State::PowerDown;
++  // On a cache line of its own: the CPU thread reads it on every dispatch, and
++  // the GPU thread keeps writing the command processor's registers, which sit
++  // right before this object in System (sharing a line made each read a
++  // cache miss, and the CPU thread up to a third slower in draw-heavy scenes).
++  alignas(64) State m_state = State::PowerDown;
++  char m_state_padding[64 - sizeof(State)] = {};
+ 
+   // Synchronizes SetStepping and PauseAndLock so only one instance can be
+   // active at a time. Simplifies code by eliminating several edge cases where
+diff --git a/module-template/CMakeLists.txt b/module-template/CMakeLists.txt
+index 55cb594..776235b 100644
+--- a/module-template/CMakeLists.txt
++++ b/module-template/CMakeLists.txt
+@@ -161,13 +161,18 @@ endif()
+ 
+ if(MSVC)
+   if(RECOMPCORE_MODULE_OPT_LEVEL STREQUAL "0")
+-    target_compile_options(${MODULE_NAME} PRIVATE /Od /fp:strict)
++    target_compile_options(${MODULE_NAME} PRIVATE /Od /fp:precise)
+   else()
+     # The generated code puts each 0x8000-byte block of game code in one
+     # function (about 40,000 lines). MSVC leaves a function above its size
+     # limit unoptimised (warning C4883, easy to miss); this lifts the limit.
+     # The module takes longer to build for it.
+-    target_compile_options(${MODULE_NAME} PRIVATE /O2 /fp:strict /d2OptimizeHugeFunctions)
++    # /fp:precise, not /fp:strict: nothing here changes the host's rounding
++    # mode or reads its exception flags, and neither form contracts a * b + c
++    # into one operation (/fp:contract does), so the results are the same;
++    # strict made every float operation slower, and the game's float-heavy
++    # scenes ran below full speed.
++    target_compile_options(${MODULE_NAME} PRIVATE /O2 /fp:precise /d2OptimizeHugeFunctions)
+     # Some cl.exe versions crash on a few of these functions; msvc_retry.py
+     # rebuilds just those files with lighter optimisation.
+     set_property(TARGET ${MODULE_NAME} PROPERTY C_COMPILER_LAUNCHER
