@@ -1,0 +1,504 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 36fec0c..f008bae 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -352,7 +352,10 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     target_link_libraries(moderngekko PRIVATE core uicommon imgui)
+     # Online leaderboards (leaderboard.cpp): Dolphin's curl, or the system's.
+     target_sources(moderngekko PRIVATE src/runtime/leaderboard.cpp src/runtime/lockstep.cpp
+-        src/runtime/ingame_menu.cpp)
++        src/runtime/ingame_menu.cpp src/runtime/profiler.cpp)
++    if(WIN32)
++        target_link_libraries(moderngekko PRIVATE dbghelp winmm)
++    endif()
+     if(NOT TARGET CURL::libcurl)
+         find_package(CURL REQUIRED)
+     endif()
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 488851c..4caf00d 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -64,6 +64,7 @@
+ #include "dolphin_runtime_internal.hpp"
+ #include "moderngekko/cpu_state.h"
+ #include "moderngekko/mod_loader.hpp"
++#include "profiler.hpp"
+ #include "moderngekko/module_loader.hpp"
+ 
+ #include <algorithm>
+@@ -1752,6 +1753,10 @@ RuntimeRunResult Runtime::Run() {
+     bool told = false;
+     double sum = 0, slowest = 1e9;
+     int seconds = 0, shaders_before = -1;
++    // Slow stretches get profiled (Windows): a few per session, spaced out,
++    // never the boot's.
++    int windows = 0, profiles = 0;
++    auto last_profile = std::chrono::steady_clock::now() - std::chrono::minutes(5);
+     while (!stop_token.stop_requested()) {
+       for (int i = 0; i < 10 && !stop_token.stop_requested(); ++i)
+         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+@@ -1796,9 +1801,21 @@ RuntimeRunResult Runtime::Run() {
+                                  disc.wait_us / 1000)
+                   << std::endl;
+       shaders_before = shaders;
++      const double average = sum / seconds;
+       sum = 0;
+       slowest = 1e9;
+       seconds = 0;
++      if (++windows > 1 && average < 90 && profiles < 6 && runtime::profiler::Available() &&
++          std::chrono::steady_clock::now() - last_profile > std::chrono::seconds(30)) {
++        profiles++;
++        std::cout << fmt::format("profile: the game ran at {:.0f}% speed; sampling where the "
++                                 "time goes for 3 s",
++                                 average)
++                  << std::endl;
++        const std::string report = runtime::profiler::Run(3000);
++        std::cout << report << std::flush;
++        last_profile = std::chrono::steady_clock::now();
++      }
+     }
+   });
+   // Closing: silent at once while the game shuts down (the window hides too,
+diff --git a/src/runtime/profiler.cpp b/src/runtime/profiler.cpp
+new file mode 100644
+index 0000000..00c467c
+--- /dev/null
++++ b/src/runtime/profiler.cpp
+@@ -0,0 +1,416 @@
++#include "profiler.hpp"
++
++#if defined(_WIN32)
++
++#include <windows.h>
++// clang-format off
++#include <dbghelp.h>
++#include <timeapi.h>
++#include <tlhelp32.h>
++// clang-format on
++
++#include <fmt/format.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "moderngekko/cpu_state.h"
++
++namespace moderngekko::runtime::profiler
++{
++namespace
++{
++struct Sample
++{
++  uintptr_t rip = 0;
++  uint32_t pc = 0, lr = 0;  // the game's, for the CPU thread (0: none found)
++};
++
++struct Watched
++{
++  std::string name;
++  DWORD id = 0;
++  HANDLE handle = nullptr;
++  const CPUState* guest = nullptr;  // once found, it stays put
++  std::vector<Sample> samples;
++};
++
++struct ThreadTime
++{
++  DWORD id;
++  std::string name;
++  uintptr_t start = 0;
++  ULONGLONG before = 0;
++};
++
++using GetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
++using NtQueryInformationThreadFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
++
++std::string ThreadName(HANDLE thread)
++{
++  static const auto get = reinterpret_cast<GetThreadDescriptionFn>(
++      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
++  if (get == nullptr)
++    return {};
++  PWSTR wide = nullptr;
++  std::string name;
++  if (SUCCEEDED(get(thread, &wide)) && wide != nullptr)
++  {
++    const int size = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
++    if (size > 1)
++    {
++      name.resize(size - 1);
++      WideCharToMultiByte(CP_UTF8, 0, wide, -1, name.data(), size, nullptr, nullptr);
++    }
++    LocalFree(wide);
++  }
++  return name;
++}
++
++uintptr_t StartAddress(HANDLE thread)
++{
++  static const auto query = reinterpret_cast<NtQueryInformationThreadFn>(
++      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
++  uintptr_t start = 0;
++  if (query != nullptr)
++    query(thread, 9 /* ThreadQuerySetWin32StartAddress */, &start, sizeof(start), nullptr);
++  return start;
++}
++
++ULONGLONG CpuTime(HANDLE thread)
++{
++  FILETIME created, exited, kernel, user;
++  if (!GetThreadTimes(thread, &created, &exited, &kernel, &user))
++    return 0;
++  const auto value = [](FILETIME t) {
++    return (static_cast<ULONGLONG>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
++  };
++  return value(kernel) + value(user);
++}
++
++bool Readable(uintptr_t addr, size_t size)
++{
++  if (addr == 0 || (addr & 7) != 0)
++    return false;
++  MEMORY_BASIC_INFORMATION info;
++  if (VirtualQuery(reinterpret_cast<const void*>(addr), &info, sizeof(info)) == 0)
++    return false;
++  const DWORD ok = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
++                   PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++  return info.State == MEM_COMMIT && (info.Protect & ok) != 0 &&
++         (info.Protect & PAGE_GUARD) == 0 &&
++         addr + size <= reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
++}
++
++bool GuestAddress(uint32_t a)
++{
++  return (a >= 0x80000000u && a < 0x81800000u) || (a >= 0x90000000u && a < 0x94000000u);
++}
++
++// The recompiled code keeps the CPU state's address in a register.
++const CPUState* FindGuestState(const CONTEXT& c)
++{
++  const DWORD64 regs[] = {c.Rcx, c.Rdx, c.Rbx, c.Rsi, c.Rdi, c.R8,  c.R9,  c.R10,
++                          c.R11, c.R12, c.R13, c.R14, c.R15, c.Rax, c.Rbp};
++  for (const DWORD64 r : regs)
++  {
++    const uintptr_t p = static_cast<uintptr_t>(r);
++    if (!Readable(p, sizeof(CPUState)))
++      continue;
++    const auto* s = reinterpret_cast<const CPUState*>(p);
++    if (GuestAddress(s->pc) && GuestAddress(s->gpr[1]) && s->ram != nullptr &&
++        s->ram_size >= 0x01800000u && s->instruction_fallback != nullptr)
++      return s;
++  }
++  return nullptr;
++}
++
++struct ModuleInfo
++{
++  uintptr_t base = 0, end = 0;
++  std::string name;
++  bool recompiled = false;
++};
++
++std::vector<ModuleInfo> Modules()
++{
++  std::vector<ModuleInfo> modules;
++  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
++  if (snap == INVALID_HANDLE_VALUE)
++    return modules;
++  MODULEENTRY32W entry{};
++  entry.dwSize = sizeof(entry);
++  for (BOOL ok = Module32FirstW(snap, &entry); ok; ok = Module32NextW(snap, &entry))
++  {
++    ModuleInfo m;
++    m.base = reinterpret_cast<uintptr_t>(entry.modBaseAddr);
++    m.end = m.base + entry.modBaseSize;
++    char name[MAX_PATH] = "";
++    WideCharToMultiByte(CP_UTF8, 0, entry.szModule, -1, name, sizeof(name), nullptr, nullptr);
++    m.name = name;
++    m.recompiled = m.name.find("_recomp") != std::string::npos;
++    modules.push_back(std::move(m));
++  }
++  CloseHandle(snap);
++  std::sort(modules.begin(), modules.end(),
++            [](const ModuleInfo& a, const ModuleInfo& b) { return a.base < b.base; });
++  return modules;
++}
++
++const ModuleInfo* ModuleOf(const std::vector<ModuleInfo>& modules, uintptr_t addr)
++{
++  auto it = std::upper_bound(modules.begin(), modules.end(), addr,
++                             [](uintptr_t a, const ModuleInfo& m) { return a < m.base; });
++  if (it == modules.begin())
++    return nullptr;
++  --it;
++  return addr < it->end ? &*it : nullptr;
++}
++
++std::string HostName(const std::vector<ModuleInfo>& modules, uintptr_t addr, bool symbols)
++{
++  const ModuleInfo* module = ModuleOf(modules, addr);
++  const std::string module_name = module != nullptr ? module->name : "?";
++  if (symbols && module != nullptr)
++  {
++    alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 512];
++    auto* symbol = reinterpret_cast<SYMBOL_INFO*>(buffer);
++    symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
++    symbol->MaxNameLen = 511;
++    DWORD64 displacement = 0;
++    // Only symbols from a .pdb: an export table alone names the nearest
++    // export, which is usually the wrong function.
++    if (SymFromAddr(GetCurrentProcess(), addr, &displacement, symbol) &&
++        symbol->Tag == 5 /* SymTagFunction */)
++    {
++      IMAGEHLP_MODULE64 info{};
++      info.SizeOfStruct = sizeof(info);
++      if (SymGetModuleInfo64(GetCurrentProcess(), module->base, &info) &&
++          (info.SymType == SymPdb || info.SymType == SymCv))
++        return module_name + "!" + std::string(symbol->Name, symbol->NameLen);
++    }
++  }
++  if (module == nullptr)
++    return fmt::format("?+{:#x}", addr);
++  // Unnamed: the 4 KiB page within the module, so that nearby spots group.
++  return fmt::format("{}+{:#x}", module_name, (addr - module->base) & ~uintptr_t{0xfff});
++}
++
++template <typename Key>
++std::vector<std::pair<Key, int>> Top(const std::unordered_map<Key, int>& counts, size_t n)
++{
++  std::vector<std::pair<Key, int>> list(counts.begin(), counts.end());
++  std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
++    return a.second != b.second ? a.second > b.second : a.first < b.first;
++  });
++  if (list.size() > n)
++    list.resize(n);
++  return list;
++}
++
++void Report(std::string& out, const Watched& thread, const std::vector<ModuleInfo>& modules,
++            bool symbols)
++{
++  const int total = static_cast<int>(thread.samples.size());
++  if (total == 0)
++    return;
++  const auto percent = [total](int n) { return n * 100.0 / total; };
++  std::unordered_map<std::string, int> by_module, by_function;
++  std::unordered_map<uint32_t, int> by_pc;
++  std::unordered_map<uint32_t, std::unordered_map<uint32_t, int>> callers;
++  std::unordered_map<uintptr_t, std::string> names;
++  int with_pc = 0;
++  for (const Sample& s : thread.samples)
++  {
++    const ModuleInfo* module = ModuleOf(modules, s.rip);
++    by_module[module != nullptr ? module->name : "?"]++;
++    if (module != nullptr && module->recompiled)
++    {
++      // The game's own code: its address in the game says more than the
++      // host's.
++      by_function[fmt::format("game code at {:08x}", s.pc & ~3u)]++;
++    }
++    else
++    {
++      auto it = names.find(s.rip);
++      if (it == names.end())
++        it = names.emplace(s.rip, HostName(modules, s.rip, symbols)).first;
++      by_function[it->second]++;
++    }
++    if (s.pc != 0)
++    {
++      with_pc++;
++      by_pc[s.pc]++;
++      callers[s.pc][s.lr]++;
++    }
++  }
++  out += fmt::format("profile: {} thread, {} samples\n", thread.name, total);
++  std::string line = "profile:   modules:";
++  for (const auto& [name, count] : Top(by_module, 6))
++    line += fmt::format(" {} {:.0f}%,", name, percent(count));
++  line.pop_back();
++  out += line + "\n";
++  for (const auto& [name, count] : Top(by_function, 14))
++    out += fmt::format("profile:   {:5.1f}%  {}\n", percent(count), name);
++  if (with_pc > total / 10)
++  {
++    out += "profile:   where the game was (its pc, and the caller):\n";
++    for (const auto& [pc, count] : Top(by_pc, 10))
++    {
++      const auto caller = Top(callers[pc], 1);
++      out += fmt::format("profile:   {:5.1f}%  pc {:08x}  lr {:08x}\n", percent(count), pc,
++                         caller.empty() ? 0u : caller[0].first);
++    }
++  }
++}
++}  // namespace
++
++bool Available()
++{
++  return true;
++}
++
++std::string Run(int milliseconds)
++{
++  const DWORD self = GetCurrentThreadId();
++  std::vector<Watched> watched;
++  std::vector<ThreadTime> times;
++  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
++  if (snap == INVALID_HANDLE_VALUE)
++    return {};
++  THREADENTRY32 entry{};
++  entry.dwSize = sizeof(entry);
++  for (BOOL ok = Thread32First(snap, &entry); ok; ok = Thread32Next(snap, &entry))
++  {
++    if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == self)
++      continue;
++    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
++                          FALSE, entry.th32ThreadID);
++    if (h == nullptr)
++      continue;
++    ThreadTime t{entry.th32ThreadID, ThreadName(h), StartAddress(h), CpuTime(h)};
++    if (t.name == "CPU thread" || t.name == "CPU-GPU thread" || t.name == "Video thread")
++    {
++      Watched w;
++      w.name = t.name;
++      w.id = t.id;
++      w.handle = h;
++      w.samples.reserve(static_cast<size_t>(milliseconds) * 2 + 64);
++      watched.push_back(std::move(w));
++    }
++    else
++    {
++      CloseHandle(h);
++    }
++    times.push_back(std::move(t));
++  }
++  CloseHandle(snap);
++  if (watched.empty())
++    return {};
++
++  // Sample. Nothing here may take a lock (the heap's included) while a
++  // thread is stopped: it might be holding it.
++  timeBeginPeriod(1);
++  const ULONGLONG start = GetTickCount64();
++  while (GetTickCount64() - start < static_cast<ULONGLONG>(milliseconds))
++  {
++    for (Watched& w : watched)
++    {
++      if (w.samples.size() == w.samples.capacity())
++        continue;
++      if (SuspendThread(w.handle) == static_cast<DWORD>(-1))
++        continue;
++      CONTEXT context{};
++      context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
++      if (GetThreadContext(w.handle, &context))
++      {
++        Sample s;
++        s.rip = static_cast<uintptr_t>(context.Rip);
++        if (w.guest == nullptr && w.name != "Video thread")
++          w.guest = FindGuestState(context);
++        if (w.guest != nullptr)
++        {
++          s.pc = w.guest->pc;
++          s.lr = w.guest->lr;
++        }
++        w.samples.push_back(s);
++      }
++      ResumeThread(w.handle);
++    }
++    Sleep(1);
++  }
++  timeEndPeriod(1);
++  const ULONGLONG elapsed_ms = std::max<ULONGLONG>(GetTickCount64() - start, 1);
++
++  // Every thread's CPU time over the window: which are busy (driver threads
++  // included).
++  std::vector<std::pair<double, std::string>> busy;
++  const std::vector<ModuleInfo> modules = Modules();
++  for (const ThreadTime& t : times)
++  {
++    HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, t.id);
++    if (h == nullptr)
++      continue;
++    const ULONGLONG after = CpuTime(h);
++    CloseHandle(h);
++    // 100 ns units.
++    const double percent = (after - t.before) / 100.0 / elapsed_ms;
++    if (percent < 3)
++      continue;
++    std::string name = t.name;
++    if (name.empty())
++    {
++      const ModuleInfo* m = ModuleOf(modules, t.start);
++      name = fmt::format("thread {} (started in {})", t.id, m != nullptr ? m->name : "?");
++    }
++    busy.emplace_back(percent, std::move(name));
++  }
++  std::sort(busy.begin(), busy.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++
++  // Names, now that every thread runs again.
++  SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAIL_CRITICAL_ERRORS);
++  char exe_dir[MAX_PATH] = "";
++  if (GetModuleFileNameA(nullptr, exe_dir, sizeof(exe_dir)) != 0)
++  {
++    if (char* slash = strrchr(exe_dir, '\\'))
++      *slash = '\0';
++  }
++  const bool symbols =
++      SymInitialize(GetCurrentProcess(), exe_dir[0] != '\0' ? exe_dir : nullptr, TRUE) != FALSE;
++
++  std::string out = fmt::format("profile: {} ms; busy threads (% of one core):", elapsed_ms);
++  for (size_t i = 0; i < busy.size() && i < 10; i++)
++    out += fmt::format("{} {} {:.0f}%", i == 0 ? "" : ",", busy[i].second, busy[i].first);
++  out += "\n";
++  for (Watched& w : watched)
++  {
++    Report(out, w, modules, symbols);
++    CloseHandle(w.handle);
++  }
++  if (symbols)
++    SymCleanup(GetCurrentProcess());
++  return out;
++}
++}  // namespace moderngekko::runtime::profiler
++
++#else
++
++namespace moderngekko::runtime::profiler
++{
++bool Available()
++{
++  return false;
++}
++
++std::string Run(int)
++{
++  return {};
++}
++}  // namespace moderngekko::runtime::profiler
++
++#endif
+diff --git a/src/runtime/profiler.hpp b/src/runtime/profiler.hpp
+new file mode 100644
+index 0000000..51972c8
+--- /dev/null
++++ b/src/runtime/profiler.hpp
+@@ -0,0 +1,15 @@
++#pragma once
++
++#include <string>
++
++// A small sampling profiler for slow spots on the player's machine: when the
++// game runs below full speed it looks, for a few seconds, at where the
++// emulation threads spend their time and writes the busiest places to the log.
++// Windows only (elsewhere a system profiler does better); a no-op otherwise.
++namespace moderngekko::runtime::profiler
++{
++bool Available();
++// Samples for `milliseconds` and returns the report (lines, each starting
++// with "profile: "), or an empty string. Blocks the calling thread.
++std::string Run(int milliseconds);
++}  // namespace moderngekko::runtime::profiler

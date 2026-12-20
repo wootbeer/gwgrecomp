@@ -599,3 +599,19 @@ module (100% speed for ~2.75 h after boot).
   DVD::TakeReadStats(). MG patch 0037 prints a `disc:` line after the
   performance line when speed < 95% or the game waited >= 100 ms.
   On Linux: ~2 DVD reads a second at Drone Select, 0.1 ms each.
+
+## Slow-spot profiler (2026-12-20)
+
+Drone Select runs at about 65% speed on the owner's Windows PC (RX 5700 XT,
+Vulkan), and nothing measured on Linux reproduces it: the module is fully
+optimised, disc reads cost nothing, and the draw, texture and EFB-copy counts
+match the screens that run at full speed. To measure on the machine itself,
+`src/runtime/profiler.cpp` (ModernGekko patch 0038) runs when a 10 s window
+averages under 90% speed (never the boot's window; up to 6 times a session,
+30 s apart). For 3 s it suspends the CPU and video threads about once a
+millisecond, records the host instruction address and, for the CPU thread,
+the game's pc and lr from its CPU state. Then it writes `profile:` lines to the
+log: every thread's CPU use over the window (driver threads included), each
+sampled thread's time by module and by function (names from the .pdb), and the
+game addresses where the CPU thread spent its time. Windows only; a no-op
+elsewhere.
