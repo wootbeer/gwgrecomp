@@ -642,7 +642,36 @@ Fixed so far:
   quantised loads and stores is an exact power-of-two multiply everywhere.
   `|gxruntime=2` in the module identity rebuilds old modules.
 
-Still slower than the JIT here: cross-chunk calls return through the
-dispatcher (each a huge chunk function's entry and exit), and every float
-instruction is a call into the runtime. Both are DolRecomp code generation
-changes: direct calls between chunks, and the common float cases inline.
+Second round (after the Windows log with the clang-built module: the morph
+at 35-41%, the CPU thread full, StaticRecompCore::Run 9%, ucrtbase `fma` 4%):
+- Clang on Windows still called ucrtbase for `fma`, `trunc`, `floor`, `ceil`;
+  `host_math.h` now covers it too (exact `trunc`/`floor`/`ceil` added).
+- Float fast paths (`GXRuntime/include/core/cpu_float_inline.h`): `fadds`,
+  `fsubs`, `fmuls`, `fadd`, `fsub`, `fmul`, the `fmadd` family, `frsp` and
+  `fcmp` do their work in the chunk when every operand and the result are
+  finite, else call the exact helper. Checked bit-for-bit (result, both PS
+  lanes, every FPSCR bit) against the helpers over 20 million random cases
+  with NaNs, infinities, denormals and NI mode. Not with MSVC (compile time).
+- Direct calls between chunks (lib-patches/DolRecomp, the first DolRecomp
+  patch; DolRecomp had the code but nothing passed it the chunk table). A
+  `bl` into another chunk calls that chunk's function and resumes inline when
+  it returns to the next instruction. The chassis allows it per chunk
+  (verified against SMC, no host-call hooks, no forced fallback; not with rel
+  modules, the lockstep verifier or the dispatch trace) through new
+  CPUState fields: CPU ABI 5. Bounded by the cycle budget, a call depth of 24
+  and 256 KB of host stack.
+- Result on Linux (Null graphics): the morph's slowest second 31-40% over
+  several runs, against ~32% before: within this VM's run-to-run noise. On
+  Windows the profile had the dispatcher (9%) and ucrtbase `fma` (4%) on top,
+  which these remove; not yet measured there. The module build went from 7
+  to 12 minutes on the 4-core Linux VM (gcc).
+
+What it showed: dispatch was not the main cost. The JIT runs the whole morph
+in about 0.9 CPU-seconds; the recompiled code needs about 2.5, and even in
+normal play its CPU thread is ~65% busy where the JIT's is ~30%. In the huge
+chunk functions GCC and Clang stop inlining even `static inline` helpers
+(`write_be32`, the float fast paths, the FP-available check become calls).
+Forcing them inline (always_inline) gained only ~3 points and made the module
+build 70% longer, so it was left out. Real gains now need code generation
+that keeps guest registers in host registers across a block (the JIT's main
+advantage), which is a larger DolRecomp project.

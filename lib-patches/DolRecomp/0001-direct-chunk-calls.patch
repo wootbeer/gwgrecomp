@@ -1,0 +1,244 @@
+diff --git a/src/app/pipeline.c b/src/app/pipeline.c
+index 9526e45..ff4850c 100644
+--- a/src/app/pipeline.c
++++ b/src/app/pipeline.c
+@@ -1439,6 +1439,57 @@ int emit_code_sections_split(const LoadedCodeSection* sections,
+     FunctionList funcs = {0};
+     SMCAnalysis smc = {0};
+ 
++    // Every chunk this loop will write, in address order, so a chunk can call
++    // straight into another (emit_cross_chunk_call). The chunks are exactly
++    // the func_XXXXXXXX entry points the module's chunk table lists, in the
++    // same order, so an index here is the runtime's chunk index too.
++    u32 chunk_table_count = 0;
++    for (u32 s = 0; s < section_count; s++) {
++        if (sections[s].size == 0 || !sections[s].data)
++            continue;
++        chunk_table_count += (sections[s].size / 4u + chunk_instructions - 1u) / chunk_instructions;
++    }
++    u32* chunk_table_starts = (u32*)calloc(chunk_table_count ? chunk_table_count : 1u, sizeof(u32));
++    u32* chunk_table_ends = (u32*)calloc(chunk_table_count ? chunk_table_count : 1u, sizeof(u32));
++    if (!chunk_table_starts || !chunk_table_ends) {
++        fprintf(stderr, "error: out of memory\n");
++        free(chunk_table_starts);
++        free(chunk_table_ends);
++        fclose(header);
++        fclose(manifest);
++        return 0;
++    }
++    {
++        u32 n = 0;
++        for (u32 s = 0; s < section_count; s++) {
++            if (sections[s].size == 0 || !sections[s].data)
++                continue;
++            const u32 insts_in_section = sections[s].size / 4u;
++            for (u32 start = 0; start < insts_in_section; start += chunk_instructions) {
++                u32 count = insts_in_section - start;
++                if (count > chunk_instructions)
++                    count = chunk_instructions;
++                chunk_table_starts[n] = sections[s].address + start * 4u;
++                chunk_table_ends[n] = chunk_table_starts[n] + count * 4u;
++                n++;
++            }
++        }
++        // Insertion sort, pairs kept together (sections are nearly always in
++        // order already).
++        for (u32 i = 1; i < n; i++) {
++            const u32 start = chunk_table_starts[i], end = chunk_table_ends[i];
++            u32 j = i;
++            while (j > 0 && chunk_table_starts[j - 1u] > start) {
++                chunk_table_starts[j] = chunk_table_starts[j - 1u];
++                chunk_table_ends[j] = chunk_table_ends[j - 1u];
++                j--;
++            }
++            chunk_table_starts[j] = start;
++            chunk_table_ends[j] = end;
++        }
++    }
++    emit_set_chunk_table(chunk_table_starts, chunk_table_ends, chunk_table_count);
++
+     for (u32 s = 0; s < section_count; s++) {
+         const LoadedCodeSection* section = &sections[s];
+         if (section->size == 0 || !section->data)
+@@ -1641,6 +1692,9 @@ int emit_code_sections_split(const LoadedCodeSection* sections,
+     emit_footer(header);
+     smc_analysis_free(&smc);
+     function_list_free(&funcs);
++    emit_set_chunk_table(NULL, NULL, 0);
++    free(chunk_table_starts);
++    free(chunk_table_ends);
+     fprintf(manifest, "\n// %u C files\n", file_count);
+ 
+     fclose(header);
+diff --git a/src/backend/emitter.c b/src/backend/emitter.c
+index 45c3286..3b3b433 100644
+--- a/src/backend/emitter.c
++++ b/src/backend/emitter.c
+@@ -312,23 +312,26 @@ static bool branch_target_is_local(u32 func_start, u32 func_end, u32 target) {
+     return target >= func_start && target < func_end && ((target - func_start) & 3u) == 0;
+ }
+ 
+-// Chunk entry addresses, sorted. Written once before the worker pool starts and
+-// read-only thereafter, so no locking. NULL means "no table": every cross-chunk
+-// branch takes the safe return-to-chassis path.
++// Chunk ranges, sorted by start. Written once before the worker pool starts
++// and read-only thereafter, so no locking. NULL means "no table": every
++// cross-chunk branch takes the safe return-to-chassis form.
+ static const u32* g_chunk_starts = NULL;
++static const u32* g_chunk_ends = NULL;
+ static u32 g_chunk_count = 0;
+ 
+-void emit_set_chunk_table(const u32* starts, u32 count) {
++void emit_set_chunk_table(const u32* starts, const u32* ends, u32 count) {
+     g_chunk_starts = count ? starts : NULL;
++    g_chunk_ends = count ? ends : NULL;
+     g_chunk_count = count ? count : 0;
+ }
+ 
+-// The chunk whose func_<start>() covers `addr`, or 0 if none does. Chunks tile
+-// the text sections but the first one does not start on the common stride, so
+-// this binary-searches rather than dividing.
+-static u32 chunk_start_for(u32 addr) {
++// The index of the chunk whose func_<start>() covers `addr`, or -1 if none
++// does. Chunks tile the text sections but the first one does not start on the
++// common stride, and there are gaps between sections, so this binary-searches
++// and checks the end too.
++static int chunk_index_for(u32 addr) {
+     if (!g_chunk_starts || !g_chunk_count)
+-        return 0;
++        return -1;
+     u32 lo = 0, hi = g_chunk_count;
+     while (lo < hi) {
+         u32 mid = lo + (hi - lo) / 2u;
+@@ -337,14 +340,23 @@ static u32 chunk_start_for(u32 addr) {
+         else
+             hi = mid;
+     }
+-    return lo ? g_chunk_starts[lo - 1u] : 0;
++    if (!lo || addr >= g_chunk_ends[lo - 1u])
++        return -1;
++    return (int)(lo - 1u);
+ }
+ 
+ 
+ // A cross-chunk `bl` whose target chunk is known: call it directly instead of
+-// returning to the chassis. The chassis round trip costs two rel-section scans,
+-// two IsHostCallAddress hash lookups, a ModManager dispatch and a downcount
+-// flush, none of which a same-module call needs.
++// returning to the chassis. The chassis round trip costs a rel-section scan,
++// IsHostCallAddress hash lookups, a ModManager dispatch, the chunk lookup and
++// a downcount flush, and the target chunk's whole entry switch; a game that
++// calls small functions in other chunks in a tight loop (a word written to
++// the graphics FIFO per call) spends most of its time there.
++//
++// The chassis says, per chunk, whether a direct call is allowed
++// (DOLRECOMP_DIRECT_CHUNK_OK in the header): the chunk must be verified
++// against self-modifying code and hold no host-call hooks. Otherwise, past the
++// cycle budget or the call depth limit, it is the plain return to the chassis.
+ //
+ // Resume inline only if the callee came back to the instruction after the call.
+ // Any other pc means it stopped early -- budget exhausted, an exception, a
+@@ -355,20 +367,22 @@ static u32 chunk_start_for(u32 addr) {
+ static bool emit_cross_chunk_call(FILE* out, const PPCInst* inst,
+                                   u32 func_start, u32 func_end) {
+     u32 continuation = inst->address + 4u;
+-    u32 target_chunk = chunk_start_for(inst->branch_target);
+-    if (!target_chunk)
++    int target_index = chunk_index_for(inst->branch_target);
++    if (target_index < 0)
+         return false;
+     // Without a local continuation label there is nothing to resume into, so
+     // the call would buy nothing over the plain return.
+     if (!branch_target_is_local(func_start, func_end, continuation))
+         return false;
+ 
++    u32 target_chunk = g_chunk_starts[target_index];
+     fprintf(out, "            ctx->pc = 0x%08Xu;\n", inst->branch_target);
+-    fprintf(out, "            if (dolrecomp_call_enter()) {\n");
++    fprintf(out, "            if (DOLRECOMP_DIRECT_CHUNK_OK(ctx, %du) && dolrecomp_call_enter()) {\n",
++            target_index);
+     fprintf(out, "                void func_%08X(CPUState* ctx);\n", target_chunk);
+     fprintf(out, "                func_%08X(ctx);\n", target_chunk);
+     fprintf(out, "                dolrecomp_call_leave();\n");
+-    fprintf(out, "                if (ctx->pc == 0x%08Xu) goto label_%08X;\n",
++    fprintf(out, "                if (ctx->pc == 0x%08Xu && !ctx->exception) goto label_%08X;\n",
+             continuation, continuation);
+     fprintf(out, "            }\n");
+     fprintf(out, "            return;\n");
+@@ -508,10 +522,22 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "#ifndef DOLRECOMP_C_MAX_CALL_DEPTH\n"
+         "#define DOLRECOMP_C_MAX_CALL_DEPTH 24\n"
+         "#endif\n"
++        "/* And a ceiling on the host stack those frames use, measured from the\n"
++        "   outermost call: a chunk's frame size depends on the compiler (MSVC's\n"
++        "   can be many times clang's), and a thread's stack may be 1 MB. */\n"
++        "#ifndef DOLRECOMP_C_MAX_CALL_STACK\n"
++        "#define DOLRECOMP_C_MAX_CALL_STACK (256u * 1024u)\n"
++        "#endif\n"
+         "extern unsigned dolrecomp_call_depth;\n"
++        "extern size_t dolrecomp_call_stack_top;\n"
+         "static inline int dolrecomp_call_enter(void) {\n"
++        "    char here;\n"
+         "    if (dolrecomp_call_depth >= (unsigned)DOLRECOMP_C_MAX_CALL_DEPTH)\n"
+         "        return 0;\n"
++        "    if (dolrecomp_call_depth == 0)\n"
++        "        dolrecomp_call_stack_top = (size_t)&here;\n"
++        "    else if (dolrecomp_call_stack_top - (size_t)&here > (size_t)DOLRECOMP_C_MAX_CALL_STACK)\n"
++        "        return 0;\n"
+         "    dolrecomp_call_depth++;\n"
+         "    return 1;\n"
+         "}\n"
+@@ -520,6 +546,19 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "        dolrecomp_call_depth--;\n"
+         "}\n"
+         "\n"
++        "/* A direct call into chunk `index` is allowed only when the chassis has\n"
++        "   published per-chunk permission (verified against self-modifying code,\n"
++        "   no host-call hooks) and the cycle budget is not spent, so interrupts\n"
++        "   and the timebase stay as prompt as with the plain return. */\n"
++        "#if defined(GXRUNTIME_HAS_DIRECT_CHUNKS) && !defined(DOLRECOMP_ENABLE_REPLACEMENTS)\n"
++        "#define DOLRECOMP_DIRECT_CHUNK_OK(ctx, index) \\\n"
++        "    ((ctx)->direct_chunks && (index) < (ctx)->direct_chunk_count && \\\n"
++        "     (ctx)->direct_chunks[(index)] && (ctx)->chunk_state[(index)] == 1u && \\\n"
++        "     (ctx)->downcount > -(s64)DOLRECOMP_C_LOOP_CYCLE_BUDGET)\n"
++        "#else\n"
++        "#define DOLRECOMP_DIRECT_CHUNK_OK(ctx, index) 0\n"
++        "#endif\n"
++        "\n"
+         "static inline u32 dolrecomp_rotl32(u32 value, u32 sh) {\n"
+         "    sh &= 31u;\n"
+         "    return sh ? ((value << sh) | (value >> (32u - sh))) : value;\n"
+diff --git a/src/backend/emitter.h b/src/backend/emitter.h
+index 39d8f3c..451e8ce 100644
+--- a/src/backend/emitter.h
++++ b/src/backend/emitter.h
+@@ -17,11 +17,12 @@ typedef enum {
+ void emit_header(FILE* out);
+ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu);
+ 
+-// Register chunk entries for the opt-in cross-chunk direct-call experiment.
+-// Direct calls bypass chassis dispatch checks and must not be enabled by a
+-// runtime that validates mutable guest code there. Call before worker emission;
+-// passing count == 0 restores the safe return-to-chassis form.
+-void emit_set_chunk_table(const u32* starts, u32 count);
++// Register the chunk ranges (sorted, one per func_XXXXXXXX) so a cross-chunk
++// `bl` can call its target chunk directly. The generated call asks the runtime
++// first (DOLRECOMP_DIRECT_CHUNK_OK), which allows it only for chunks it has
++// verified and that hold no hooks. Call before worker emission; passing
++// count == 0 restores the plain return-to-chassis form.
++void emit_set_chunk_table(const u32* starts, const u32* ends, u32 count);
+ 
+ // emit a single recompiled function as C code
+ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr);
+diff --git a/src/cpu/cpu.c b/src/cpu/cpu.c
+index 27297aa..7eebaf4 100644
+--- a/src/cpu/cpu.c
++++ b/src/cpu/cpu.c
+@@ -335,6 +335,7 @@ void ppc_program_exception(CPUState* cpu, u32 cause, u32 cia) {
+    It lives here because the C backend compiles only chunk source files, so generated.c
+    is not linked and cannot hold the definition. */
+ unsigned dolrecomp_call_depth = 0;
++size_t dolrecomp_call_stack_top = 0;
+ 
+ bool ppc_fp_available(CPUState* cpu, u32 cia) {
+     if (cpu->msr & PPC_MSR_FP)

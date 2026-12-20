@@ -1,0 +1,63 @@
+diff --git a/include/moderngekko/cpu_abi_version.h b/include/moderngekko/cpu_abi_version.h
+index 29cf039..21e9f4a 100644
+--- a/include/moderngekko/cpu_abi_version.h
++++ b/include/moderngekko/cpu_abi_version.h
+@@ -17,7 +17,9 @@
+  * Version history:
+  *   3 - external_pointer and downcount tail extensions.
+  *   4 - cycle_budget, mirroring DolRecomp f0a86be, directly after downcount.
++ *   5 - direct_chunks, chunk_state and direct_chunk_count at the end, for
++ *       direct calls between generated chunks.
+  */
+-#define MODERNGEKKO_CPU_ABI_VERSION 4u
++#define MODERNGEKKO_CPU_ABI_VERSION 5u
+ 
+ #endif
+diff --git a/include/moderngekko/cpu_state.h b/include/moderngekko/cpu_state.h
+index 9248431..460a530 100644
+--- a/include/moderngekko/cpu_state.h
++++ b/include/moderngekko/cpu_state.h
+@@ -87,6 +87,12 @@ struct CPUState
+     PPCSPRRead spr_read;
+     PPCSPRWrite spr_write;
+     PPCCacheControl cache_control;
++
++    /* Direct calls between generated chunks (ABI 5): see GXRuntime's
++     * core/cpu.h. */
++    const uint8_t* direct_chunks;
++    const volatile uint8_t* chunk_state;
++    uint32_t direct_chunk_count;
+ };
+ 
+ #ifdef __cplusplus
+diff --git a/tests/cpu_abi_conformance_test.c b/tests/cpu_abi_conformance_test.c
+index ae6e6e9..1ec6c11 100644
+--- a/tests/cpu_abi_conformance_test.c
++++ b/tests/cpu_abi_conformance_test.c
+@@ -43,7 +43,12 @@ _Static_assert(offsetof(CPUState, external_pointer) > offsetof(CPUState, ram_siz
+ _Static_assert(offsetof(CPUState, spr_read) > offsetof(CPUState, exram_size),
+                "SPR callbacks must follow the exram pair");
+ _Static_assert(offsetof(CPUState, cache_control) > offsetof(CPUState, spr_write),
+-               "cache_control must remain the final field");
++               "cache_control must follow the SPR callbacks");
++_Static_assert(offsetof(CPUState, direct_chunks) > offsetof(CPUState, cache_control),
++               "the direct-call fields (ABI 5) follow cache_control");
++_Static_assert(offsetof(CPUState, chunk_state) > offsetof(CPUState, direct_chunks) &&
++                   offsetof(CPUState, direct_chunk_count) > offsetof(CPUState, chunk_state),
++               "direct-call field order changed");
+ 
+ int main(void)
+ {
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index 9094c8a..116450b 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -697,7 +697,7 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+       // The runtime's own C files (GXRuntime) are built into the module too:
+       // bump when they change how the module runs (2: inline float tests and
+       // hardware fma instead of C library calls).
+-      "|gxruntime=2";
++      "|gxruntime=3";
+   std::ostringstream key_tail;
+   key_tail << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity);
+   const std::string cache_key = game.dol_sha256 + "-" + key_tail.str();

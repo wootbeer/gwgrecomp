@@ -94,7 +94,8 @@ function Invoke-Checked([string]$exe, [string[]]$arguments) {
 }
 
 # Our changes to the submodules: lib-patches/ModernGekko for ModernGekko,
-# lib-patches/dolphin for its Dolphin, applied in order (like
+# lib-patches/dolphin for its Dolphin, lib-patches/DolRecomp for the DolRecomp
+# inside that, applied in order (like
 # tools/apply-patches.sh). The applied set is recorded in the submodule's git
 # folder; when lib-patches changes, the files the old and new sets touch are
 # put back to the submodule's committed state and the new set is applied.
@@ -103,7 +104,8 @@ function Install-Patches {
     # here, not failures: under 'Stop', Windows PowerShell 5 makes any
     # redirected stderr a stopping error. Exit codes are checked instead.
     $ErrorActionPreference = 'Continue'
-    $targets = [ordered]@{ 'ModernGekko' = $MgDir; 'dolphin' = "$MgDir/vendor/dolphin" }
+    $targets = [ordered]@{ 'ModernGekko' = $MgDir; 'dolphin' = "$MgDir/vendor/dolphin";
+                           'DolRecomp' = "$MgDir/vendor/dolphin/DolRecomp" }
     foreach ($name in $targets.Keys) {
         $repo = $targets[$name]
         $patches = @(Get-ChildItem "lib-patches/$name/*.patch" -ErrorAction SilentlyContinue | Sort-Object Name)

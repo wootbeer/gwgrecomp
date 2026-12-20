@@ -55,10 +55,12 @@ android-submodules:
 	git -C $(MG_DIR)/vendor/dolphin submodule update --init --recursive --depth 1 Externals/libadrenotools
 
 # Our changes to the submodules: lib-patches/ModernGekko for ModernGekko,
-# lib-patches/dolphin for its Dolphin. See tools/apply-patches.sh.
+# lib-patches/dolphin for its Dolphin, lib-patches/DolRecomp for the DolRecomp
+# inside that. See tools/apply-patches.sh.
 patches:
 	@sh tools/apply-patches.sh lib-patches/ModernGekko $(MG_DIR)
 	@sh tools/apply-patches.sh lib-patches/dolphin $(MG_DIR)/vendor/dolphin
+	@sh tools/apply-patches.sh lib-patches/DolRecomp $(MG_DIR)/vendor/dolphin/DolRecomp
 
 tools: patches
 	cmake -S $(MG_DIR) -B $(MG_BUILD) -G Ninja -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
