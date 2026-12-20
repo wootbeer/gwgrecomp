@@ -1,0 +1,187 @@
+diff --git a/Source/Core/Core/HW/DVD/DVDThread.cpp b/Source/Core/Core/HW/DVD/DVDThread.cpp
+index c11d0da..7b3af72 100644
+--- a/Source/Core/Core/HW/DVD/DVDThread.cpp
++++ b/Source/Core/Core/HW/DVD/DVDThread.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Core/HW/DVD/DVDThread.h"
+ 
++#include <atomic>
+ #include <map>
+ #include <memory>
+ #include <optional>
+@@ -31,6 +32,20 @@
+ 
+ namespace DVD
+ {
++namespace
++{
++std::atomic<u32> s_reads{0};
++std::atomic<u64> s_read_us{0};
++std::atomic<u64> s_slowest_us{0};
++std::atomic<u64> s_wait_us{0};
++}  // namespace
++
++ReadStats TakeReadStats()
++{
++  return {s_reads.exchange(0), s_read_us.exchange(0), s_slowest_us.exchange(0),
++          s_wait_us.exchange(0)};
++}
++
+ DVDThread::DVDThread(Core::System& system) : m_system(system)
+ {
+ }
+@@ -246,7 +261,9 @@ void DVDThread::FinishRead(u64 id, s64 cycles_late)
+   {
+     while (true)
+     {
++      const u64 wait_start = Common::Timer::NowUs();
+       m_result_queue.WaitForData();
++      s_wait_us += Common::Timer::NowUs() - wait_start;
+       m_result_queue.Pop(result);
+       if (result.first.id == id)
+         break;
+@@ -298,10 +315,17 @@ void DVDThread::ProcessReadRequest(ReadRequest&& request)
+   m_file_logger.Log(*m_disc, request.partition, request.dvd_offset);
+ 
+   std::vector<u8> buffer(request.length);
++  const u64 read_start = Common::Timer::NowUs();
+   if (!m_disc->Read(request.dvd_offset, request.length, buffer.data(), request.partition))
+     buffer.resize(0);
+ 
+   request.realtime_done_us = Common::Timer::NowUs();
++  const u64 took = request.realtime_done_us - read_start;
++  s_reads++;
++  s_read_us += took;
++  for (u64 slowest = s_slowest_us.load(); took > slowest && !s_slowest_us.compare_exchange_weak(slowest, took);)
++  {
++  }
+ 
+   m_result_queue.Push(ReadResult(std::move(request), std::move(buffer)));
+ }
+diff --git a/Source/Core/Core/HW/DVD/DVDThread.h b/Source/Core/Core/HW/DVD/DVDThread.h
+index 7b40e43..8f0188a 100644
+--- a/Source/Core/Core/HW/DVD/DVDThread.h
++++ b/Source/Core/Core/HW/DVD/DVDThread.h
+@@ -46,6 +46,18 @@ class TicketReader;
+ 
+ namespace DVD
+ {
++// Disc reads since the last call (for a front end's performance log): how
++// many, the host time they took (total and slowest), and how long the
++// emulated CPU waited for them.
++struct ReadStats
++{
++  u32 reads = 0;
++  u64 read_us = 0;
++  u64 slowest_us = 0;
++  u64 wait_us = 0;
++};
++ReadStats TakeReadStats();
++
+ enum class ReplyType : u32;
+ 
+ class DVDThread
+diff --git a/Source/Core/DiscIO/DirectoryBlob.cpp b/Source/Core/DiscIO/DirectoryBlob.cpp
+index b2fadeb..bb9fda5 100644
+--- a/Source/Core/DiscIO/DirectoryBlob.cpp
++++ b/Source/Core/DiscIO/DirectoryBlob.cpp
+@@ -93,10 +93,21 @@ bool DiscContent::Read(u64* offset, u64* length, u8** buffer, DirectoryBlobReade
+     if (std::holds_alternative<ContentFile>(m_content_source))
+     {
+       const auto& content = std::get<ContentFile>(m_content_source);
+-      File::DirectIOFile file(content.m_filename, File::AccessMode::Read);
+-      if (!file.OffsetRead(content.m_offset + offset_in_content, *buffer, bytes_to_read))
++      if (blob != nullptr)
+       {
+-        return false;
++        if (!blob->ReadFromFile(content.m_filename, content.m_offset + offset_in_content, *buffer,
++                                bytes_to_read))
++        {
++          return false;
++        }
++      }
++      else
++      {
++        File::DirectIOFile file(content.m_filename, File::AccessMode::Read);
++        if (!file.OffsetRead(content.m_offset + offset_in_content, *buffer, bytes_to_read))
++        {
++          return false;
++        }
+       }
+     }
+     else if (std::holds_alternative<ContentMemory>(m_content_source))
+@@ -559,6 +570,33 @@ BlobType DirectoryBlobReader::GetBlobType() const
+   return BlobType::DIRECTORY;
+ }
+ 
++bool DirectoryBlobReader::ReadFromFile(const std::string& path, u64 offset, u8* buffer, u64 size)
++{
++  std::lock_guard lock(m_open_files->mutex);
++  auto& files = m_open_files->files;
++  auto it = std::find_if(files.begin(), files.end(),
++                         [&](const auto& entry) { return entry.first == path; });
++  if (it == files.end())
++  {
++    File::DirectIOFile file(path, File::AccessMode::Read);
++    if (!file.IsOpen())
++      return false;
++    if (files.size() >= OpenFiles::MAX_OPEN)
++      files.erase(files.begin());
++    files.emplace_back(path, std::move(file));
++    it = files.end() - 1;
++  }
++  else if (it != files.end() - 1)
++  {
++    std::rotate(it, it + 1, files.end());
++    it = files.end() - 1;
++  }
++  if (it->second.OffsetRead(offset, buffer, size))
++    return true;
++  files.erase(it);  // opened again on the next read
++  return false;
++}
++
+ std::unique_ptr<BlobReader> DirectoryBlobReader::CopyReader() const
+ {
+   return std::unique_ptr<DirectoryBlobReader>(new DirectoryBlobReader(*this));
+diff --git a/Source/Core/DiscIO/DirectoryBlob.h b/Source/Core/DiscIO/DirectoryBlob.h
+index a8add13..0dc5c4b 100644
+--- a/Source/Core/DiscIO/DirectoryBlob.h
++++ b/Source/Core/DiscIO/DirectoryBlob.h
+@@ -8,6 +8,7 @@
+ #include <functional>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <set>
+ #include <string>
+@@ -15,6 +16,7 @@
+ #include <vector>
+ 
+ #include "Common/CommonTypes.h"
++#include "Common/DirectIOFile.h"
+ #include "DiscIO/Blob.h"
+ #include "DiscIO/Volume.h"
+ #include "DiscIO/WiiEncryptionCache.h"
+@@ -306,6 +308,19 @@ private:
+ 
+   const VolumeDisc* GetWrappedVolume() const { return m_wrapped_volume.get(); }
+ 
++  // Reads from one of the game's files, keeping the last few open: opening a
++  // file for every read (music streams read several times a second) is slow on
++  // Windows, more so with an antivirus scanning each open.
++  bool ReadFromFile(const std::string& path, u64 offset, u8* buffer, u64 size);
++  struct OpenFiles
++  {
++    static constexpr size_t MAX_OPEN = 8;
++    std::mutex mutex;
++    // Most recently used last.
++    std::vector<std::pair<std::string, File::DirectIOFile>> files;
++  };
++  std::unique_ptr<OpenFiles> m_open_files = std::make_unique<OpenFiles>();
++
+   // For GameCube:
+   DirectoryBlobPartition m_gamecube_pseudopartition;
+ 

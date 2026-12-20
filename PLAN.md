@@ -586,3 +586,16 @@ module (100% speed for ~2.75 h after boot).
   blocking GPU requests; full speed with the Null backend. So the Windows
   slowdown should come from the Windows module build (chunk_0019, where
   func_80053A00, the hottest Drone Select function, lives).
+
+## Disc reads (2026-12-20)
+- The Windows module was fine: every cl.exe retry ended at full optimisation
+  (chunk_0019 not among them).
+- Boot and Drone Select share the signature (slowest second 15-20%). The game
+  streams music (e.g. "GWG Misson Select Screen_Left.kRAW") with ~8 file
+  reads a second, and DirectoryBlob opened the file for every read; on
+  Windows an open costs far more (Defender scans files on open).
+- Dolphin patch 0019: DirectoryBlobReader keeps the last 8 files open
+  (ReadFromFile), and DVDThread times reads (host time, slowest, CPU wait):
+  DVD::TakeReadStats(). MG patch 0037 prints a `disc:` line after the
+  performance line when speed < 95% or the game waited >= 100 ms.
+  On Linux: ~2 DVD reads a second at Drone Select, 0.1 ms each.

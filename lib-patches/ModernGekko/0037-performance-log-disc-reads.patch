@@ -1,0 +1,28 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 5ef5575..488851c 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -25,6 +25,7 @@
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Config/StaticRecompSettings.h"
+ #include "Core/Core.h"
++#include "Core/HW/DVD/DVDThread.h"
+ #include "Core/HW/GBACore.h"
+ #include "Core/HW/Memmap.h"
+ #include "Core/Host.h"
+@@ -1785,6 +1786,15 @@ RuntimeRunResult Runtime::Run() {
+                                sum / seconds, slowest, perf.GetFPS(),
+                                shaders_before < 0 ? 0 : std::max(shaders - shaders_before, 0))
+                 << std::endl;
++      // Disc reads: the host time they took and how long the game waited for
++      // them (a slow drive, network share or antivirus shows up here).
++      const DVD::ReadStats disc = DVD::TakeReadStats();
++      if (disc.reads > 0 && (sum / seconds < 95 || disc.wait_us >= 100000))
++        std::cout << fmt::format("disc: {} reads in the last 10 s took {} ms (slowest {:.1f} ms); "
++                                 "the game waited {} ms for them",
++                                 disc.reads, disc.read_us / 1000, disc.slowest_us / 1000.0,
++                                 disc.wait_us / 1000)
++                  << std::endl;
+       shaders_before = shaders;
+       sum = 0;
+       slowest = 1e9;
