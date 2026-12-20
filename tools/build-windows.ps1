@@ -9,6 +9,9 @@
 #   tools\build-windows.ps1 launch      (the launcher: settings, Hacks page, netplay)
 #
 # -Backend c|llvm (default c), -RunArgs "--graphics D3D12"
+# -Toolchain auto|clang|msvc: the compiler for the game module. auto (the
+# default) takes clang when it's installed (Visual Studio's "C++ Clang
+# Compiler for Windows" component, or LLVM): minutes, where MSVC takes an hour.
 param(
     [Parameter(Position = 0, Mandatory = $true)]
     [ValidateSet('submodules', 'patches', 'tools', 'extract', 'verify', 'recompile', 'run', 'launch')]
@@ -17,6 +20,8 @@ param(
     [string]$Backend = 'c',
     [string]$UserDir = 'user',
     [string]$RunArgs = '',
+    [ValidateSet('auto', 'clang', 'msvc')]
+    [string]$Toolchain = 'auto',
     # The online leaderboard server built in (leaderboard/README.md).
     [string]$LeaderboardUrl = 'https://gwg-leaderboard.wootbeer.workers.dev',
     # The netplay join-code and public-games server built in (tools/matchmaker/README.md).
@@ -158,6 +163,31 @@ function Test-Game {
     Write-Host "main.dol OK ($GameId)"
 }
 
+# The game module's compiler. Clang builds it in minutes; MSVC's cl.exe takes
+# an hour or more on its huge functions (and crashes on some, rebuilt by
+# msvc_retry.py). Visual Studio's own clang, else LLVM's.
+function Resolve-Toolchain {
+    if ($Toolchain -eq 'msvc') { return 'msvc' }
+    $dirs = @()
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path $vswhere) {
+        $vsPath = & $vswhere -latest -products * -property installationPath
+        if ($vsPath) { $dirs += Join-Path $vsPath 'VC\Tools\Llvm\x64\bin' }
+    }
+    $dirs += Join-Path $env:ProgramFiles 'LLVM\bin'
+    foreach ($dir in $dirs) {
+        if (Test-Path (Join-Path $dir 'clang.exe')) {
+            if (($env:PATH -split ';') -notcontains $dir) { $env:PATH = "$dir;$env:PATH" }
+            Write-Host "Game module compiler: clang ($dir)"
+            return 'clang'
+        }
+    }
+    if ($Toolchain -eq 'clang') { throw 'clang was not found: add "C++ Clang Compiler for Windows" in the Visual Studio Installer (Modify, Individual components), or install LLVM.' }
+    Write-Warning ('Building the game module with MSVC, which takes an hour or more. For a build of minutes, add "C++ Clang Compiler for Windows" ' +
+        'in the Visual Studio Installer (Modify, then Individual components), and run this again.')
+    return 'msvc'
+}
+
 # The patched libraries and the programs (the game, the launcher, the module
 # builder). Quick when nothing changed; recompile and run do it first too, so
 # a pull never leaves the programs behind the game module.
@@ -221,7 +251,7 @@ switch ($Step) {
     'recompile' {
         Build-Tools
         Test-Game
-        Invoke-Checked $PortBin @('build', $GameDir, '--backend', $Backend, '--toolchain', 'msvc', '--output', $Modules)
+        Invoke-Checked $PortBin @('build', $GameDir, '--backend', $Backend, '--toolchain', (Resolve-Toolchain), '--output', $Modules)
         # Files cl.exe failed on and how each was built in the end
         # (module-template/msvc_retry.py); /Od blocks run several times slower.
         $active = "$Modules/$GameId/active-module.txt"
@@ -244,7 +274,7 @@ switch ($Step) {
         Install-UserSettings $UserDir
         $extra = @('--user-dir', $UserDir)
         if ($RunArgs) { $extra += ($RunArgs -split ' ') }
-        Invoke-Checked $PortBin (@('run', $GameDir, '--backend', $Backend, '--toolchain', 'msvc', '--output', $Modules, '--') + $extra)
+        Invoke-Checked $PortBin (@('run', $GameDir, '--backend', $Backend, '--toolchain', (Resolve-Toolchain), '--output', $Modules, '--') + $extra)
     }
     'launch' {
         # The launcher keeps its settings in user\ beside it (portable mode).

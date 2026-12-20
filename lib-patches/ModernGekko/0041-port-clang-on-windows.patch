@@ -1,0 +1,23 @@
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index 2a9f711..9094c8a 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -644,11 +644,18 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+   std::string flags;
+   if (compiler == "clang")
+   {
++#if defined(_WIN32)
++    // Windows: Visual Studio's clang (or LLVM's), linked by link.exe without
++    // LTO (module-template/CMakeLists.txt). Builds in minutes where cl.exe
++    // takes an hour on the game's huge functions.
++    flags = "compile:-O" + opt + " -ffp-contract=off -fno-fast-math link:no-lto";
++#else
+     flags = "compile:-O" + opt +
+             " -flto=thin -fvisibility=hidden -ffp-contract=off -fno-fast-math "
+             "link:-flto=thin";
+ #if defined(__linux__)
+     flags += " -fuse-ld=lld";
++#endif
+ #endif
+   }
+   else if (compiler == "gcc")

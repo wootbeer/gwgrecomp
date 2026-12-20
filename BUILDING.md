@@ -79,8 +79,11 @@ Build the desktop version first (up to `make recompile`), then the APK from
 ## Windows
 
 Install Visual Studio 2022 (or its Build Tools) with "Desktop development
-with C++", plus Git, CMake and Ninja. Then, in a **Developer PowerShell for
-VS 2022**:
+with C++", plus Git, CMake and Ninja. Also add **"C++ Clang Compiler for
+Windows"** (Visual Studio Installer, Modify, Individual components): the game
+module then builds in minutes with clang; with MSVC alone it takes an hour or
+more (its compiler is very slow on the game's huge functions). Then, in a
+PowerShell window:
 
 ```powershell
 git clone https://github.com/wootbeer/gwgrecomp
@@ -99,7 +102,9 @@ tools\build-windows.ps1 run
 ```
 
 The steps are the same as the Makefile's; `-RunArgs "--graphics D3D12"`
-picks another renderer.
+picks another renderer, and `-Toolchain msvc` builds the module with MSVC
+even when clang is installed. `recompile` and `run` rebuild the programs
+first, so after a `git pull` one of them is enough.
 
 ## Controls
 
