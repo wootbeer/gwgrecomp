@@ -1,0 +1,1100 @@
+diff --git a/GXRuntime/include/core/cpu.h b/GXRuntime/include/core/cpu.h
+index 70700ee..8a23d8c 100644
+--- a/GXRuntime/include/core/cpu.h
++++ b/GXRuntime/include/core/cpu.h
+@@ -34,7 +34,7 @@ extern "C" {
+ //   field DolRecomp added to its generated-code CPUState in f0a86be. The
+ //   prefix is shared with generated code, so the field must sit at the same
+ //   offset on both sides; hosts that do not meter guest time may ignore it.
+-#define GXRUNTIME_CPU_ABI_VERSION 5u
++#define GXRUNTIME_CPU_ABI_VERSION 6u
+ #define GXRUNTIME_CPU_ABI_DOLRECOMP_PREFIX 1u
+ #define GXRUNTIME_CPU_ABI_EXTERNAL_POINTER_EXTENSION 1u
+ 
+@@ -172,6 +172,15 @@ struct CPUState {
+     const u8* direct_chunks;
+     const volatile u8* chunk_state;
+     u32 direct_chunk_count;
++
++    /* Set by the chassis (ABI 6) so stores to the write-gather pipe page
++     * (effective 0xCC008000, the graphics FIFO) go straight into its buffer,
++     * as Dolphin's JITs do: *gather_pipe_ptr is the write position in it,
++     * and once it reaches gather_pipe_flush_at, gather_pipe_burst sends the
++     * full 32-byte blocks on. NULL: such stores go to external_write. */
++    u8** gather_pipe_ptr;
++    const u8* gather_pipe_flush_at;
++    void (*gather_pipe_burst)(CPUState* cpu);
+ };
+ #define GXRUNTIME_HAS_DIRECT_CHUNKS 1
+ 
+@@ -210,6 +219,36 @@ static GXRUNTIME_ALWAYS_INLINE void clear_matching_reservation(CPUState* cpu, u3
+         cpu->reserve_valid = false;
+ }
+ 
++#if defined(_MSC_VER)
++#define GXRUNTIME_NOINLINE __declspec(noinline)
++#elif defined(__GNUC__) || defined(__clang__)
++#define GXRUNTIME_NOINLINE __attribute__((noinline))
++#else
++#define GXRUNTIME_NOINLINE
++#endif
++
++/* A store outside RAM: the graphics FIFO's buffer directly when the chassis
++ * allows it, else the external_write hook. Out of line, so the store sites
++ * stay small. */
++static GXRUNTIME_NOINLINE void mem_write_external(CPUState* cpu, u32 addr, u64 value, u8 size) {
++    if ((addr & 0xFFFFF000u) == 0xCC008000u && cpu->gather_pipe_ptr) {
++        u8* p = *cpu->gather_pipe_ptr;
++        switch (size) {
++        case 1: p[0] = (u8)value; break;
++        case 2: write_be16(p, (u16)value); break;
++        case 4: write_be32(p, (u32)value); break;
++        default: write_be64(p, value); break;
++        }
++        p += size;
++        *cpu->gather_pipe_ptr = p;
++        if (p >= cpu->gather_pipe_flush_at)
++            cpu->gather_pipe_burst(cpu);
++        return;
++    }
++    if (cpu->external_write)
++        cpu->external_write(cpu, addr, value, size);
++}
++
+ static GXRUNTIME_ALWAYS_INLINE u64 mem_read64(CPUState* cpu, u32 addr) {
+     u8* ptr = get_ram_ptr(cpu, addr, 8, NULL);
+     if (ptr == NULL) {
+@@ -224,9 +263,7 @@ static GXRUNTIME_ALWAYS_INLINE void mem_write64(CPUState* cpu, u32 addr, u64 val
+     u32 offset;
+     u8* ptr = get_ram_ptr(cpu, addr, 8, &offset);
+     if (ptr == NULL) {
+-        if (cpu->external_write) {
+-            cpu->external_write(cpu, addr, value, 8);
+-        }
++        mem_write_external(cpu, addr, value, 8);
+         return;
+     }
+     clear_matching_reservation(cpu, addr);
+@@ -248,9 +285,7 @@ static GXRUNTIME_ALWAYS_INLINE void mem_write32(CPUState* cpu, u32 addr, u32 val
+     u32 offset;
+     u8* ptr = get_ram_ptr(cpu, addr, 4, &offset);
+     if (ptr == NULL) {
+-        if (cpu->external_write) {
+-            cpu->external_write(cpu, addr, value, 4);
+-        }
++        mem_write_external(cpu, addr, value, 4);
+         return;
+     }
+     clear_matching_reservation(cpu, addr);
+@@ -272,9 +307,7 @@ static GXRUNTIME_ALWAYS_INLINE void mem_write16(CPUState* cpu, u32 addr, u16 val
+     u32 offset;
+     u8* ptr = get_ram_ptr(cpu, addr, 2, &offset);
+     if (ptr == NULL) {
+-        if (cpu->external_write) {
+-            cpu->external_write(cpu, addr, value, 2);
+-        }
++        mem_write_external(cpu, addr, value, 2);
+         return;
+     }
+     clear_matching_reservation(cpu, addr);
+@@ -296,9 +329,7 @@ static GXRUNTIME_ALWAYS_INLINE void mem_write8(CPUState* cpu, u32 addr, u8 value
+     u32 offset;
+     u8* ptr = get_ram_ptr(cpu, addr, 1, &offset);
+     if (ptr == NULL) {
+-        if (cpu->external_write) {
+-            cpu->external_write(cpu, addr, value, 1);
+-        }
++        mem_write_external(cpu, addr, value, 1);
+         return;
+     }
+     clear_matching_reservation(cpu, addr);
+@@ -406,7 +437,7 @@ void ppc_lazy_fp_set_enabled(bool enabled);
+ extern bool g_ppc_lazy_fp_enabled;
+ bool ppc_fp_raise_unavailable(CPUState* cpu, u32 cia);
+ 
+-static inline bool ppc_fp_available_inline(CPUState* cpu, u32 cia) {
++static GXRUNTIME_ALWAYS_INLINE bool ppc_fp_available_inline(CPUState* cpu, u32 cia) {
+     if (!g_ppc_lazy_fp_enabled || (cpu->msr & PPC_MSR_FP))
+         return true;
+     return ppc_fp_raise_unavailable(cpu, cia);
+@@ -434,8 +465,8 @@ bool ppc_psq_store(CPUState* cpu, u8 frS, u32 ea, bool w, u8 gqr, bool indexed,
+  * The win is bigger than skipping a call: at every generated site w, gqr_index,
+  * indexed and cia are literals, so inlining lets the compiler fold the LSQE
+  * test and the w branch away per site, which it cannot do across a call. */
+-static inline bool ppc_psq_load_inline(CPUState* cpu, u8 frD, u32 ea, bool w,
+-                                       u8 gqr_index, bool indexed, u32 cia) {
++static GXRUNTIME_ALWAYS_INLINE bool ppc_psq_load_inline(CPUState* cpu, u8 frD, u32 ea, bool w,
++                                                        u8 gqr_index, bool indexed, u32 cia) {
+     const u32 gqr = cpu->gqr[gqr_index & 7u];
+     if (((gqr >> 16) & 7u) == 0u && (indexed || (cpu->hid2 & PPC_HID2_LSQE) != 0u)) {
+         cpu->fpr[frD] = f64_value(convert_to_double(mem_read32(cpu, ea)));
+@@ -445,8 +476,8 @@ static inline bool ppc_psq_load_inline(CPUState* cpu, u8 frD, u32 ea, bool w,
+     return ppc_psq_load(cpu, frD, ea, w, gqr_index, indexed, cia);
+ }
+ 
+-static inline bool ppc_psq_store_inline(CPUState* cpu, u8 frS, u32 ea, bool w,
+-                                        u8 gqr_index, bool indexed, u32 cia) {
++static GXRUNTIME_ALWAYS_INLINE bool ppc_psq_store_inline(CPUState* cpu, u8 frS, u32 ea, bool w,
++                                                         u8 gqr_index, bool indexed, u32 cia) {
+     const u32 gqr = cpu->gqr[gqr_index & 7u];
+     if ((gqr & 7u) == 0u && (indexed || (cpu->hid2 & PPC_HID2_LSQE) != 0u)) {
+         mem_write32(cpu, ea, convert_to_single_ftz(f64_bits(cpu->fpr[frS])));
+@@ -468,6 +499,7 @@ void ppc_memory_fence(void);
+ 
+ #if defined(GXRUNTIME_INLINE_FLOAT) && !defined(__cplusplus)
+ #include "core/cpu_float_inline.h"
++#include "core/cpu_natives.h"
+ #endif
+ 
+ #undef GXRUNTIME_ALWAYS_INLINE
+diff --git a/GXRuntime/include/core/cpu_float_inline.h b/GXRuntime/include/core/cpu_float_inline.h
+index 036cda4..fc20a93 100644
+--- a/GXRuntime/include/core/cpu_float_inline.h
++++ b/GXRuntime/include/core/cpu_float_inline.h
+@@ -20,7 +20,14 @@
+ 
+ #include "core/host_math.h"
+ 
++/* Forced: clang (and gcc in the larger chunks) otherwise keeps these out of
++ * line in the big generated functions, where the call costs as much as the
++ * work and the literal register numbers cannot fold. */
++#if defined(__GNUC__) || defined(__clang__)
++#define GX_FI_INLINE static inline __attribute__((always_inline))
++#else
+ #define GX_FI_INLINE static inline
++#endif
+ 
+ #define GX_FI_FPSCR_NI 0x00000004u
+ #define GX_FI_FPSCR_FI 0x00020000u
+diff --git a/GXRuntime/include/core/cpu_natives.h b/GXRuntime/include/core/cpu_natives.h
+new file mode 100644
+index 0000000..ca10b75
+--- /dev/null
++++ b/GXRuntime/include/core/cpu_natives.h
+@@ -0,0 +1,520 @@
++#ifndef GXRUNTIME_CPU_NATIVES_H
++#define GXRUNTIME_CPU_NATIVES_H
++
++/* Native versions of a few small, very hot guest routines, for generated code
++ * only (included with cpu_float_inline.h).
++ *
++ * The recompiler emits a call to one of these at a function's entry when the
++ * function's instruction words match the routine the native was written for
++ * (DolRecomp's emitter checks a hash of the words). The native then does the
++ * whole call: it leaves every register, every FPSCR and CR bit, XER[CA], the
++ * stack memory and the cycle count exactly as the generated code would, and the
++ * caller returns to LR.
++ *
++ * The work is done on locals, so the host compiler keeps the guest registers in
++ * host registers for the length of the routine instead of loading and storing
++ * CPUState around every instruction. Floating point uses the same host
++ * operations as the gx_fi fast paths in cpu_float_inline.h, so the rounding is
++ * the same.
++ *
++ * A native returns false, before changing anything but stack words it would
++ * write again with the same values, whenever the generated code would leave
++ * those fast paths (a NaN, an infinity, a denormal operand, the FPU
++ * unavailable, a quantised GQR, a stack outside RAM). The generated code then
++ * runs as usual, so the rare cases keep their exact behaviour.
++ *
++ * Routines:
++ *   floor   -- fdlibm floor(double).
++ *   sincos  -- a single-precision sine/cosine approximation: |x| scaled by a
++ *              constant, floor() for the period, then a polynomial whose
++ *              coefficients the routine builds on its own stack. The two entry
++ *              points differ only in a first subtraction, the order of the stack
++ *              words and which registers hold the intermediate terms.
++ * The constants are read from guest memory at run time, as the guest does. */
++
++#define GXN_FPSCR_FPRF_MASK (0x1Fu << 12)
++
++typedef struct GxnFp {
++    u32 fpscr;
++    u32 cr;
++    u32 xer;
++} GxnFp;
++
++static inline void gxn_set_fprf(GxnFp* s, u32 value) {
++    s->fpscr = (s->fpscr & ~GXN_FPSCR_FPRF_MASK) | ((value & 0x1Fu) << 12);
++}
++
++static inline bool gxn_fadd(GxnFp* s, f64 a, f64 b, f64* out) {
++    const f64 sum = a + b;
++    if (!gx_fi_finite(sum))
++        return false;
++    *out = sum;
++    gxn_set_fprf(s, gx_fi_classify_f64(sum));
++    return true;
++}
++
++/* fcmpo crfd, a, b */
++static inline bool gxn_fcmpo(GxnFp* s, u32 crfd, f64 a, f64 b) {
++    if (a != a || b != b)
++        return false;
++    const u32 compare = a < b ? 0x8u : (a > b ? 0x4u : 0x2u);
++    s->fpscr = (s->fpscr & ~(0xFu << 12)) | (compare << 12);
++    const u32 shift = 4u * (7u - crfd);
++    s->cr = (s->cr & ~(0xFu << shift)) | (compare << shift);
++    return true;
++}
++
++static inline f64 gxn_fabs(f64 value) {
++    return f64_value(f64_bits(value) & 0x7FFFFFFFFFFFFFFFull);
++}
++
++static inline void gxn_cmp_signed(GxnFp* s, u32 crfd, s32 a, s32 b) {
++    u32 bits = a < b ? 0x8u : (a > b ? 0x4u : 0x2u);
++    bits |= (s->xer >> 31) & 1u;
++    const u32 shift = 4u * (7u - crfd);
++    s->cr = (s->cr & ~(0xFu << shift)) | (bits << shift);
++}
++
++static inline void gxn_cmp_unsigned(GxnFp* s, u32 crfd, u32 a, u32 b) {
++    u32 bits = a < b ? 0x8u : (a > b ? 0x4u : 0x2u);
++    bits |= (s->xer >> 31) & 1u;
++    const u32 shift = 4u * (7u - crfd);
++    s->cr = (s->cr & ~(0xFu << shift)) | (bits << shift);
++}
++
++static inline u32 gxn_sraw(GxnFp* s, u32 value, u32 amount) {
++    const u32 sh = amount & 0x3Fu;
++    u32 result;
++    bool ca = false;
++    if (sh == 0) {
++        result = value;
++    } else if (sh > 31) {
++        result = (value & 0x80000000u) ? 0xFFFFFFFFu : 0u;
++        ca = (value & 0x80000000u) != 0;
++    } else {
++        result = (u32)((s32)value >> sh);
++        ca = (value & 0x80000000u) && ((value << (32u - sh)) != 0);
++    }
++    s->xer = (s->xer & ~0x20000000u) | (ca ? 0x20000000u : 0u);
++    return result;
++}
++
++static inline bool gxn_cr_bit(const GxnFp* s, u32 bit) {
++    return (s->cr & (0x80000000u >> bit)) != 0;
++}
++
++/* The guest's routines touch only their own stack frames: plain RAM at
++ * [low, high), written straight through one host pointer with what
++ * mem_write32/64 would do besides (the reservation and the write journal). */
++typedef struct GxnStack {
++    CPUState* cpu;
++    u8* host;
++    u32 low;
++    u32 offset;
++} GxnStack;
++
++static inline bool gxn_stack_open(CPUState* cpu, GxnStack* st, u32 low, u32 high) {
++    u32 offset;
++    u8* host = high > low ? get_ram_ptr(cpu, low, high - low, &offset) : NULL;
++    if (!host)
++        return false;
++    st->cpu = cpu;
++    st->host = host;
++    st->low = low;
++    st->offset = offset;
++    return true;
++}
++
++static inline void gxn_stack_note(GxnStack* st, u32 addr, u32 size) {
++    clear_matching_reservation(st->cpu, addr);
++    if (g_mem_write_journal && st->offset != (u32)-1)
++        g_mem_write_journal(st->offset + (addr - st->low), size, g_mem_write_journal_user);
++}
++
++static inline void gxn_w32(GxnStack* st, u32 addr, u32 value) {
++    gxn_stack_note(st, addr, 4);
++    write_be32(st->host + (addr - st->low), value);
++}
++
++static inline void gxn_w64(GxnStack* st, u32 addr, u64 value) {
++    gxn_stack_note(st, addr, 8);
++    write_be64(st->host + (addr - st->low), value);
++}
++
++static inline bool gxn_fp_usable(CPUState* cpu) {
++    return !g_ppc_lazy_fp_enabled || (cpu->msr & PPC_MSR_FP);
++}
++
++static inline f64 gxn_lfs(CPUState* cpu, u32 addr) {
++    return f64_value(convert_to_double(mem_read32(cpu, addr)));
++}
++
++/* Value-only forms of the single-precision ops, for a run of them whose FPSCR
++ * effects the caller works out once at the end. False where the gx_fi fast
++ * path would hand over to the full helper. */
++static inline f32 gxn_single(bool ni, f64 value) {
++    if (ni) {
++        const u64 no_sign = f64_bits(value) & 0x7FFFFFFFFFFFFFFFull;
++        if (no_sign < 0x3810000000000000ull)
++            return f32_value((u32)((f64_bits(value) & 0x8000000000000000ull) >> 32));
++    }
++    return (f32)value;
++}
++
++static inline bool gxn_q_fsubs(bool ni, f64 a, f64 b, f64* out) {
++    const f64 diff = a - b;
++    if (!gx_fi_finite(diff))
++        return false;
++    *out = (f64)gxn_single(ni, diff);
++    return true;
++}
++
++static inline bool gxn_q_fmuls(bool ni, f64 a, f64 c, f64* out) {
++    f64 c_value;
++    f64 product;
++    if (!gx_fi_round_c(c, &c_value) || !gx_fi_finite(product = a * c_value))
++        return false;
++    *out = (f64)gxn_single(ni, product);
++    return true;
++}
++
++/* fmadds d = a * c + b; rounds to single without FPSCR[NI], as gx_fi_fma. */
++static inline bool gxn_q_fmadds(f64 a, f64 c, f64 b, f64* out) {
++    f64 rounded_c;
++    if (!gx_fi_finite(a) || !gx_fi_finite(b) || !gx_fi_finite(c) ||
++        !gx_fi_round_c(c, &rounded_c) || !gx_fi_finite(rounded_c))
++        return false;
++    f64 result = fma(a, rounded_c, b);
++    u64 bits = f64_bits(result);
++    if ((bits & 0x000000001FFFFFFFull) == 0x0000000010000000ull) {
++        const f64 a_prime = b - result;
++        const f64 b_prime = result + a_prime;
++        const f64 error = fma(a, rounded_c, a_prime) + (b - b_prime);
++        if (error != 0.0) {
++            if ((error > 0.0) == (result > 0.0)) bits++;
++            else bits--;
++            result = f64_value(bits);
++        }
++    }
++    *out = (f64)(f32)result;
++    return true;
++}
++
++/* The floor body on the caller's locals, with the frame at sp-16 inside `st`.
++ * f1 in and out. Writes r0, r3-r7, cr0, cr1, XER[CA], FPSCR's FPRF, f0 and f2
++ * (paired lane 0 only), and the frame's words. Returns the cycles spent, 0 to
++ * bail out. */
++typedef struct GxnFloorRegs {
++    u32 r0, r3, r4, r5, r6, r7;
++    f64 f0, f1, f2;
++} GxnFloorRegs;
++
++static inline u32 gxn_floor_body(CPUState* cpu, GxnFp* s, GxnStack* st, u32 sp, GxnFloorRegs* g) {
++    const u32 frame = sp - 16u;
++    const u32 r2 = cpu->gpr[2];
++    u32 cycles = 8;
++    const u64 in_bits = f64_bits(g->f1);
++    gxn_w32(st, frame, sp);
++    gxn_w64(st, frame + 8u, in_bits);
++    g->r5 = (u32)(in_bits >> 32);
++    g->r6 = (u32)in_bits;
++    g->r3 = ((g->r5 << 12) | (g->r5 >> 20)) & 0x000007FFu;
++    g->r7 = g->r3 + (u32)-1023;
++    gxn_cmp_signed(s, 1, (s32)g->r7, 20);
++
++#define GXN_FLOOR_ROUND_TEST()                                                   \
++    do {                                                                         \
++        g->f2 = f64_value(mem_read64(cpu, r2 + (u32)(s32)-27456));               \
++        g->f0 = f64_value(mem_read64(cpu, r2 + (u32)(s32)-27448));               \
++        if (!gxn_fadd(s, g->f2, g->f1, &g->f1) || !gxn_fcmpo(s, 0, g->f1, g->f0)) \
++            return 0;                                                            \
++    } while (0)
++
++    if (gxn_cr_bit(s, 4)) { /* j0 < 20 */
++        cycles += 2;
++        gxn_cmp_signed(s, 0, (s32)g->r7, 0);
++        if (gxn_cr_bit(s, 0)) { /* j0 < 0 */
++            cycles += 5;
++            GXN_FLOOR_ROUND_TEST();
++            if (!gxn_cr_bit(s, 1))
++                goto store;
++            cycles += 2;
++            gxn_cmp_signed(s, 0, (s32)g->r5, 0);
++            if (!gxn_cr_bit(s, 0)) {
++                cycles += 3;
++                g->r6 = 0;
++                g->r5 = 0;
++                goto store;
++            }
++            cycles += 3;
++            g->r0 = g->r5 & 0x7FFFFFFFu;
++            g->r0 |= g->r6;
++            gxn_cmp_signed(s, 0, (s32)g->r0, 0);
++            if (gxn_cr_bit(s, 2))
++                goto store;
++            cycles += 3;
++            g->r5 = 0xBFF00000u;
++            g->r6 = 0;
++            goto store;
++        }
++        cycles += 6;
++        g->r3 = 0x00100000u;
++        g->r0 = g->r3 - 1u;
++        g->r4 = gxn_sraw(s, g->r0, g->r7);
++        g->r0 = g->r5 & g->r4;
++        g->r0 = g->r6 | g->r0;
++        gxn_cmp_signed(s, 0, (s32)g->r0, 0);
++        if (gxn_cr_bit(s, 2)) {
++            cycles += 1;
++            goto done;
++        }
++        cycles += 5;
++        GXN_FLOOR_ROUND_TEST();
++        if (!gxn_cr_bit(s, 1))
++            goto store;
++        cycles += 2;
++        gxn_cmp_signed(s, 0, (s32)g->r5, 0);
++        if (gxn_cr_bit(s, 0)) {
++            cycles += 2;
++            g->r0 = gxn_sraw(s, g->r3, g->r7);
++            g->r5 += g->r0;
++        }
++        cycles += 3;
++        g->r5 &= ~g->r4;
++        g->r6 = 0;
++        goto store;
++    }
++
++    cycles += 2;
++    gxn_cmp_signed(s, 0, (s32)g->r7, 51);
++    if (gxn_cr_bit(s, 1)) { /* j0 > 51 */
++        cycles += 2;
++        gxn_cmp_signed(s, 0, (s32)g->r7, 1024);
++        if (!gxn_cr_bit(s, 2))
++            goto done;
++        cycles += 2;
++        if (!gxn_fadd(s, g->f1, g->f1, &g->f1))
++            return 0;
++        goto done;
++    }
++    cycles += 5;
++    g->r0 = g->r7 + (u32)-20;
++    g->r3 = 0xFFFFFFFFu;
++    {
++        const u32 sh = g->r0 & 0x3Fu;
++        g->r4 = sh > 31 ? 0u : (g->r3 >> sh);
++    }
++    g->r0 = g->r6 & g->r4;
++    gxn_cmp_signed(s, 0, (s32)g->r0, 0);
++    if (gxn_cr_bit(s, 2)) {
++        cycles += 1;
++        goto done;
++    }
++    cycles += 5;
++    GXN_FLOOR_ROUND_TEST();
++    if (!gxn_cr_bit(s, 1))
++        goto store;
++    cycles += 2;
++    gxn_cmp_signed(s, 0, (s32)g->r5, 0);
++    if (gxn_cr_bit(s, 0)) {
++        cycles += 1;
++        if (gxn_cr_bit(s, 6)) {
++            cycles += 2;
++            g->r5 += 1u;
++        } else {
++            cycles += 6;
++            {
++                const u64 res = (u64)52u + (u64)(~g->r7) + 1u;
++                g->r0 = (u32)res;
++                s->xer = (s->xer & ~0x20000000u) | (((u32)(res >> 32) & 1u) << 29);
++            }
++            g->r3 = 1;
++            {
++                const u32 sh = g->r0 & 0x3Fu;
++                g->r0 = sh > 31 ? 0u : (g->r3 << sh);
++            }
++            g->r0 = g->r6 + g->r0;
++            gxn_cmp_unsigned(s, 0, g->r0, g->r6);
++            if (gxn_cr_bit(s, 0)) {
++                cycles += 1;
++                g->r5 += 1u;
++            }
++            cycles += 1;
++            g->r6 = g->r0;
++        }
++    }
++    cycles += 1;
++    g->r6 &= ~g->r4;
++
++store:
++    cycles += 3;
++    gxn_w32(st, frame + 8u, g->r5);
++    gxn_w32(st, frame + 12u, g->r6);
++    g->f1 = f64_value(((u64)g->r5 << 32) | g->r6);
++done:
++    cycles += 2;
++    return cycles;
++#undef GXN_FLOOR_ROUND_TEST
++}
++
++/* fdlibm floor, called on its own. */
++static inline bool gx_native_floor(CPUState* cpu) {
++    const u32 sp = cpu->gpr[1];
++    GxnStack st;
++    if (!gxn_fp_usable(cpu) || !gxn_stack_open(cpu, &st, sp - 16u, sp))
++        return false;
++    GxnFp s = {cpu->fpscr, cpu->cr, cpu->xer};
++    GxnFloorRegs g = {cpu->gpr[0], cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7],
++                      cpu->fpr[0], cpu->fpr[1], cpu->fpr[2]};
++    const u32 cycles = gxn_floor_body(cpu, &s, &st, sp, &g);
++    if (cycles == 0)
++        return false;
++    cpu->gpr[0] = g.r0;
++    cpu->gpr[3] = g.r3;
++    cpu->gpr[4] = g.r4;
++    cpu->gpr[5] = g.r5;
++    cpu->gpr[6] = g.r6;
++    cpu->gpr[7] = g.r7;
++    cpu->fpr[0] = g.f0;
++    cpu->fpr[1] = g.f1;
++    cpu->fpr[2] = g.f2;
++    cpu->fpscr = s.fpscr;
++    cpu->cr = s.cr;
++    cpu->xer = s.xer;
++    cpu->downcount -= cycles;
++    return true;
++}
++
++/* The sine/cosine pair. `cosine` selects the second entry point.
++ *
++ * FPSCR is worked out once: every op here rewrites FPRF, the multiplies after
++ * the frsp clear FI and FR, and the frsp's inexact result is the only sticky
++ * change (XX, FX, then VX and FEX recomputed from bits nothing here touches).
++ * So the final FPSCR is the entry one with the frsp's sticky bits, FI and FR
++ * clear and FPRF from the last fmadds. */
++static inline bool gxn_sincos(CPUState* cpu, bool cosine) {
++    const u32 sp = cpu->gpr[1];
++    const u32 frame = sp - 48u;
++    const u32 gqr0 = cpu->gqr[0];
++    GxnStack st;
++    if (!gxn_fp_usable(cpu) || (gqr0 & 7u) != 0u || ((gqr0 >> 16) & 7u) != 0u ||
++        (cpu->hid2 & PPC_HID2_LSQE) == 0u || !gxn_stack_open(cpu, &st, frame - 16u, sp + 8u))
++        return false;
++
++    const u32 r2 = cpu->gpr[2];
++    const u32 lr = cpu->lr;
++    const u32 fpscr_in = cpu->fpscr;
++    const bool ni = (fpscr_in & GX_FI_FPSCR_NI) != 0;
++    GxnFp s = {fpscr_in, cpu->cr, cpu->xer};
++    const f64 f31 = cpu->fpr[31];
++    const u32 f31_pair1 = convert_to_single_ftz(f64_bits(cpu->ps1[31]));
++
++    /* Prologue: frame, saved LR, f31 saved as a double and as a pair. */
++    gxn_w32(&st, frame, sp);
++    gxn_w32(&st, frame + 52u, lr);
++    gxn_w64(&st, frame + 32u, f64_bits(f31));
++    gxn_w32(&st, frame + 40u, convert_to_single_ftz(f64_bits(f31)));
++    gxn_w32(&st, frame + 44u, f31_pair1);
++
++    const f64 scale = gxn_lfs(cpu, r2 + (u32)(s32)-32344);
++    f64 f1 = cpu->fpr[1];
++    if (!cosine) {
++        if (!gxn_q_fsubs(ni, f1, gxn_lfs(cpu, r2 + (u32)(s32)-32348), &f1))
++            return false;
++    }
++    f1 = gxn_fabs(f1);
++    f64 x;
++    if (!gxn_q_fmuls(ni, scale, f1, &x))
++        return false;
++    GxnFloorRegs g = {lr, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7],
++                      scale, x, 0.0};
++    const u32 floor_cycles = gxn_floor_body(cpu, &s, &st, frame, &g);
++    if (floor_cycles == 0)
++        return false;
++
++    const f64 fl_in = g.f1;
++    if (fl_in != fl_in)
++        return false;
++    const f32 fl_single = gxn_single(ni, fl_in);
++    const bool frsp_inexact = fl_in != (f64)fl_single;
++
++    /* The polynomial's coefficients, which the routine stores on its stack
++     * and loads back as singles. */
++    const u32 k0 = 0xC2255DE1u; /* (-15835 << 16) + 24033 */
++    const u32 k1 = 0x40C90FDBu; /* (16585 << 16) + 4059 */
++    const u32 k2 = 0x42A33458u; /* (17059 << 16) + 13400 */
++    const u32 k3 = 0xC2992663u; /* (-15719 << 16) + 9827 */
++    const u32 k4 = 0x421ED7BBu; /* (16927 << 16) - 10309 */
++    gxn_w32(&st, frame + (cosine ? 20u : 12u), k0);
++    gxn_w32(&st, frame + (cosine ? 24u : 8u), k1);
++    gxn_w32(&st, frame + 16u, k2);
++    gxn_w32(&st, frame + (cosine ? 12u : 20u), k3);
++    gxn_w32(&st, frame + (cosine ? 8u : 24u), k4);
++    const f64 a1 = f64_value(convert_to_double(k0));
++    const f64 a0 = f64_value(convert_to_double(k1));
++    const f64 a2 = f64_value(convert_to_double(k2));
++    const f64 a3 = f64_value(convert_to_double(k3));
++    const f64 a4 = f64_value(convert_to_double(k4));
++
++    f64 t, u, z, z2, z3, w, z5, z7, z9, acc1, acc2, acc3, acc4;
++    if (!gxn_q_fsubs(ni, x, (f64)fl_single, &t) ||
++        !gxn_q_fsubs(ni, t, gxn_lfs(cpu, r2 + (u32)(s32)-32720), &u))
++        return false;
++    u = gxn_fabs(u);
++    if (!gxn_q_fsubs(ni, u, gxn_lfs(cpu, r2 + (u32)(s32)-32704), &z) ||
++        !gxn_q_fmuls(ni, z, z, &z2) ||
++        !gxn_q_fmuls(ni, z, z2, &z3) ||
++        !gxn_q_fmuls(ni, a1, z3, &w) ||
++        !gxn_q_fmuls(ni, z3, z2, &z5) ||
++        !gxn_q_fmadds(a0, z, w, &acc1) ||
++        !gxn_q_fmuls(ni, z5, z2, &z7) ||
++        !gxn_q_fmadds(a2, z5, acc1, &acc2) ||
++        !gxn_q_fmuls(ni, z7, z2, &z9) ||
++        !gxn_q_fmadds(a3, z7, acc2, &acc3) ||
++        !gxn_q_fmadds(a4, z9, acc3, &acc4))
++        return false;
++
++    u32 fpscr = fpscr_in;
++    if (frsp_inexact) {
++        if ((fpscr & GX_FI_FPSCR_XX) != GX_FI_FPSCR_XX)
++            fpscr |= GX_FI_FPSCR_FX;
++        fpscr |= GX_FI_FPSCR_XX;
++        fpscr = (fpscr & ~GX_FI_FPSCR_VX) | ((fpscr & GX_FI_FPSCR_VX_ANY) ? GX_FI_FPSCR_VX : 0u);
++        fpscr = (fpscr & ~GX_FI_FPSCR_FEX) |
++                ((((fpscr >> 22) & fpscr & 0x000000F8u) != 0) ? GX_FI_FPSCR_FEX : 0u);
++    }
++    fpscr &= ~(GX_FI_FPSCR_FI | GX_FI_FPSCR_FR);
++    fpscr = (fpscr & ~GXN_FPSCR_FPRF_MASK) | (gx_fi_classify_f32((f32)acc4) << 12);
++
++    /* Commit. Register assignment per entry point:
++     *            sin   cos
++     *   z        f7    f5
++     *   z5       f5    f7
++     * f4 ends as z7, f3 as z9, f2 as acc2, f1 as acc4, f0 as a4, f6 as z2; f31
++     * comes back from the stack (its second lane through the single). */
++    cpu->gpr[0] = lr;
++    cpu->gpr[3] = 0x421F0000u;
++    cpu->gpr[4] = k3;
++    cpu->gpr[5] = g.r5;
++    cpu->gpr[6] = g.r6;
++    cpu->gpr[7] = g.r7;
++    cpu->fpr[0] = cpu->ps1[0] = a4;
++    cpu->fpr[1] = cpu->ps1[1] = acc4;
++    cpu->fpr[2] = cpu->ps1[2] = acc2;
++    cpu->fpr[3] = cpu->ps1[3] = z9;
++    cpu->fpr[4] = cpu->ps1[4] = z7;
++    cpu->fpr[5] = cpu->ps1[5] = cosine ? z : z5;
++    cpu->fpr[7] = cpu->ps1[7] = cosine ? z5 : z;
++    cpu->fpr[6] = cpu->ps1[6] = z2;
++    cpu->ps1[31] = f64_value(convert_to_double(f31_pair1));
++    cpu->fpscr = fpscr;
++    cpu->cr = s.cr;
++    cpu->xer = s.xer;
++    cpu->downcount -= (cosine ? 10u : 12u) + floor_cycles + 44u;
++    return true;
++}
++
++static inline bool gx_native_sin(CPUState* cpu) { return gxn_sincos(cpu, false); }
++static inline bool gx_native_cos(CPUState* cpu) { return gxn_sincos(cpu, true); }
++
++#endif /* GXRUNTIME_CPU_NATIVES_H */
+diff --git a/GXRuntime/include/core/types.h b/GXRuntime/include/core/types.h
+index e3fe16a..cb651ea 100644
+--- a/GXRuntime/include/core/types.h
++++ b/GXRuntime/include/core/types.h
+@@ -29,7 +29,17 @@ static inline s32 sign_extend(u32 value, int bits) {
+ }
+ 
+ // byte swap
+-static inline u16 bswap16(u16 v) {
++/* Always inlined: the generated code calls these at nearly every guest load
++ * and store. */
++#if defined(_MSC_VER) && !defined(__clang__)
++#define GX_TYPES_INLINE __forceinline
++#elif defined(__GNUC__) || defined(__clang__)
++#define GX_TYPES_INLINE inline __attribute__((always_inline))
++#else
++#define GX_TYPES_INLINE inline
++#endif
++
++static GX_TYPES_INLINE u16 bswap16(u16 v) {
+ #if defined(_MSC_VER)
+     return _byteswap_ushort(v);
+ #else
+@@ -37,7 +47,7 @@ static inline u16 bswap16(u16 v) {
+ #endif
+ }
+ 
+-static inline u32 bswap32(u32 v) {
++static GX_TYPES_INLINE u32 bswap32(u32 v) {
+     // so we can compile on msvc too
+ #if defined(_MSC_VER)
+     return _byteswap_ulong(v);
+@@ -46,7 +56,7 @@ static inline u32 bswap32(u32 v) {
+ #endif
+ }
+ 
+-static inline u64 bswap64(u64 v) {
++static GX_TYPES_INLINE u64 bswap64(u64 v) {
+ #if defined(_MSC_VER)
+     return _byteswap_uint64(v);
+ #else
+@@ -55,58 +65,58 @@ static inline u64 bswap64(u64 v) {
+ }
+ 
+ // big-endian read/write
+-static inline u16 read_be16(const u8* p) {
++static GX_TYPES_INLINE u16 read_be16(const u8* p) {
+     u16 v;
+     memcpy(&v, p, 2);
+     return bswap16(v);
+ }
+ 
+-static inline u32 read_be32(const u8* p) {
++static GX_TYPES_INLINE u32 read_be32(const u8* p) {
+     u32 v;
+     memcpy(&v, p, 4);
+     return bswap32(v);
+ }
+ 
+-static inline u64 read_be64(const u8* p) {
++static GX_TYPES_INLINE u64 read_be64(const u8* p) {
+     u64 v;
+     memcpy(&v, p, 8);
+     return bswap64(v);
+ }
+ 
+-static inline void write_be16(u8* p, u16 v) {
++static GX_TYPES_INLINE void write_be16(u8* p, u16 v) {
+     u16 swapped = bswap16(v);
+     memcpy(p, &swapped, 2);
+ }
+ 
+-static inline void write_be32(u8* p, u32 v) {
++static GX_TYPES_INLINE void write_be32(u8* p, u32 v) {
+     u32 swapped = bswap32(v);
+     memcpy(p, &swapped, 4);
+ }
+ 
+-static inline void write_be64(u8* p, u64 v) {
++static GX_TYPES_INLINE void write_be64(u8* p, u64 v) {
+     u64 swapped = bswap64(v);
+     memcpy(p, &swapped, 8);
+ }
+ 
+-static inline f32 f32_value(u32 bits) {
++static GX_TYPES_INLINE f32 f32_value(u32 bits) {
+     f32 value;
+     memcpy(&value, &bits, sizeof(value));
+     return value;
+ }
+ 
+-static inline u64 f64_bits(f64 value) {
++static GX_TYPES_INLINE u64 f64_bits(f64 value) {
+     u64 bits;
+     memcpy(&bits, &value, sizeof(bits));
+     return bits;
+ }
+ 
+-static inline f64 f64_value(u64 bits) {
++static GX_TYPES_INLINE f64 f64_value(u64 bits) {
+     f64 value;
+     memcpy(&value, &bits, sizeof(value));
+     return value;
+ }
+ 
+-static inline u64 convert_to_double(u32 value) {
++static GX_TYPES_INLINE u64 convert_to_double(u32 value) {
+     u64 x = value;
+     u64 exp = (x >> 23) & 0xFFu;
+     u64 frac = x & 0x007FFFFFu;
+@@ -144,7 +154,7 @@ static inline u32 convert_to_single(u64 x) {
+     }
+ }
+ 
+-static inline u32 convert_to_single_ftz(u64 x) {
++static GX_TYPES_INLINE u32 convert_to_single_ftz(u64 x) {
+     u32 exp = (u32)((x >> 52) & 0x7FFu);
+     if (exp > 896 || (x & ~0x8000000000000000ull) == 0)
+         return (u32)(((x >> 32) & 0xC0000000u) | ((x >> 29) & 0x3FFFFFFFu));
+diff --git a/Source/Core/Core/HW/GPFifo.cpp b/Source/Core/Core/HW/GPFifo.cpp
+index 0de434b..2fdecbd 100644
+--- a/Source/Core/Core/HW/GPFifo.cpp
++++ b/Source/Core/Core/HW/GPFifo.cpp
+@@ -111,6 +111,33 @@ void GPFifoManager::UpdateGatherPipe()
+   SetGatherPipeCount(pipe_count);
+ }
+ 
++void GPFifoManager::FlushGatherPipeBatched()
++{
++  size_t pipe_count = GetGatherPipeCount();
++  if (pipe_count < GATHER_PIPE_SIZE)
++    return;
++
++  auto& memory = m_system.GetMemory();
++  auto& processor_interface = m_system.GetProcessorInterface();
++  size_t processed = 0;
++  u32 bursts = 0;
++  for (; pipe_count >= GATHER_PIPE_SIZE; processed += GATHER_PIPE_SIZE, ++bursts)
++  {
++    memory.CopyToEmu(processor_interface.m_fifo_cpu_write_pointer, m_gather_pipe + processed,
++                     GATHER_PIPE_SIZE);
++    pipe_count -= GATHER_PIPE_SIZE;
++    if (processor_interface.m_fifo_cpu_write_pointer == processor_interface.m_fifo_cpu_end)
++      processor_interface.m_fifo_cpu_write_pointer = processor_interface.m_fifo_cpu_base;
++    else
++      processor_interface.m_fifo_cpu_write_pointer += GATHER_PIPE_SIZE;
++  }
++
++  memmove(m_gather_pipe, m_gather_pipe + processed, pipe_count);
++  SetGatherPipeCount(pipe_count);
++
++  m_system.GetCommandProcessor().GatherPipeBurstedMany(bursts);
++}
++
+ void GPFifoManager::FastCheckGatherPipe()
+ {
+   if (GetGatherPipeCount() >= GATHER_PIPE_SIZE)
+diff --git a/Source/Core/Core/HW/GPFifo.h b/Source/Core/Core/HW/GPFifo.h
+index 006c8ed..a10ce83 100644
+--- a/Source/Core/Core/HW/GPFifo.h
++++ b/Source/Core/Core/HW/GPFifo.h
+@@ -35,6 +35,10 @@ public:
+   void UpdateGatherPipe();
+   void CheckGatherPipe();
+   void FastCheckGatherPipe();
++  // Sends every full 32-byte block in the pipe with one
++  // CommandProcessor::GatherPipeBurstedMany call (the static recompiler lets
++  // up to a few hundred bytes collect before calling this).
++  void FlushGatherPipeBatched();
+ 
+   bool IsBNE() const;
+ 
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
+index cfa6a44..c9224d5 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
+@@ -142,6 +142,8 @@ private:
+   // CPUState hooks (module -> chassis environment). `cpu->external_user_data`
+   // is the StaticRecompCore*.
+   static u64 HookExternalRead(CPUState* cpu, u32 ea, u8 size);
++  static void GatherPipeBurst(CPUState* cpu);
++  static void FlushGuestGatherPipe(CPUState* cpu);
+   static void HookExternalWrite(CPUState* cpu, u32 ea, u64 value, u8 size);
+   static u32 HookExternalRead32(CPUState* cpu, u32 ea, u8 rid);
+   static void HookExternalWrite32(CPUState* cpu, u32 ea, u32 value, u8 rid);
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
+index 7b3d845..171c1cd 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
+@@ -28,6 +28,7 @@ bool StaticRecompCore::HookHostCall(CPUState* cpu, u32 address)
+ 
+ u64 StaticRecompCore::HookExternalRead(CPUState* cpu, u32 ea, u8 size)
+ {
++  FlushGuestGatherPipe(cpu);
+   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
+   ea = core->TranslateRelAddress(ea);
+   if (ea == 0)
+@@ -62,6 +63,27 @@ u64 StaticRecompCore::HookExternalRead(CPUState* cpu, u32 ea, u8 size)
+   return value;
+ }
+ 
++// Generated code stores to the graphics FIFO straight into GPFifo's buffer
++// (CPUState::gather_pipe_ptr) and calls this once a few hundred bytes have
++// collected; the full 32-byte blocks go on together.
++void StaticRecompCore::GatherPipeBurst(CPUState* cpu)
++{
++  auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
++  core->m_system.GetGPFifo().FlushGatherPipeBatched();
++}
++
++// Before any other hardware access, and whenever native code hands back to
++// the chassis, the blocks still collecting go on, so the GPU and anything
++// reading its registers (or WPAR's buffer-not-empty bit) see them as a
++// burst-per-32-bytes pipe would.
++void StaticRecompCore::FlushGuestGatherPipe(CPUState* cpu)
++{
++  if (cpu->gather_pipe_ptr)
++    static_cast<StaticRecompCore*>(cpu->external_user_data)
++        ->m_system.GetGPFifo()
++        .FlushGatherPipeBatched();
++}
++
+ void StaticRecompCore::HookExternalWrite(CPUState* cpu, u32 ea, u64 value, u8 size)
+ {
+   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
+@@ -101,6 +123,7 @@ void StaticRecompCore::HookExternalWrite(CPUState* cpu, u32 ea, u64 value, u8 si
+     }
+   }
+ 
++  FlushGuestGatherPipe(cpu);
+   core->PropagateGuestMSR();
+   auto& mmu = core->m_system.GetMMU();
+   if (core->m_lockstep_verifier->m_ls_journaling &&
+@@ -130,6 +153,7 @@ void StaticRecompCore::HookExternalWrite(CPUState* cpu, u32 ea, u64 value, u8 si
+ 
+ u32 StaticRecompCore::HookExternalRead32(CPUState* cpu, u32 ea, u8 rid)
+ {
++  FlushGuestGatherPipe(cpu);
+   // eciwx external-control read. EAR-enable and alignment were checked by the
+   // generated helper; Dolphin's interpreter services the access as a plain
+   // MMU read (the rid is carried in EAR only).
+@@ -148,6 +172,7 @@ u32 StaticRecompCore::HookExternalRead32(CPUState* cpu, u32 ea, u8 rid)
+ 
+ void StaticRecompCore::HookExternalWrite32(CPUState* cpu, u32 ea, u32 value, u8 rid)
+ {
++  FlushGuestGatherPipe(cpu);
+   // ecowx external-control write; see HookExternalRead32.
+   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
+   ea = core->TranslateRelAddress(ea);
+@@ -180,6 +205,7 @@ void* StaticRecompCore::HookExternalPointer(CPUState* cpu, u32 ea, u32 size)
+ 
+ u32 StaticRecompCore::HookSPRRead(CPUState* cpu, u16 spr, u32 cia)
+ {
++  FlushGuestGatherPipe(cpu);
+   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
+   auto& ppc = core->m_system.GetPPCState();
+   if (spr >= 1024)
+@@ -218,6 +244,7 @@ u32 StaticRecompCore::HookSPRRead(CPUState* cpu, u16 spr, u32 cia)
+ 
+ void StaticRecompCore::HookSPRWrite(CPUState* cpu, u16 spr, u32 value, u32 cia)
+ {
++  FlushGuestGatherPipe(cpu);
+   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
+   auto& system = core->m_system;
+   auto& ppc = system.GetPPCState();
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+index 425b763..b8b4298 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+@@ -170,12 +170,37 @@ void StaticRecompCore::Run()
+     m_guest.direct_chunk_count = static_cast<u32>(m_direct_chunks.size());
+   };
+ 
++  // Stores to the graphics FIFO (effective page 0xCC008000) go straight
++  // into GPFifo's buffer from generated code, as Dolphin's JITs do, instead
++  // of through HookExternalWrite. Not with rel modules (HookExternalWrite
++  // translates their addresses) or the lockstep verifier (it journals them).
++  // Bytes the generated code lets collect before sending them on (the
++  // buffer holds 512; a store adds at most 8 past this).
++  static constexpr size_t kGuestGatherPipeBatch = 256;
++  const auto publish_gather_pipe = [&] {
++    auto& ppc_state = m_system.GetPPCState();
++    if (m_module_active && !m_has_rel_modules && !lockstep_enabled &&
++        ppc_state.gather_pipe_base_ptr != nullptr)
++    {
++      m_guest.gather_pipe_ptr = &ppc_state.gather_pipe_ptr;
++      m_guest.gather_pipe_flush_at = ppc_state.gather_pipe_base_ptr + kGuestGatherPipeBatch;
++      m_guest.gather_pipe_burst = &StaticRecompCore::GatherPipeBurst;
++    }
++    else
++    {
++      m_guest.gather_pipe_ptr = nullptr;
++      m_guest.gather_pipe_flush_at = nullptr;
++      m_guest.gather_pipe_burst = nullptr;
++    }
++  };
++
+   while (*state_ptr == CPU::State::Running)
+   {
+     core_timing.Advance();
+     const std::string current_game_id = SConfig::GetInstance().GetGameID();
+     m_module_active = m_module && (current_game_id.empty() || current_game_id == m_module->game_id);
+     publish_direct_chunks();
++    publish_gather_pipe();
+ 
+     do
+     {
+@@ -210,6 +235,12 @@ void StaticRecompCore::Run()
+             ResolveNativeAddress(runtime_dispatch_address, &linked_dispatch_address, nullptr);
+           m_guest.pc = linked_dispatch_address;
+           m_module->dispatch(&m_guest, linked_dispatch_address);
++          // The FIFO bytes the guest wrote stay in the pipe across dispatches
++          // (up to kGuestGatherPipeBatch, when it bursts itself): every
++          // hardware access flushes them first (the Hook* functions), and so
++          // does leaving this loop and going idle below. Flushing here, after
++          // every return to the dispatcher, sent most of them on one 32-byte
++          // block at a time, each through the CP's shared state.
+           if (m_has_rel_modules)
+             m_guest.pc = TranslateRelAddress(m_guest.pc);
+           ++m_native_dispatches;
+@@ -238,6 +269,7 @@ void StaticRecompCore::Run()
+           // Idle loop skipping for configured target loops (e.g. Wii Menu OSIdleThread)
+           if (m_guest.pc == m_idle_pc && m_idle_pc != 0)
+           {
++            FlushGuestGatherPipe(&m_guest);
+             m_system.GetCoreTiming().Idle();
+           }
+ 
+@@ -260,6 +292,7 @@ void StaticRecompCore::Run()
+         } while (m_module_active && fast_dispatchable_at(m_guest.pc) &&
+                  !(m_guest.host_call && IsHostCallAddress(m_guest.pc)) && ppc.downcount > 0 &&
+                  *state_ptr == CPU::State::Running);
++        FlushGuestGatherPipe(&m_guest);
+         SyncOut();
+         if ((ppc.Exceptions & SYNC_EXCEPTION_MASK) != 0)
+           power_pc.CheckExceptions();
+diff --git a/Source/Core/VideoCommon/CommandProcessor.cpp b/Source/Core/VideoCommon/CommandProcessor.cpp
+index 1dbf466..7b08c47 100644
+--- a/Source/Core/VideoCommon/CommandProcessor.cpp
++++ b/Source/Core/VideoCommon/CommandProcessor.cpp
+@@ -336,6 +336,51 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
+   mmio->Register(base | FIFO_READ_POINTER_HI, fifo_read_hi_r, fifo_read_hi_w);
+ }
+ 
++void CommandProcessorManager::GatherPipeBurstedMany(u32 count)
++{
++  if (count == 0)
++    return;
++  // Unlinked (rare): each burst as before.
++  if (count == 1 || !m_cp_ctrl_reg.GPLinkEnable)
++  {
++    for (u32 i = 0; i < count; ++i)
++      GatherPipeBursted();
++    return;
++  }
++
++  SetCPStatusFromCPU();
++
++  auto& processor_interface = m_system.GetProcessorInterface();
++  for (u32 i = 0; i < count; ++i)
++  {
++    if (m_fifo.CPWritePointer.load(std::memory_order_relaxed) ==
++        m_fifo.CPEnd.load(std::memory_order_relaxed))
++    {
++      m_fifo.CPWritePointer.store(m_fifo.CPBase, std::memory_order_relaxed);
++    }
++    else
++    {
++      m_fifo.CPWritePointer.fetch_add(GPFifo::GATHER_PIPE_SIZE, std::memory_order_relaxed);
++    }
++  }
++
++  if (m_cp_ctrl_reg.GPReadEnable && m_cp_ctrl_reg.GPLinkEnable)
++  {
++    processor_interface.m_fifo_cpu_write_pointer =
++        m_fifo.CPWritePointer.load(std::memory_order_relaxed);
++    processor_interface.m_fifo_cpu_base = m_fifo.CPBase.load(std::memory_order_relaxed);
++    processor_interface.m_fifo_cpu_end = m_fifo.CPEnd.load(std::memory_order_relaxed);
++  }
++
++  if (m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) != 0)
++    m_system.GetCoreTiming().ForceExceptionCheck(0);
++
++  m_fifo.CPReadWriteDistance.fetch_add(GPFifo::GATHER_PIPE_SIZE * count,
++                                       std::memory_order_seq_cst);
++
++  m_system.GetFifo().RunGpu();
++}
++
+ void CommandProcessorManager::GatherPipeBursted()
+ {
+   SetCPStatusFromCPU();
+diff --git a/Source/Core/VideoCommon/CommandProcessor.h b/Source/Core/VideoCommon/CommandProcessor.h
+index 976592c..5bd3a93 100644
+--- a/Source/Core/VideoCommon/CommandProcessor.h
++++ b/Source/Core/VideoCommon/CommandProcessor.h
+@@ -172,6 +172,9 @@ public:
+   void SetCPStatusFromGPU();
+   void SetCPStatusFromCPU();
+   void GatherPipeBursted();
++  // `count` 32-byte bursts at once (the static recompiler's batched gather
++  // pipe): one FIFO distance update and one GPU wake-up instead of one each.
++  void GatherPipeBurstedMany(u32 count);
+   void UpdateInterrupts(u64 userdata);
+   void UpdateInterruptsFromVideoBackend(u64 userdata);
+ 

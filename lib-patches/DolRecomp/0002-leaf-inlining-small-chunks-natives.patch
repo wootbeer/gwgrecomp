@@ -1,0 +1,367 @@
+diff --git a/src/app/pipeline.c b/src/app/pipeline.c
+index ff4850c..6215c4e 100644
+--- a/src/app/pipeline.c
++++ b/src/app/pipeline.c
+@@ -32,7 +32,7 @@
+ #include <process.h>
+ #endif
+ 
+-#define DOLC_DEFAULT_CHUNK_INSTRUCTIONS 4096u
++#define DOLC_DEFAULT_CHUNK_INSTRUCTIONS 512u
+ 
+ static u32 c_chunk_instructions(void) {
+     const char* configured = getenv("DOLRECOMP_C_CHUNK_INSTRUCTIONS");
+@@ -1489,6 +1489,12 @@ int emit_code_sections_split(const LoadedCodeSection* sections,
+         }
+     }
+     emit_set_chunk_table(chunk_table_starts, chunk_table_ends, chunk_table_count);
++    emit_clear_code_regions();
++    for (u32 s = 0; s < section_count; s++) {
++        if (sections[s].size != 0 && sections[s].data &&
++            sections[s].embedded_data_mode == EMBEDDED_DATA_DOL)
++            emit_add_code_region(sections[s].address, sections[s].data, sections[s].size);
++    }
+ 
+     for (u32 s = 0; s < section_count; s++) {
+         const LoadedCodeSection* section = &sections[s];
+@@ -1693,6 +1699,7 @@ int emit_code_sections_split(const LoadedCodeSection* sections,
+     smc_analysis_free(&smc);
+     function_list_free(&funcs);
+     emit_set_chunk_table(NULL, NULL, 0);
++    emit_clear_code_regions();
+     free(chunk_table_starts);
+     free(chunk_table_ends);
+     fprintf(manifest, "\n// %u C files\n", file_count);
+diff --git a/src/backend/emitter.c b/src/backend/emitter.c
+index 3b3b433..9f6c02b 100644
+--- a/src/backend/emitter.c
++++ b/src/backend/emitter.c
+@@ -3,6 +3,8 @@
+ 
+ #include "emitter.h"
+ #include "backend/c_cfg.h"
++#include <stdlib.h>
++#include <string.h>
+ 
+ static u32 cr_field_shift(u8 crf) {
+     return 4u * (7u - (u32)crf);
+@@ -389,6 +391,213 @@ static bool emit_cross_chunk_call(FILE* out, const PPCInst* inst,
+     return true;
+ }
+ 
++// Code the generated functions can read instructions from, for inlining
++// small leaf functions at their call sites (set by the pipeline before
++// emitting, cleared after).
++#define DOLRECOMP_MAX_CODE_REGIONS 32
++typedef struct {
++    u32 base;
++    u32 size;
++    const u8* data;
++} EmitCodeRegion;
++static EmitCodeRegion g_code_regions[DOLRECOMP_MAX_CODE_REGIONS];
++static u32 g_code_region_count;
++
++void emit_add_code_region(u32 base, const u8* data, u32 size) {
++    if (!data || g_code_region_count >= DOLRECOMP_MAX_CODE_REGIONS)
++        return;
++    g_code_regions[g_code_region_count].base = base;
++    g_code_regions[g_code_region_count].size = size;
++    g_code_regions[g_code_region_count].data = data;
++    ++g_code_region_count;
++}
++
++void emit_clear_code_regions(void) {
++    g_code_region_count = 0;
++}
++
++static bool fetch_code_instruction(u32 addr, PPCInst* out) {
++    for (u32 r = 0; r < g_code_region_count; ++r) {
++        const EmitCodeRegion* region = &g_code_regions[r];
++        if (addr >= region->base && addr - region->base <= region->size - 4u &&
++            region->size >= 4u) {
++            const u8* p = region->data + (addr - region->base);
++            u32 raw = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
++            *out = ppc_decode(raw, addr);
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool fetch_code_word(u32 addr, u32* out) {
++    for (u32 r = 0; r < g_code_region_count; ++r) {
++        const EmitCodeRegion* region = &g_code_regions[r];
++        if (region->size >= 4u && addr >= region->base &&
++            addr - region->base <= region->size - 4u) {
++            const u8* p = region->data + (addr - region->base);
++            *out = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
++            return true;
++        }
++    }
++    return false;
++}
++
++// Guest routines GXRuntime has native versions of (core/cpu_natives.h). A
++// routine is recognised by an FNV-1a hash of its instruction words, so the
++// table holds no guest code; a `bl` in the body is hashed as a bare `bl` and
++// its target must itself be the routine named in call_native.
++typedef struct NativeRoutine {
++    const char* native;
++    u32 words;
++    u64 hash;
++    s32 call_index;
++    const char* call_native;
++} NativeRoutine;
++
++static const NativeRoutine k_native_routines[] = {
++    {"gx_native_floor", 81u, 0x4d3e8e4ae6c41c4cull, -1, NULL},
++    {"gx_native_sin", 55u, 0x557a438ce5c3658bull, 11, "gx_native_floor"},
++    {"gx_native_cos", 53u, 0x18b7a031aab54a93ull, 9, "gx_native_floor"},
++};
++
++static const char* native_routine_at_depth(u32 addr, u32 depth);
++
++static bool native_routine_matches(const NativeRoutine* routine, u32 addr, u32 depth) {
++    u64 hash = 0xcbf29ce484222325ull;
++    u32 call_target = 0;
++    for (u32 i = 0; i < routine->words; ++i) {
++        u32 word;
++        if (!fetch_code_word(addr + i * 4u, &word))
++            return false;
++        if ((s32)i == routine->call_index) {
++            if ((word & 0xFC000003u) != 0x48000001u)
++                return false;
++            u32 li = word & 0x03FFFFFCu;
++            if (li & 0x02000000u)
++                li |= 0xFC000000u;
++            call_target = addr + i * 4u + li;
++            word = 0x48000001u;
++        }
++        for (u32 b = 0; b < 4u; ++b) {
++            hash ^= (word >> (24u - 8u * b)) & 0xFFu;
++            hash *= 0x100000001b3ull;
++        }
++    }
++    if (hash != routine->hash)
++        return false;
++    if (routine->call_index >= 0) {
++        const char* callee = native_routine_at_depth(call_target, depth + 1u);
++        if (!callee || strcmp(callee, routine->call_native) != 0)
++            return false;
++    }
++    return true;
++}
++
++static const char* native_routine_at_depth(u32 addr, u32 depth) {
++    if (depth > 2u)
++        return NULL;
++    for (size_t i = 0; i < sizeof(k_native_routines) / sizeof(k_native_routines[0]); ++i) {
++        if (native_routine_matches(&k_native_routines[i], addr, depth))
++            return k_native_routines[i].native;
++    }
++    return NULL;
++}
++
++// DOLRECOMP_C_NATIVES=0 turns the native routines off.
++static const char* native_routine_at(u32 addr) {
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* env = getenv("DOLRECOMP_C_NATIVES");
++        enabled = !(env && env[0] == '0' && env[1] == '\0');
++    }
++    return enabled ? native_routine_at_depth(addr, 0) : NULL;
++}
++
++// Instructions a leaf inlined at its call site may hold: no control flow, no
++// special registers, nothing that traps, syncs or touches caches or the MSR.
++static bool leaf_instruction_inlinable(const PPCInst* inst) {
++    if (inst->embedded_data)
++        return false;
++    switch (inst->op) {
++    case PPC_OP_UNKNOWN:
++    case PPC_OP_LMW: case PPC_OP_STMW:
++    case PPC_OP_B: case PPC_OP_BC: case PPC_OP_BCLR: case PPC_OP_BCCTR:
++    case PPC_OP_SC: case PPC_OP_RFI:
++    case PPC_OP_MFSPR: case PPC_OP_MTSPR: case PPC_OP_MFTB:
++    case PPC_OP_TWI: case PPC_OP_TW:
++    case PPC_OP_LSWI: case PPC_OP_LSWX: case PPC_OP_STSWI: case PPC_OP_STSWX:
++    case PPC_OP_LWARX: case PPC_OP_STWCX:
++    case PPC_OP_DCBZ: case PPC_OP_DCBZ_L: case PPC_OP_DCBST: case PPC_OP_DCBF:
++    case PPC_OP_DCBTST: case PPC_OP_DCBT: case PPC_OP_DCBI: case PPC_OP_ICBI:
++    case PPC_OP_SYNC: case PPC_OP_EIEIO: case PPC_OP_ISYNC:
++    case PPC_OP_MFMSR: case PPC_OP_MTMSR: case PPC_OP_MFSR: case PPC_OP_MFSRIN:
++    case PPC_OP_MTSR: case PPC_OP_MTSRIN: case PPC_OP_TLBIE: case PPC_OP_TLBSYNC:
++    case PPC_OP_ECIWX: case PPC_OP_ECOWX:
++        return false;
++    default:
++        return inst->op < PPC_OP_COUNT;
++    }
++}
++
++#define DOLRECOMP_INLINE_LEAF_MAX 8u
++
++// The body of a leaf function at `target`: up to DOLRECOMP_INLINE_LEAF_MAX
++// inlinable instructions followed by a plain blr. Returns the body's length,
++// 0 for none.
++static u32 inline_leaf_body(u32 target, PPCInst* body) {
++    for (u32 i = 0; i <= DOLRECOMP_INLINE_LEAF_MAX; ++i) {
++        PPCInst inst;
++        if (!fetch_code_instruction(target + i * 4u, &inst))
++            return 0;
++        if (inst.op == PPC_OP_BCLR) {
++            if (i > 0 && inst.bo == 20 && inst.bi == 0 && !inst.lk)
++                return i;
++            return 0;
++        }
++        if (i == DOLRECOMP_INLINE_LEAF_MAX || !leaf_instruction_inlinable(&inst))
++            return 0;
++        body[i] = inst;
++    }
++    return 0;
++}
++
++static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
++                                        u32 func_start, u32 func_end,
++                                        bool direct_backedge,
++                                        bool route_local_returns);
++
++// A `bl` to a small leaf (a graphics FIFO write wrapper, an accessor): its
++// instructions emitted in place, with lr set as the call would, instead of a
++// call and a return through the dispatch switches. Only while the chassis
++// allows direct calls into the callee's chunk (verified against
++// self-modifying code, no host-call hooks); otherwise the call as before.
++// An exception inside the body leaves pc at the faulting instruction and lr
++// at the return address, as the real call would.
++static void emit_inline_leaf_call(FILE* out, const PPCInst* inst, u32 func_start,
++                                  u32 func_end) {
++    u32 continuation = inst->address + 4u;
++    if (!branch_target_is_local(func_start, func_end, continuation))
++        return;
++    int target_index = chunk_index_for(inst->branch_target);
++    if (target_index < 0)
++        return;
++    PPCInst body[DOLRECOMP_INLINE_LEAF_MAX];
++    u32 n = inline_leaf_body(inst->branch_target, body);
++    if (n == 0)
++        return;
++    fprintf(out, "            if (DOLRECOMP_DIRECT_CHUNK_OK(ctx, %du)) {\n", target_index);
++    fprintf(out, "            // inlined leaf %08X\n", inst->branch_target);
++    fprintf(out, "            ctx->downcount -= %u;\n", n + 1u);
++    for (u32 i = 0; i < n; ++i) {
++        fprintf(out, "            ctx->pc = 0x%08Xu;\n", body[i].address);
++        emit_instruction_with_range(out, &body[i], 0, (u32)-1, false, false);
++    }
++    fprintf(out, "            ctx->pc = 0x%08Xu;\n", continuation);
++    fprintf(out, "            goto label_%08X;\n", continuation);
++    fprintf(out, "            }\n");
++}
++
+ static void emit_direct_branch(FILE* out, const PPCInst* inst,
+                                bool local_target, bool direct_backedge,
+                                u32 func_start, u32 func_end) {
+@@ -396,6 +605,7 @@ static void emit_direct_branch(FILE* out, const PPCInst* inst,
+ 
+     if (inst->lk) {
+         fprintf(out, "            ctx->lr = 0x%08Xu;\n", inst->address + 4);
++        emit_inline_leaf_call(out, inst, func_start, func_end);
+         if (local_target) {
+             if (local_backward) {
+                 fprintf(out, "            if (ctx->downcount <= -(s64)DOLRECOMP_C_LOOP_CYCLE_BUDGET) {\n");
+@@ -559,13 +769,21 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "#define DOLRECOMP_DIRECT_CHUNK_OK(ctx, index) 0\n"
+         "#endif\n"
+         "\n"
+-        "static inline u32 dolrecomp_rotl32(u32 value, u32 sh) {\n"
++        "#if defined(__GNUC__) || defined(__clang__)\n"
++        "#define DOLRECOMP_HELPER_INLINE inline __attribute__((always_inline))\n"
++        "#elif defined(_MSC_VER)\n"
++        "#define DOLRECOMP_HELPER_INLINE __forceinline\n"
++        "#else\n"
++        "#define DOLRECOMP_HELPER_INLINE inline\n"
++        "#endif\n"
++        "\n"
++        "static DOLRECOMP_HELPER_INLINE u32 dolrecomp_rotl32(u32 value, u32 sh) {\n"
+         "    sh &= 31u;\n"
+         "    return sh ? ((value << sh) | (value >> (32u - sh))) : value;\n"
+         "}\n"
+         "\n"
+         // Preserve the PPC bit-level single conversion, including denormals.
+-        "static inline f64 dolrecomp_f32_from_bits(u32 bits) {\n"
++        "static DOLRECOMP_HELPER_INLINE f64 dolrecomp_f32_from_bits(u32 bits) {\n"
+         "    u64 x = bits;\n"
+         "    u64 exp = (x >> 23) & 0xFFu;\n"
+         "    u64 frac = x & 0x007FFFFFu;\n"
+@@ -594,7 +812,7 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "    return value;\n"
+         "}\n"
+         "\n"
+-        "static inline u32 dolrecomp_f32_to_bits(f64 value) {\n"
++        "static DOLRECOMP_HELPER_INLINE u32 dolrecomp_f32_to_bits(f64 value) {\n"
+         "    u64 bits;\n"
+         "    memcpy(&bits, &value, sizeof(bits));\n"
+         "    u32 exp = (u32)((bits >> 52) & 0x7FFu);\n"
+@@ -613,23 +831,23 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "                 ((bits >> 29) & 0x3FFFFFFFu));\n"
+         "}\n"
+         "\n"
+-        "static inline f64 dolrecomp_f64_from_bits(u64 bits) {\n"
++        "static DOLRECOMP_HELPER_INLINE f64 dolrecomp_f64_from_bits(u64 bits) {\n"
+         "    f64 value;\n"
+         "    memcpy(&value, &bits, sizeof(value));\n"
+         "    return value;\n"
+         "}\n"
+         "\n"
+-        "static inline u64 dolrecomp_f64_to_bits(f64 value) {\n"
++        "static DOLRECOMP_HELPER_INLINE u64 dolrecomp_f64_to_bits(f64 value) {\n"
+         "    u64 bits;\n"
+         "    memcpy(&bits, &value, sizeof(bits));\n"
+         "    return bits;\n"
+         "}\n"
+         "\n"
+-        "static inline f64 dolrecomp_ps_from_bits(u32 bits) {\n"
++        "static DOLRECOMP_HELPER_INLINE f64 dolrecomp_ps_from_bits(u32 bits) {\n"
+         "    return dolrecomp_f32_from_bits(bits);\n"
+         "}\n"
+         "\n"
+-        "static inline u32 dolrecomp_ps_to_bits(f64 value) {\n"
++        "static DOLRECOMP_HELPER_INLINE u32 dolrecomp_ps_to_bits(f64 value) {\n"
+         "    return dolrecomp_f32_to_bits(value);\n"
+         "}\n"
+         "\n"
+@@ -1980,6 +2198,21 @@ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
+             fprintf(out, "    return;\n");
+             continue;
+         }
++        const char* native = native_routine_at(insts[i].address);
++        if (native) {
++            // The native does the whole call, cycles included, and returns
++            // false (having changed nothing that matters) for the rare inputs
++            // it leaves to the generated code below.
++            fprintf(out, "#ifdef GXRUNTIME_INLINE_FLOAT\n");
++            fprintf(out, "    if (%s(ctx)) {\n", native);
++            fprintf(out, "        ctx->pc = ctx->lr & ~3u;\n");
++            if (has_local_returns)
++                fprintf(out, "        goto return_dispatch_%08X;\n", func_addr);
++            else
++                fprintf(out, "        return;\n");
++            fprintf(out, "    }\n");
++            fprintf(out, "#endif\n");
++        }
+         if (cfg.materialize_pc[i])
+             fprintf(out, "    ctx->pc = 0x%08Xu;\n", insts[i].address);
+         if (cfg.leaders[i] && cfg.block_cycles[i] != 0)
+diff --git a/src/backend/emitter.h b/src/backend/emitter.h
+index 451e8ce..d0f5716 100644
+--- a/src/backend/emitter.h
++++ b/src/backend/emitter.h
+@@ -23,6 +23,10 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu);
+ // verified and that hold no hooks. Call before worker emission; passing
+ // count == 0 restores the plain return-to-chassis form.
+ void emit_set_chunk_table(const u32* starts, const u32* ends, u32 count);
++// Code regions (address, bytes) the emitter reads small leaf functions from
++// to inline them at their call sites.
++void emit_add_code_region(u32 base, const u8* data, u32 size);
++void emit_clear_code_regions(void);
+ 
+ // emit a single recompiled function as C code
+ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr);

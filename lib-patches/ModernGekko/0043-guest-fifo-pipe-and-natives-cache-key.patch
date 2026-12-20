@@ -1,0 +1,63 @@
+diff --git a/include/moderngekko/cpu_abi_version.h b/include/moderngekko/cpu_abi_version.h
+index 21e9f4a..60e6d5a 100644
+--- a/include/moderngekko/cpu_abi_version.h
++++ b/include/moderngekko/cpu_abi_version.h
+@@ -19,7 +19,9 @@
+  *   4 - cycle_budget, mirroring DolRecomp f0a86be, directly after downcount.
+  *   5 - direct_chunks, chunk_state and direct_chunk_count at the end, for
+  *       direct calls between generated chunks.
++ *   6 - gather_pipe_ptr, gather_pipe_flush_at and gather_pipe_burst at the end,
++ *       for stores straight into the graphics FIFO's buffer.
+  */
+-#define MODERNGEKKO_CPU_ABI_VERSION 5u
++#define MODERNGEKKO_CPU_ABI_VERSION 6u
+ 
+ #endif
+diff --git a/include/moderngekko/cpu_state.h b/include/moderngekko/cpu_state.h
+index 460a530..a399e69 100644
+--- a/include/moderngekko/cpu_state.h
++++ b/include/moderngekko/cpu_state.h
+@@ -93,6 +93,12 @@ struct CPUState
+     const uint8_t* direct_chunks;
+     const volatile uint8_t* chunk_state;
+     uint32_t direct_chunk_count;
++
++    /* Stores to the graphics FIFO straight into its buffer (ABI 6): see
++     * GXRuntime's core/cpu.h. */
++    uint8_t** gather_pipe_ptr;
++    const uint8_t* gather_pipe_flush_at;
++    void (*gather_pipe_burst)(struct CPUState* cpu);
+ };
+ 
+ #ifdef __cplusplus
+diff --git a/tests/cpu_abi_conformance_test.c b/tests/cpu_abi_conformance_test.c
+index 1ec6c11..9f8ef2f 100644
+--- a/tests/cpu_abi_conformance_test.c
++++ b/tests/cpu_abi_conformance_test.c
+@@ -49,6 +49,10 @@ _Static_assert(offsetof(CPUState, direct_chunks) > offsetof(CPUState, cache_cont
+ _Static_assert(offsetof(CPUState, chunk_state) > offsetof(CPUState, direct_chunks) &&
+                    offsetof(CPUState, direct_chunk_count) > offsetof(CPUState, chunk_state),
+                "direct-call field order changed");
++_Static_assert(offsetof(CPUState, gather_pipe_ptr) > offsetof(CPUState, direct_chunk_count) &&
++                   offsetof(CPUState, gather_pipe_flush_at) > offsetof(CPUState, gather_pipe_ptr) &&
++                   offsetof(CPUState, gather_pipe_burst) > offsetof(CPUState, gather_pipe_flush_at),
++               "the gather-pipe fields (ABI 6) follow the direct-call fields");
+ 
+ int main(void)
+ {
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index 116450b..c3e4472 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -696,8 +696,9 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+       (flags.rfind("compile:/O", 0) == 0 ? std::string("|msvc_retry=2") : std::string()) +
+       // The runtime's own C files (GXRuntime) are built into the module too:
+       // bump when they change how the module runs (2: inline float tests and
+-      // hardware fma instead of C library calls).
+-      "|gxruntime=3";
++      // hardware fma instead of C library calls; 6: native routines and forced
++      // inlining of the float, paired-single and byte-order helpers).
++      "|gxruntime=6";
+   std::ostringstream key_tail;
+   key_tail << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity);
+   const std::string cache_key = game.dol_sha256 + "-" + key_tail.str();
