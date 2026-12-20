@@ -303,10 +303,10 @@ index 0000000..036cda4
 +
 +#endif /* GXRUNTIME_CPU_FLOAT_INLINE_H */
 diff --git a/GXRuntime/include/core/host_math.h b/GXRuntime/include/core/host_math.h
-index 21b72c3..e86b402 100644
+index 21b72c3..a2e4388 100644
 --- a/GXRuntime/include/core/host_math.h
 +++ b/GXRuntime/include/core/host_math.h
-@@ -11,20 +11,22 @@
+@@ -11,22 +11,31 @@
   * they are a few bit tests, and fma() the processor's own instruction where
   * it has one (FMA3), which rounds exactly as fma() does.
   *
@@ -333,8 +333,17 @@ index 21b72c3..e86b402 100644
 +#define GX_HOST_MSVC 1
  #include <intrin.h>
  #define GX_HOST_INLINE static __forceinline
++#elif defined(_MSC_VER)
++/* clang targeting MSVC: <cpuid.h> defines a __cpuid macro that breaks the
++ * __cpuid declaration in <intrin.h>, which the runtime's sources include, so
++ * use the <intrin.h> form here. */
++#define GX_HOST_MSVC_CPUID 1
++#include <intrin.h>
++#define GX_HOST_INLINE static inline __attribute__((always_inline))
  #else
-@@ -60,7 +62,7 @@ static int gx_host_fma3 = -1;
+ #include <cpuid.h>
+ #define GX_HOST_INLINE static inline __attribute__((always_inline))
+@@ -60,12 +69,21 @@ static int gx_host_fma3 = -1;
  
  static int gx_host_detect_fma3(void) {
      int has = 0;
@@ -343,7 +352,21 @@ index 21b72c3..e86b402 100644
      int info[4];
      __cpuid(info, 1);
      const unsigned ecx = (unsigned)info[2];
-@@ -79,12 +81,19 @@ static int gx_host_detect_fma3(void) {
+     if ((ecx & (1u << 12)) && (ecx & (1u << 27)) && (ecx & (1u << 28)))
+         has = (_xgetbv(0) & 6u) == 6u;
++#elif defined(GX_HOST_MSVC_CPUID)
++    int info[4];
++    __cpuid(info, 1);
++    const unsigned ecx = (unsigned)info[2];
++    if ((ecx & (1u << 12)) && (ecx & (1u << 27)) && (ecx & (1u << 28))) {
++        unsigned lo, hi;
++        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
++        has = (lo & 6u) == 6u;
++    }
+ #else
+     unsigned eax, ebx, ecx, edx;
+     if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & (1u << 12)) && (ecx & (1u << 27)) &&
+@@ -79,12 +97,19 @@ static int gx_host_detect_fma3(void) {
      return has;
  }
  
@@ -366,7 +389,7 @@ index 21b72c3..e86b402 100644
  #endif
  
  GX_HOST_INLINE double gx_host_fma(double a, double b, double c) {
-@@ -95,6 +104,28 @@ GX_HOST_INLINE double gx_host_fma(double a, double b, double c) {
+@@ -95,6 +120,28 @@ GX_HOST_INLINE double gx_host_fma(double a, double b, double c) {
      return fma(a, b, c);
  }
  
@@ -395,7 +418,7 @@ index 21b72c3..e86b402 100644
  #undef isnan
  #undef isinf
  #undef signbit
-@@ -102,6 +133,12 @@ GX_HOST_INLINE double gx_host_fma(double a, double b, double c) {
+@@ -102,6 +149,12 @@ GX_HOST_INLINE double gx_host_fma(double a, double b, double c) {
  #define isinf(x) gx_host_isinf((double)(x))
  #define signbit(x) gx_host_signbit((double)(x))
  #define fma(a, b, c) gx_host_fma((a), (b), (c))
