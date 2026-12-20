@@ -1,0 +1,97 @@
+diff --git a/Source/Core/DolphinNoGUI/Platform.cpp b/Source/Core/DolphinNoGUI/Platform.cpp
+index 426e635..6e1cdc0 100644
+--- a/Source/Core/DolphinNoGUI/Platform.cpp
++++ b/Source/Core/DolphinNoGUI/Platform.cpp
+@@ -22,6 +22,8 @@ std::atomic<bool> s_typing{false};
+ std::atomic<bool> s_netplay{false};
+ std::atomic<void (*)()> s_quit_hook{nullptr};
+ std::atomic<bool> s_quit_told{false};
++std::atomic<void (*)()> s_closing_hook{nullptr};
++std::atomic<bool> s_closing_told{false};
+ }  // namespace
+ 
+ void SetHook(Hook hook)
+@@ -74,6 +76,18 @@ void NotifyQuit()
+   if (hook != nullptr && !s_quit_told.exchange(true))
+     hook();
+ }
++void SetClosingHook(void (*hook)())
++{
++  s_closing_hook = hook;
++}
++
++void NotifyClosing()
++{
++  if (s_closing_told.exchange(true))
++    return;
++  if (const auto hook = s_closing_hook.load())
++    hook();
++}
+ }  // namespace PlatformInput
+ 
+ Platform::~Platform() = default;
+@@ -107,6 +121,8 @@ void Platform::UpdateRunningFlag()
+   }
+   if (m_shutdown_requested.TestAndClear())
+   {
++    OnClosing();
++    PlatformInput::NotifyClosing();
+     if (PlatformInput::Netplay())
+       PlatformInput::NotifyQuit();
+     const auto& system = Core::System::GetInstance();
+diff --git a/Source/Core/DolphinNoGUI/Platform.h b/Source/Core/DolphinNoGUI/Platform.h
+index 53b63fa..a7429a3 100644
+--- a/Source/Core/DolphinNoGUI/Platform.h
++++ b/Source/Core/DolphinNoGUI/Platform.h
+@@ -40,6 +40,10 @@ bool Netplay();
+ // is told: the others are told this player is leaving.
+ void SetQuitHook(void (*hook)());
+ void NotifyQuit();
++// Called (once) as soon as the player asks to quit, while the game still
++// shuts down (a second or two): the front end silences the sound.
++void SetClosingHook(void (*hook)());
++void NotifyClosing();
+ }  // namespace PlatformInput
+ 
+ class Platform
+@@ -58,6 +62,13 @@ public:
+ 
+   virtual WindowSystemInfo GetWindowSystemInfo() const = 0;
+ 
++protected:
++  // The player asked to quit and the game is shutting down: the window can go
++  // now, so closing feels immediate (Windows hides it).
++  virtual void OnClosing() {}
++
++public:
++
+   // Requests a graceful shutdown, from SIGINT/SIGTERM.
+   void RequestShutdown();
+ 
+diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+index 1edb2d8..ba025b0 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+@@ -63,6 +63,7 @@ private:
+   bool CreateRenderWindow();
+   bool CreateMenus();
+   void FitWindowToWorkArea(bool keep_position);
++  void OnClosing() override;
+   void RefreshMenu(HMENU menu);
+   void SaveStateToStatesDirectory();
+   void ToggleFullscreen();
+@@ -154,6 +155,14 @@ void PlatformWin32::FitWindowToWorkArea(bool keep_position)
+   SetWindowPos(m_hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+ }
+ 
++// The game takes a second or two to shut down after the player closes it:
++// out of sight meanwhile, so closing feels immediate.
++void PlatformWin32::OnClosing()
++{
++  if (m_hwnd)
++    ShowWindow(m_hwnd, SW_HIDE);
++}
++
+ bool PlatformWin32::CreateRenderWindow()
+ {
+   m_hwnd = CreateWindowEx(WS_EX_CLIENTEDGE, WINDOW_CLASS_NAME, _T("Dolphin"), WS_OVERLAPPEDWINDOW,

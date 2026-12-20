@@ -1,0 +1,51 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index a73b901..5ef5575 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1791,6 +1791,14 @@ RuntimeRunResult Runtime::Run() {
+       seconds = 0;
+     }
+   });
++  // Closing: silent at once while the game shuts down (the window hides too,
++  // on Windows), so quitting feels immediate.
++  PlatformInput::SetClosingHook(+[] {
++#if MODERNGEKKO_NATIVE_AUDIO
++    native_audio::SetVolumes(0, 0, 0);
++#endif
++    Config::SetCurrent(Config::MAIN_AUDIO_MUTED, true);
++  });
+   m_impl->platform->MainLoop();
+   perf_thread.request_stop();
+   if (perf_thread.joinable())
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index c860495..fd6b48c 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -678,6 +678,27 @@ int RunMain(int argc, char **argv) {
+         module_path = user_module;
+     }
+   }
++  // A module built by MSVC whose compiler failed on some files and built them
++  // again with less optimisation (msvc_retry.py logs it): say so, since that
++  // game code may run slower.
++  if (!module_path.empty()) {
++    std::error_code ec;
++    const auto retries = module_path.parent_path() / "module-build" / "msvc-retries.txt";
++    if (std::ifstream log{retries}) {
++      std::vector<std::string> built;
++      for (std::string line; std::getline(log, line);)
++        if (line.find(": built with ") != std::string::npos)
++          built.push_back(line);
++      for (const std::string &line : built)
++        std::cout << "module build: " << line << '\n';
++      if (std::any_of(built.begin(), built.end(), [](const std::string &line) {
++            return line.find("built with full optimisation") == std::string::npos ||
++                   line.find("without") != std::string::npos;
++          }))
++        std::cout << "module build: some game code above was built with less optimisation "
++                     "and may run slower\n";
++    }
++  }
+   if (!module_path.empty())
+     config.module =
+         moderngekko::ModuleSource::DynamicPath(std::move(module_path));

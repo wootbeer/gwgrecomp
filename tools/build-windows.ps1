@@ -222,7 +222,7 @@ switch ($Step) {
             if (Test-Path $retries) {
                 Write-Host 'The compiler failed on some files and they were built again:'
                 Get-Content $retries | Where-Object { $_ -match ': built with' } | ForEach-Object { Write-Host "  $_" }
-                if (Select-String -Path $retries -Pattern 'built with /O' -Quiet) {
+                if (Select-String -Path $retries -Pattern 'built with /O|without /d2OptimizeHugeFunctions' -Quiet) {
                     Write-Warning 'Some game code was built with less optimisation and may run slower. Running recompile again after deleting that module folder may build it fully.'
                 }
             } else {

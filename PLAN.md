@@ -570,3 +570,19 @@ module (100% speed for ~2.75 h after boot).
   blocking EFB reads, no EFB copies to RAM, ~21 EFB copies per frame (as on
   the galaxy screen). The Windows slowdown is on the video side or in the
   module's build there; next step is checking msvc-retries.txt.
+
+## Quick close, module build report (2026-12-20)
+- Closing took ~3 s: the power-button tap lets the game shut itself down
+  (~1.6 s), then Core shutdown and process exit (~1.5 s). Dolphin patch 0018
+  adds Platform::OnClosing (Win32 hides the window) and
+  PlatformInput::SetClosingHook; MG patch 0036 mutes the sound there. The
+  graceful shutdown still runs, out of sight.
+- MG patch 0036 also prints `module build:` lines at startup from the
+  module's module-build/msvc-retries.txt, and warns when some game code was
+  built with less optimisation (incl. without /d2OptimizeHugeFunctions,
+  which build-windows.ps1 now warns about too).
+- Drone Select on Linux, per frame vs the galaxy screen: ~61 vs ~53 draws,
+  ~480 KB vertex data both, 6 texture uploads both, no EFB peeks, no
+  blocking GPU requests; full speed with the Null backend. So the Windows
+  slowdown should come from the Windows module build (chunk_0019, where
+  func_80053A00, the hottest Drone Select function, lives).
