@@ -1,0 +1,16 @@
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
+index 171c1cd..6b14507 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
+@@ -360,6 +360,11 @@ void StaticRecompCore::HookCacheControl(CPUState* cpu, u8 operation, u32 ea, u32
+   auto& ppc = core->m_system.GetPPCState();
+   auto& mmu = core->m_system.GetMMU();
+ 
++  // As in HookInstructionFallback, where these ops used to go: a cache op's
++  // side effects are not in the lockstep journal.
++  if (core->m_lockstep_verifier->m_ls_journaling)
++    core->m_lockstep_verifier->m_ls_fallback_seen = true;
++
+   if (operation == PPC_CACHE_ICBI)
+   {
+     ppc.iCache.Invalidate(core->m_system.GetMemory(), core->m_system.GetJitInterface(), ea);

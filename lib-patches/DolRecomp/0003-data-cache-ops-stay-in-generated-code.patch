@@ -1,0 +1,59 @@
+diff --git a/src/backend/c_cfg.c b/src/backend/c_cfg.c
+index 3bd8850..c506292 100644
+--- a/src/backend/c_cfg.c
++++ b/src/backend/c_cfg.c
+@@ -7,9 +7,6 @@
+ 
+ static bool instruction_uses_fallback(const PPCInst* inst) {
+     switch (inst->op) {
+-    case PPC_OP_DCBST:
+-    case PPC_OP_DCBF:
+-    case PPC_OP_DCBI:
+     case PPC_OP_ICBI:
+     case PPC_OP_UNKNOWN:
+         return true;
+@@ -102,6 +99,11 @@ static u32 instruction_cycles(const PPCInst* inst) {
+         return 40;
+     case PPC_OP_DCBZ:
+         return 5;
++    case PPC_OP_DCBST:
++    case PPC_OP_DCBF:
++    case PPC_OP_DCBI:
++        return 5; // Dolphin's PPCTables cost, as the fallback charged
++
+     case PPC_OP_DCBTST:
+     case PPC_OP_DCBT:
+         return 2;
+diff --git a/src/backend/emitter.c b/src/backend/emitter.c
+index 9f6c02b..b843dcf 100644
+--- a/src/backend/emitter.c
++++ b/src/backend/emitter.c
+@@ -1864,9 +1864,28 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         fprintf(out, "    }\n");
+         break;
+ 
++    // Data cache ops stay in generated code: the runtime's cache hook does
++    // what the interpreter would (with Dolphin's data cache off, invalidate the
++    // JIT's view of the line, which keeps the SMC guard exact). A vertex-buffer
++    // flush is one dcbf per 32 bytes, and leaving to the dispatcher after each
++    // one made such loops a round trip per line. dcbi's privilege check raises
++    // its exception through ppc_cache_control. icbi still leaves: it can
++    // invalidate the code that is running.
+     case PPC_OP_DCBST:
+     case PPC_OP_DCBF:
+     case PPC_OP_DCBI:
++        fprintf(out, "    {\n");
++        fprintf(out, "        u32 ea = ");
++        emit_xform_ea(out, inst->rA, inst->rB, false);
++        fprintf(out, ";\n");
++        fprintf(out, "        ppc_cache_control(ctx, %s, ea, 0x%08Xu);\n",
++                inst->op == PPC_OP_DCBST ? "PPC_CACHE_DCBST"
++                : inst->op == PPC_OP_DCBF ? "PPC_CACHE_DCBF" : "PPC_CACHE_DCBI",
++                inst->address);
++        fprintf(out, "        if (ctx->exception) return;\n");
++        fprintf(out, "    }\n");
++        break;
++
+     case PPC_OP_ICBI:
+         fprintf(out, "    ppc_fallback_instruction(ctx, 0x%08Xu, 0x%08Xu);\n",
+                 inst->raw, inst->address);
