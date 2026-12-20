@@ -544,3 +544,14 @@ with /DEBUG:FULL /OPT:REF /OPT:ICF, so moderngekko-run.pdb sits beside the exe
 (the game module is built separately and is not rebuilt). Tested on Linux by
 raising SIGILL in a running game; the Windows path is checked with a cross
 compiler only.
+
+## Crash on closing the window (fixed 2026-12-20)
+The first crash report (resolved with tools/resolve-crash.ps1) showed it:
+clicking X shut the game down, then ~PlatformWin32 destroyed the window
+after Dolphin's config was gone; DestroyWindow sends WM_KILLFOCUS, whose
+handler calls Config::SetCurrent(MAIN_EMULATION_SPEED) -> access violation
+in Config::Layer::Set. Dolphin patch 0016: the destructor detaches the
+window (GWLP_USERDATA = 0) before destroying it, and WndProc hands every
+message to DefWindowProc when no platform is attached.
+The same session confirmed the Drone Select slowdown is gone with the new
+module (100% speed for ~2.75 h after boot).
