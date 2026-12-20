@@ -1,6 +1,7 @@
 # Names the functions in a crash report's call stack, from the .pdb the build
 # left beside moderngekko-run.exe. Run it before rebuilding: a rebuilt exe has
-# other offsets.
+# other offsets. It closes the .pdb when done (an open .pdb stops the next build
+# linking: LNK1201).
 #   .\tools\resolve-crash.ps1                      (user-host\crash_log.txt)
 #   .\tools\resolve-crash.ps1 -Log path\to\crash_log.txt
 param(
@@ -31,6 +32,8 @@ public static class CrashSymbols {
     static extern bool SymInitializeW(IntPtr process, string searchPath, bool invade);
     [DllImport("dbghelp.dll")]
     static extern uint SymSetOptions(uint options);
+    [DllImport("dbghelp.dll")]
+    static extern bool SymCleanup(IntPtr process);
     [DllImport("dbghelp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern ulong SymLoadModuleExW(IntPtr process, IntPtr file, string image, string module,
                                          ulong baseOfDll, uint dllSize, IntPtr data, uint flags);
@@ -47,6 +50,9 @@ public static class CrashSymbols {
         if (!SymInitializeW(Handle, searchPath, false)) return false;
         return SymLoadModuleExW(Handle, IntPtr.Zero, exe, null, Base, 0, IntPtr.Zero, 0) != 0;
     }
+
+    // Closes the .pdb: while it is open, the linker can't rewrite it.
+    public static void Unload() { SymCleanup(Handle); }
 
     public static string Name(ulong offset) {
         ulong address = Base + offset;
@@ -76,6 +82,7 @@ public static class CrashSymbols {
 '@
 
 if (-not [CrashSymbols]::Load($Exe, (Split-Path $Exe))) { throw 'dbghelp could not load the exe and its .pdb.' }
+try {
 foreach ($line in $text) {
     if ($line -match 'moderngekko-run\.exe\+0x([0-9a-fA-F]+)') {
         $name = [CrashSymbols]::Name([Convert]::ToUInt64($Matches[1], 16))
@@ -85,4 +92,7 @@ foreach ($line in $text) {
     } else {
         Write-Output $line
     }
+}
+} finally {
+    [CrashSymbols]::Unload()
 }
