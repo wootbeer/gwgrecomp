@@ -68,6 +68,7 @@ tools: patches
 		-DMODERNGEKKO_LEADERBOARD_URL="$(LEADERBOARD_URL)" \
 		-DMODERNGEKKO_MATCHMAKER_URL="$(MATCHMAKER_URL)" \
 		-DMODERNGEKKO_APP_VERSION="$(APP_VERSION)" -DMODERNGEKKO_RELEASES_REPO="$(RELEASES_REPO)" \
+		-DMODERNGEKKO_BUILD_COMMIT="$(shell git rev-parse --short HEAD 2>/dev/null)" \
 		-DGWG_LSFG_DIR=$(CURDIR)/lib/lsfg -DGWG_SPIRV_HEADERS=$(CURDIR)/external/SPIRV-Headers/include
 	cmake --build $(MG_BUILD) --target moderngekko-port moderngekko-run moderngekko-launcher dolphin-tool -j$(JOBS)
 	@# The window icon (X11 reads icon.png beside the program).

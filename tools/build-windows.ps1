@@ -158,6 +158,40 @@ function Test-Game {
     Write-Host "main.dol OK ($GameId)"
 }
 
+# The patched libraries and the programs (the game, the launcher, the module
+# builder). Quick when nothing changed; recompile and run do it first too, so
+# a pull never leaves the programs behind the game module.
+function Build-Tools {
+    Install-Patches
+    Invoke-Checked cmake @('-S', $MgDir, '-B', $MgBuild, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+        # Debug info in every object (/Z7) and a .pdb beside each program,
+        # so crash reports name the functions. Still fully optimised; the
+        # game module is built separately and doesn't change.
+        '-DCMAKE_C_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Z7', '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Z7',
+        '-DBUILD_TESTING=OFF', '-DMODERNGEKKO_ENABLE_DISC_TOOL=ON', '-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON',
+        '-DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp',
+        '-DMODERNGEKKO_FRONTEND_NAME=Geometry Wars: Galaxies',
+        '-DMODERNGEKKO_DEFAULT_WINDOW_TITLE=Geometry Wars: Galaxies',
+        "-DMODERNGEKKO_LEADERBOARD_URL=$LeaderboardUrl",
+        "-DMODERNGEKKO_MATCHMAKER_URL=$MatchmakerUrl",
+        "-DMODERNGEKKO_APP_VERSION=$((Get-Content VERSION -Raw).Trim())",
+        # Printed first in the game's log: which build a log came from.
+        "-DMODERNGEKKO_BUILD_COMMIT=$(git rev-parse --short HEAD 2>$null)",
+        '-DMODERNGEKKO_RELEASES_REPO=wootbeer/gwgrecomp',
+        # Our own program names: gwgrecomp.exe (the launcher) and
+        # gwgrecomp-game.exe (the game), not ModernGekko's.
+        '-DMODERNGEKKO_LAUNCHER_OUTPUT_NAME=gwgrecomp', '-DMODERNGEKKO_RUNNER_OUTPUT_NAME=gwgrecomp-game',
+        '-DMODERNGEKKO_LOG_FILENAME=gwgrecomp.log',
+        # Lossless Scaling frame generation (lib/lsfg, with SPIR-V's headers).
+        "-DGWG_LSFG_DIR=$((Resolve-Path 'lib/lsfg').Path -replace '\\', '/')",
+        "-DGWG_SPIRV_HEADERS=$((Resolve-Path 'external/SPIRV-Headers/include').Path -replace '\\', '/')",
+        # The .exe and window icon (tools/make-icon.py makes icons/app.res).
+        "-DMODERNGEKKO_APP_ICON_RES=$((Resolve-Path 'icons/app.res').Path -replace '\\', '/')")
+    Invoke-Checked cmake @('--build', $MgBuild, '--target', 'moderngekko-port', 'moderngekko-run', 'moderngekko-launcher', 'dolphin-tool')
+    # The programs under their old names, from builds before the rename.
+    Remove-Item -Force -ErrorAction SilentlyContinue "$MgBuild/moderngekko-run.exe", "$MgBuild/moderngekko-run.pdb", "$MgBuild/ModernGekko.exe"
+}
+
 switch ($Step) {
     'submodules' {
         Invoke-Checked git @('-c', 'core.autocrlf=false', 'submodule', 'update', '--init', '--depth', '1', $MgDir, 'external/SPIRV-Headers')
@@ -169,34 +203,7 @@ switch ($Step) {
         Invoke-Checked git (@('-c', 'core.autocrlf=false', '-C', $dolphin, 'submodule', 'update', '--init', '--recursive', '--depth', '1', '--jobs', '4') + $paths)
         Install-Patches
     }
-    'tools' {
-        Install-Patches
-        Invoke-Checked cmake @('-S', $MgDir, '-B', $MgBuild, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-            # Debug info in every object (/Z7) and a .pdb beside each program,
-            # so crash reports name the functions. Still fully optimised; the
-            # game module is built separately and doesn't change.
-            '-DCMAKE_C_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Z7', '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Z7',
-            '-DBUILD_TESTING=OFF', '-DMODERNGEKKO_ENABLE_DISC_TOOL=ON', '-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON',
-            '-DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp',
-            '-DMODERNGEKKO_FRONTEND_NAME=Geometry Wars: Galaxies',
-            '-DMODERNGEKKO_DEFAULT_WINDOW_TITLE=Geometry Wars: Galaxies',
-            "-DMODERNGEKKO_LEADERBOARD_URL=$LeaderboardUrl",
-            "-DMODERNGEKKO_MATCHMAKER_URL=$MatchmakerUrl",
-            "-DMODERNGEKKO_APP_VERSION=$((Get-Content VERSION -Raw).Trim())",
-            '-DMODERNGEKKO_RELEASES_REPO=wootbeer/gwgrecomp',
-            # Our own program names: gwgrecomp.exe (the launcher) and
-            # gwgrecomp-game.exe (the game), not ModernGekko's.
-            '-DMODERNGEKKO_LAUNCHER_OUTPUT_NAME=gwgrecomp', '-DMODERNGEKKO_RUNNER_OUTPUT_NAME=gwgrecomp-game',
-            '-DMODERNGEKKO_LOG_FILENAME=gwgrecomp.log',
-            # Lossless Scaling frame generation (lib/lsfg, with SPIR-V's headers).
-            "-DGWG_LSFG_DIR=$((Resolve-Path 'lib/lsfg').Path -replace '\\', '/')",
-            "-DGWG_SPIRV_HEADERS=$((Resolve-Path 'external/SPIRV-Headers/include').Path -replace '\\', '/')",
-            # The .exe and window icon (tools/make-icon.py makes icons/app.res).
-            "-DMODERNGEKKO_APP_ICON_RES=$((Resolve-Path 'icons/app.res').Path -replace '\\', '/')")
-        Invoke-Checked cmake @('--build', $MgBuild, '--target', 'moderngekko-port', 'moderngekko-run', 'moderngekko-launcher', 'dolphin-tool')
-        # The programs under their old names, from builds before the rename.
-        Remove-Item -Force -ErrorAction SilentlyContinue "$MgBuild/moderngekko-run.exe", "$MgBuild/moderngekko-run.pdb", "$MgBuild/ModernGekko.exe"
-    }
+    'tools' { Build-Tools }
     'extract' {
         if (-not $Rom) { throw 'Pass -Rom <path to your disc image (ISO, RVZ, WBFS...)>' }
         if (-not (Test-Path $Rom)) { throw "Not found: $Rom" }
@@ -212,6 +219,7 @@ switch ($Step) {
     'patches' { Install-Patches }
     'verify' { Test-Game }
     'recompile' {
+        Build-Tools
         Test-Game
         Invoke-Checked $PortBin @('build', $GameDir, '--backend', $Backend, '--toolchain', 'msvc', '--output', $Modules)
         # Files cl.exe failed on and how each was built in the end
@@ -231,6 +239,7 @@ switch ($Step) {
         }
     }
     'run' {
+        Build-Tools
         Test-Game
         Install-UserSettings $UserDir
         $extra = @('--user-dir', $UserDir)

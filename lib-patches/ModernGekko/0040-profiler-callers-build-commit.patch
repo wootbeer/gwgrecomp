@@ -1,0 +1,231 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f008bae..51cea57 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -62,6 +62,14 @@ set(MODERNGEKKO_APP_VERSION "" CACHE STRING "The port's version")
+ if(MODERNGEKKO_APP_VERSION)
+     add_compile_definitions(MODERNGEKKO_APP_VERSION="${MODERNGEKKO_APP_VERSION}")
+ endif()
++# The source commit the programs were built from, printed first in the game's
++# log (which build a log came from). Only that one file sees it, so a new
++# commit doesn't rebuild everything.
++set(MODERNGEKKO_BUILD_COMMIT "" CACHE STRING "Source commit of this build")
++if(MODERNGEKKO_BUILD_COMMIT)
++    set_property(SOURCE tools/moderngekko_run.cpp APPEND PROPERTY COMPILE_DEFINITIONS
++                 MODERNGEKKO_BUILD_COMMIT="${MODERNGEKKO_BUILD_COMMIT}")
++endif()
+ set(MODERNGEKKO_RELEASES_REPO "" CACHE STRING "GitHub owner/repo of the port's releases")
+ if(MODERNGEKKO_RELEASES_REPO)
+     add_compile_definitions(MODERNGEKKO_RELEASES_REPO="${MODERNGEKKO_RELEASES_REPO}")
+diff --git a/src/runtime/profiler.cpp b/src/runtime/profiler.cpp
+index 50fdaa3..4cec325 100644
+--- a/src/runtime/profiler.cpp
++++ b/src/runtime/profiler.cpp
+@@ -25,10 +25,13 @@ namespace moderngekko::runtime::profiler
+ {
+ namespace
+ {
++constexpr size_t kStackWords = 96;  // copied from the stack per sample
++
+ struct Sample
+ {
+   uintptr_t rip = 0;
+   uint32_t pc = 0, lr = 0;  // the game's, for the CPU thread (0: none found)
++  uint32_t stack_words = 0;
+ };
+ 
+ struct Watched
+@@ -38,6 +41,7 @@ struct Watched
+   HANDLE handle = nullptr;
+   const CPUState* guest = nullptr;  // once found, it stays put
+   std::vector<Sample> samples;
++  std::vector<uintptr_t> stacks;  // kStackWords per sample
+ };
+ 
+ struct ThreadTime
+@@ -135,6 +139,8 @@ struct ModuleInfo
+   uintptr_t base = 0, end = 0;
+   std::string name;
+   bool recompiled = false;
++  bool ours = false;    // the game program or the recompiled game
++  bool system = false;  // one of Windows' own
+ };
+ 
+ std::vector<ModuleInfo> Modules()
+@@ -154,6 +160,13 @@ std::vector<ModuleInfo> Modules()
+     WideCharToMultiByte(CP_UTF8, 0, entry.szModule, -1, name, sizeof(name), nullptr, nullptr);
+     m.name = name;
+     m.recompiled = m.name.find("_recomp") != std::string::npos;
++    m.ours = m.recompiled || m.base == reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
++    char path[MAX_PATH * 2] = "";
++    WideCharToMultiByte(CP_UTF8, 0, entry.szExePath, -1, path, sizeof(path), nullptr, nullptr);
++    std::string lower = path;
++    for (char& c : lower)
++      c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
++    m.system = lower.find("\\windows\\") != std::string::npos;
+     modules.push_back(std::move(m));
+   }
+   CloseHandle(snap);
+@@ -185,14 +198,18 @@ std::string HostName(const std::vector<ModuleInfo>& modules, uintptr_t addr, boo
+     DWORD64 displacement = 0;
+     // Only symbols from a .pdb: an export table alone names the nearest
+     // export, which is usually the wrong function.
+-    if (SymFromAddr(GetCurrentProcess(), addr, &displacement, symbol) &&
+-        symbol->Tag == 5 /* SymTagFunction */)
++    if (SymFromAddr(GetCurrentProcess(), addr, &displacement, symbol))
+     {
+       IMAGEHLP_MODULE64 info{};
+       info.SizeOfStruct = sizeof(info);
+-      if (SymGetModuleInfo64(GetCurrentProcess(), module->base, &info) &&
+-          (info.SymType == SymPdb || info.SymType == SymCv))
++      const bool pdb = SymGetModuleInfo64(GetCurrentProcess(), module->base, &info) &&
++                       (info.SymType == SymPdb || info.SymType == SymCv);
++      if (pdb && symbol->Tag == 5 /* SymTagFunction */)
+         return module_name + "!" + std::string(symbol->Name, symbol->NameLen);
++      // Windows' own DLLs: the nearest export, when it is close (the
++      // functions a game waits or allocates in are exported).
++      if (!pdb && module->system && displacement < 0x2000)
++        return module_name + "!" + std::string(symbol->Name, symbol->NameLen) + "~";
+     }
+   }
+   if (module == nullptr)
+@@ -201,6 +218,33 @@ std::string HostName(const std::vector<ModuleInfo>& modules, uintptr_t addr, boo
+   return fmt::format("{}+{:#x}", module_name, (addr - module->base) & ~uintptr_t{0xfff});
+ }
+ 
++// Whether `addr` (inside a loaded program, 8 bytes past its start) looks like
++// a return address: just after a call instruction.
++bool AfterCall(uintptr_t addr)
++{
++  const auto* p = reinterpret_cast<const unsigned char*>(addr);
++  if (p[-5] == 0xE8)  // call rel32
++    return true;
++  // call r/m64 (FF /2) in its 2, 3, 6 and 7 byte forms.
++  for (int length : {2, 3, 6, 7})
++    if (p[-length] == 0xFF && ((p[-length + 1] >> 3) & 7) == 2)
++      return true;
++  return false;
++}
++
++// The innermost of our own functions on a sample's stack: who called into a
++// Windows DLL (to wait, allocate, ...).
++uintptr_t OurCaller(const std::vector<ModuleInfo>& modules, const uintptr_t* words, uint32_t count)
++{
++  for (uint32_t i = 0; i < count; i++)
++  {
++    const ModuleInfo* m = ModuleOf(modules, words[i]);
++    if (m != nullptr && m->ours && words[i] >= m->base + 8 && AfterCall(words[i]))
++      return words[i];
++  }
++  return 0;
++}
++
+ template <typename Key>
+ std::vector<std::pair<Key, int>> Top(const std::unordered_map<Key, int>& counts, size_t n)
+ {
+@@ -224,10 +268,29 @@ void Report(std::string& out, const Watched& thread, const std::vector<ModuleInf
+   std::unordered_map<uint32_t, int> by_pc;
+   std::unordered_map<uint32_t, std::unordered_map<uint32_t, int>> callers;
+   std::unordered_map<uintptr_t, std::string> names;
+-  int with_pc = 0;
+-  for (const Sample& s : thread.samples)
++  std::unordered_map<std::string, int> outside;  // in a Windows DLL, by our caller
++  int with_pc = 0, outside_total = 0;
++  const auto name_of = [&](uintptr_t addr) -> const std::string& {
++    auto it = names.find(addr);
++    if (it == names.end())
++      it = names.emplace(addr, HostName(modules, addr, symbols)).first;
++    return it->second;
++  };
++  for (size_t index = 0; index < thread.samples.size(); index++)
+   {
++    const Sample& s = thread.samples[index];
+     const ModuleInfo* module = ModuleOf(modules, s.rip);
++    if (module == nullptr || !module->ours)
++    {
++      outside_total++;
++      const uintptr_t caller =
++          OurCaller(modules, thread.stacks.data() + index * kStackWords, s.stack_words);
++      std::string where = name_of(s.rip);
++      // Inside a DLL's function the page offset says little: drop it.
++      if (where.find('!') == std::string::npos && module != nullptr)
++        where = module->name;
++      outside[where + "  <-  " + (caller != 0 ? name_of(caller) : std::string("?"))]++;
++    }
+     by_module[module != nullptr ? module->name : "?"]++;
+     if (module != nullptr && module->recompiled)
+     {
+@@ -237,10 +300,7 @@ void Report(std::string& out, const Watched& thread, const std::vector<ModuleInf
+     }
+     else
+     {
+-      auto it = names.find(s.rip);
+-      if (it == names.end())
+-        it = names.emplace(s.rip, HostName(modules, s.rip, symbols)).first;
+-      by_function[it->second]++;
++      by_function[name_of(s.rip)]++;
+     }
+     if (s.pc != 0)
+     {
+@@ -257,6 +317,13 @@ void Report(std::string& out, const Watched& thread, const std::vector<ModuleInf
+   out += line + "\n";
+   for (const auto& [name, count] : Top(by_function, 14))
+     out += fmt::format("profile:   {:5.1f}%  {}\n", percent(count), name);
++  if (outside_total > total / 20)
++  {
++    out += fmt::format("profile:   in Windows and other DLLs ({:.0f}%), and which of ours called:\n",
++                       percent(outside_total));
++    for (const auto& [name, count] : Top(outside, 10))
++      out += fmt::format("profile:   {:5.1f}%  {}\n", percent(count), name);
++  }
+   if (with_pc > total / 10)
+   {
+     out += "profile:   where the game was (its pc, and the caller):\n";
+@@ -301,6 +368,7 @@ std::string Run(int milliseconds)
+       w.id = t.id;
+       w.handle = h;
+       w.samples.reserve(static_cast<size_t>(milliseconds) * 2 + 64);
++      w.stacks.resize(w.samples.capacity() * kStackWords);
+       watched.push_back(std::move(w));
+     }
+     else
+@@ -331,6 +399,18 @@ std::string Run(int milliseconds)
+       {
+         Sample s;
+         s.rip = static_cast<uintptr_t>(context.Rip);
++        // The top of its stack, for who called (read only after, see Report).
++        const uintptr_t rsp = static_cast<uintptr_t>(context.Rsp);
++        MEMORY_BASIC_INFORMATION info;
++        if ((rsp & 7) == 0 && VirtualQuery(reinterpret_cast<const void*>(rsp), &info, sizeof(info)) &&
++            info.State == MEM_COMMIT)
++        {
++          const uintptr_t end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
++          s.stack_words =
++              static_cast<uint32_t>(std::min<uintptr_t>(kStackWords, (end - rsp) / sizeof(uintptr_t)));
++          std::memcpy(w.stacks.data() + w.samples.size() * kStackWords,
++                      reinterpret_cast<const void*>(rsp), s.stack_words * sizeof(uintptr_t));
++        }
+         if (w.guest == nullptr && w.name != "Video thread")
+           w.guest = FindGuestState(context);
+         if (w.guest != nullptr)
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index fd6b48c..5a964c1 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -987,6 +987,16 @@ int main(int argc, char **argv) {
+   RedirectOutputToLogcat();
+ #endif
+   moderngekko::frontend::crash_report::Install();
++#if defined(MODERNGEKKO_APP_VERSION) || defined(MODERNGEKKO_BUILD_COMMIT)
++  std::cout << "build:"
++#if defined(MODERNGEKKO_APP_VERSION)
++            << " version " << MODERNGEKKO_APP_VERSION
++#endif
++#if defined(MODERNGEKKO_BUILD_COMMIT)
++            << ", commit " << MODERNGEKKO_BUILD_COMMIT
++#endif
++            << std::endl;
++#endif
+   try {
+     PinProcessToLargestCache(argc, argv);
+     return RunMain(argc, argv);
