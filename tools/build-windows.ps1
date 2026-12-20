@@ -184,12 +184,18 @@ switch ($Step) {
             "-DMODERNGEKKO_MATCHMAKER_URL=$MatchmakerUrl",
             "-DMODERNGEKKO_APP_VERSION=$((Get-Content VERSION -Raw).Trim())",
             '-DMODERNGEKKO_RELEASES_REPO=wootbeer/gwgrecomp',
+            # Our own program names: gwgrecomp.exe (the launcher) and
+            # gwgrecomp-game.exe (the game), not ModernGekko's.
+            '-DMODERNGEKKO_LAUNCHER_OUTPUT_NAME=gwgrecomp', '-DMODERNGEKKO_RUNNER_OUTPUT_NAME=gwgrecomp-game',
+            '-DMODERNGEKKO_LOG_FILENAME=gwgrecomp.log',
             # Lossless Scaling frame generation (lib/lsfg, with SPIR-V's headers).
             "-DGWG_LSFG_DIR=$((Resolve-Path 'lib/lsfg').Path -replace '\\', '/')",
             "-DGWG_SPIRV_HEADERS=$((Resolve-Path 'external/SPIRV-Headers/include').Path -replace '\\', '/')",
             # The .exe and window icon (tools/make-icon.py makes icons/app.res).
             "-DMODERNGEKKO_APP_ICON_RES=$((Resolve-Path 'icons/app.res').Path -replace '\\', '/')")
         Invoke-Checked cmake @('--build', $MgBuild, '--target', 'moderngekko-port', 'moderngekko-run', 'moderngekko-launcher', 'dolphin-tool')
+        # The programs under their old names, from builds before the rename.
+        Remove-Item -Force -ErrorAction SilentlyContinue "$MgBuild/moderngekko-run.exe", "$MgBuild/moderngekko-run.pdb", "$MgBuild/ModernGekko.exe"
     }
     'extract' {
         if (-not $Rom) { throw 'Pass -Rom <path to your disc image (ISO, RVZ, WBFS...)>' }
@@ -242,6 +248,6 @@ switch ($Step) {
         $module = Get-ChildItem "$Modules/$GameId/*/g${GameId}_recomp.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $module) { throw 'No module yet; run: tools\build-windows.ps1 recompile' }
         $env:STATICRECOMP_MODULE = $module.FullName
-        Invoke-Checked "$MgBuild/ModernGekko.exe" @()
+        Invoke-Checked "$MgBuild/gwgrecomp.exe" @()
     }
 }

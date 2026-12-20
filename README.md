@@ -37,15 +37,23 @@ You need your own disc image of Geometry Wars: Galaxies (USA), RGLE7D
 ## Building
 See [BUILDING.md](BUILDING.md).
 
+## Programs (Windows)
+`build\moderngekko\gwgrecomp.exe` is the launcher and
+`build\moderngekko\gwgrecomp-game.exe` the game, both with the game's icon.
+Settings, saves, `log.txt` and crash reports go in the `user` folder beside
+them (portable mode, the default), unless `--user-dir <path>` says otherwise.
+On Linux and the Steam Deck the programs keep ModernGekko's names
+(`moderngekko-run`, `ModernGekko`).
+
 ## Reporting a crash
 Everything the game prints goes to `log.txt` in the user folder (the run
 before it is kept as `log-previous.txt`). When it crashes it saves a report
 to `crash_log.txt` there, and keeps the last ten in `crash-logs/` (on Windows
 each with a `.dmp` minidump). Please attach `crash_log.txt`, `log.txt` and
 the `.dmp` when reporting a problem. The report has the build's version, where
-it crashed (with function names on Windows when `moderngekko-run.pdb` is
+it crashed (with function names on Windows when `gwgrecomp-game.pdb` is
 beside the exe), the game's own CPU state, and the last lines printed.
-If a report from Windows shows only offsets (`moderngekko-run.exe+0x...`),
+If a report from Windows shows only offsets (`gwgrecomp-game.exe+0x...`),
 `tools\resolve-crash.ps1` names them from the build's .pdb (run it before
 rebuilding).
 

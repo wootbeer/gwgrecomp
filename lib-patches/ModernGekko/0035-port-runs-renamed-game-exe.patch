@@ -1,0 +1,48 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2f149b8..36fec0c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -750,7 +750,8 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     target_include_directories(moderngekko-port PRIVATE
+         "${CMAKE_CURRENT_SOURCE_DIR}/tools")
+     target_compile_definitions(moderngekko-port PRIVATE
+-        MODERNGEKKO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
++        MODERNGEKKO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
++        MODERNGEKKO_RUNNER_FILENAME="${MODERNGEKKO_RUNNER_OUTPUT_NAME}")
+     if(DOLRECOMP_ENABLE_LLVM)
+         target_compile_definitions(moderngekko-port PRIVATE
+             MODERNGEKKO_DOLRECOMP_LLVM=1)
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index c88a151..da39c6f 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -24,6 +24,11 @@
+ #include <unordered_set>
+ #include <vector>
+ 
++// The game program, as the build names it (moderngekko-run by default).
++#ifndef MODERNGEKKO_RUNNER_FILENAME
++#define MODERNGEKKO_RUNNER_FILENAME "moderngekko-run"
++#endif
++
+ #if defined(_WIN32)
+ #include <windows.h>
+ #endif
+@@ -973,7 +978,7 @@ int PgoRun(const char* argv0, const fs::path& root, BuildOptions options,
+     training_environment.Set(
+         "LLVM_PROFILE_FILE",
+         moderngekko::pgo::PathText(workspace.raw / (game.disc_id + "-%p.profraw")));
+-    std::string run = Quote(SiblingExecutable(argv0, "moderngekko-run")) + " --game " +
++    std::string run = Quote(SiblingExecutable(argv0, MODERNGEKKO_RUNNER_FILENAME)) + " --game " +
+                       Quote(root) + " --module " + Quote(*instrumented);
+     for (const std::string& arg : options.runner_arguments)
+       run += " " + Quote(arg);
+@@ -1170,7 +1175,7 @@ int main(int argc, char** argv)
+     return 1;
+   if (command == "build")
+     return 0;
+-  std::string run = Quote(SiblingExecutable(argv[0], "moderngekko-run")) + " --game " +
++  std::string run = Quote(SiblingExecutable(argv[0], MODERNGEKKO_RUNNER_FILENAME)) + " --game " +
+                     Quote(root) + " --module " + Quote(*module);
+   for (const std::string& arg : options.runner_arguments)
+     run += " " + Quote(arg);

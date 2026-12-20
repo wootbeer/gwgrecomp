@@ -555,3 +555,18 @@ window (GWLP_USERDATA = 0) before destroying it, and WndProc hands every
 message to DefWindowProc when no platform is attached.
 The same session confirmed the Drone Select slowdown is gone with the new
 module (100% speed for ~2.75 h after boot).
+
+## Window position, program names (2026-12-20)
+- Dolphin patch 0017: the Win32 window is fitted into the monitor's work
+  area when created (shrunk with its shape if larger, centred, or a saved
+  position moved inside), so it no longer opens under the taskbar.
+- Windows program names: gwgrecomp.exe (launcher), gwgrecomp-game.exe (game),
+  gwgrecomp.log (launcher log), via build-windows.ps1's CMake options. MG
+  patch 0035 makes moderngekko-port start the game under the built name
+  (MODERNGEKKO_RUNNER_FILENAME). The module has no imports from the exe, so it
+  keeps working without a rebuild. Linux names are unchanged.
+- Drone Select: with the Null video backend on Linux it runs at full speed
+  (60 XFB copies/s), so the game code and the recompiled module keep up; no
+  blocking EFB reads, no EFB copies to RAM, ~21 EFB copies per frame (as on
+  the galaxy screen). The Windows slowdown is on the video side or in the
+  module's build there; next step is checking msvc-retries.txt.

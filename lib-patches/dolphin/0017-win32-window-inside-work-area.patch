@@ -1,0 +1,56 @@
+diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+index 64aa7ec..1edb2d8 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+@@ -62,6 +62,7 @@ private:
+   static bool RegisterRenderWindowClass();
+   bool CreateRenderWindow();
+   bool CreateMenus();
++  void FitWindowToWorkArea(bool keep_position);
+   void RefreshMenu(HMENU menu);
+   void SaveStateToStatesDirectory();
+   void ToggleFullscreen();
+@@ -124,6 +125,35 @@ bool PlatformWin32::RegisterRenderWindowClass()
+   return true;
+ }
+ 
++// Keeps the window on the screen it opens on, clear of the taskbar: a window
++// as large as the screen (or a saved position from another monitor setup)
++// would otherwise reach under the taskbar or off the screen. Shrinks it, with
++// its shape, to the monitor's work area, then centres it there (or, for a
++// saved position, moves it just enough to be inside).
++void PlatformWin32::FitWindowToWorkArea(bool keep_position)
++{
++  MONITORINFO monitor{};
++  monitor.cbSize = sizeof(monitor);
++  RECT window{};
++  if (!GetMonitorInfo(MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY), &monitor) ||
++      !GetWindowRect(m_hwnd, &window))
++    return;
++  const RECT& work = monitor.rcWork;
++  const LONG work_w = work.right - work.left, work_h = work.bottom - work.top;
++  LONG w = window.right - window.left, h = window.bottom - window.top;
++  if (w > work_w || h > work_h)
++  {
++    const double scale = std::min(static_cast<double>(work_w) / w, static_cast<double>(work_h) / h);
++    w = static_cast<LONG>(w * scale);
++    h = static_cast<LONG>(h * scale);
++  }
++  LONG x = keep_position ? window.left : work.left + (work_w - w) / 2;
++  LONG y = keep_position ? window.top : work.top + (work_h - h) / 2;
++  x = std::clamp(x, work.left, work.right - w);
++  y = std::clamp(y, work.top, work.bottom - h);
++  SetWindowPos(m_hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
++}
++
+ bool PlatformWin32::CreateRenderWindow()
+ {
+   m_hwnd = CreateWindowEx(WS_EX_CLIENTEDGE, WINDOW_CLASS_NAME, _T("Dolphin"), WS_OVERLAPPEDWINDOW,
+@@ -136,6 +166,7 @@ bool PlatformWin32::CreateRenderWindow()
+     return false;
+   }
+ 
++  FitWindowToWorkArea(m_window_x >= 0 && m_window_y >= 0);
+   ShowWindow(m_hwnd, SW_SHOW);
+   UpdateWindow(m_hwnd);
+   return true;

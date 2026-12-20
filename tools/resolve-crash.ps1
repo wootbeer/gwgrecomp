@@ -1,15 +1,21 @@
 # Names the functions in a crash report's call stack, from the .pdb the build
-# left beside moderngekko-run.exe. Run it before rebuilding: a rebuilt exe has
+# left beside the game's exe (gwgrecomp-game.exe). Run it before rebuilding: a rebuilt exe has
 # other offsets. It closes the .pdb when done (an open .pdb stops the next build
 # linking: LNK1201).
 #   .\tools\resolve-crash.ps1                      (user-host\crash_log.txt)
 #   .\tools\resolve-crash.ps1 -Log path\to\crash_log.txt
 param(
     [string]$Log = 'user-host\crash_log.txt',
-    [string]$Exe = 'build\moderngekko\moderngekko-run.exe'
+    [string]$Exe = ''
 )
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $Log)) { throw "Not found: $Log" }
+if (-not $Exe) {
+    # The game's exe: gwgrecomp-game.exe, or moderngekko-run.exe from older builds.
+    $Exe = @('build\moderngekko\gwgrecomp-game.exe', 'build\moderngekko\moderngekko-run.exe') |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $Exe) { throw 'No game exe in build\moderngekko: build with tools\build-windows.ps1 tools first.' }
+}
 if (-not (Test-Path $Exe)) { throw "Not found: $Exe" }
 $Exe = (Resolve-Path $Exe).Path
 $pdb = [IO.Path]::ChangeExtension($Exe, '.pdb')
@@ -84,7 +90,7 @@ public static class CrashSymbols {
 if (-not [CrashSymbols]::Load($Exe, (Split-Path $Exe))) { throw 'dbghelp could not load the exe and its .pdb.' }
 try {
 foreach ($line in $text) {
-    if ($line -match 'moderngekko-run\.exe\+0x([0-9a-fA-F]+)') {
+    if ($line -match ([regex]::Escape((Split-Path $Exe -Leaf)) + '\+0x([0-9a-fA-F]+)')) {
         $name = [CrashSymbols]::Name([Convert]::ToUInt64($Matches[1], 16))
         Write-Output "$line  ->  $name"
     } elseif ($line -match '^Last output:') {
