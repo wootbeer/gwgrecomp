@@ -704,3 +704,7 @@ advantage), which is a larger DolRecomp project.
   function (`game code 80059200..+800`).
 - Next: the morph loop's per-instruction bookkeeping (code generator), and a
   leaner sine/cosine hit path.
+- Windows log for 816ce62: the morph's slowest seconds 80-88% (were 64-66%).
+  The sine/cosine cache answered 96% in the first morph but 36-66% in later
+  ones; dolphin/0027 makes it 16K entries (ModernGekko/0047: cache key 9).
+  Linux, two morphs: 98% and 97%.

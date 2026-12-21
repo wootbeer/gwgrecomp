@@ -1,0 +1,15 @@
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index 9831c4c..40e1393 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -699,8 +699,8 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+       // hardware fma instead of C library calls; 6: native routines and forced
+       // inlining of the float, paired-single and byte-order helpers; 7: exact
+       // results kept for the sine/cosine pair; 8: inline division, fctiwz and
+-      // paired-single fast paths, native counters).
+-      "|gxruntime=8";
++      // paired-single fast paths, native counters; 9: larger sine/cosine cache).
++      "|gxruntime=9";
+   std::ostringstream key_tail;
+   key_tail << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity);
+   const std::string cache_key = game.dol_sha256 + "-" + key_tail.str();

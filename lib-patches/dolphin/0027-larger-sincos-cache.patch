@@ -1,0 +1,25 @@
+diff --git a/GXRuntime/include/core/cpu_natives.h b/GXRuntime/include/core/cpu_natives.h
+index 9246dd8..14f4d7e 100644
+--- a/GXRuntime/include/core/cpu_natives.h
++++ b/GXRuntime/include/core/cpu_natives.h
+@@ -424,7 +424,10 @@ typedef struct GxnSincosMemo {
+     u32 r5, r6, r7, fpscr, cr, xer, cycles;
+ } GxnSincosMemo;
+ 
+-enum { GXN_SINCOS_MEMO_SIZE = 4096 };
++/* 16K entries (about 2.6 MB): one Drone Select morph needs a few thousand,
++ * and a 4K table answered only a third to two thirds of the calls in later
++ * morphs of a session (a miss costs several hits). */
++enum { GXN_SINCOS_MEMO_BITS = 14, GXN_SINCOS_MEMO_SIZE = 1 << GXN_SINCOS_MEMO_BITS };
+ 
+ /* The key for this call, false if the constants are not in RAM (no memo). */
+ static inline bool gxn_sincos_key(CPUState* cpu, bool cosine, GxnSincosKey* k) {
+@@ -460,7 +463,7 @@ static inline bool gxn_sincos_key_eq(const GxnSincosKey* a, const GxnSincosKey*
+ static inline u32 gxn_sincos_slot(const GxnSincosKey* k) {
+     u64 h = k->f1 ^ ((u64)k->fpscr << 32) ^ k->cr ^ ((u64)k->cosine << 63);
+     h *= 0x9E3779B97F4A7C15ull;
+-    return (u32)(h >> 52) & (GXN_SINCOS_MEMO_SIZE - 1);
++    return (u32)(h >> (64 - GXN_SINCOS_MEMO_BITS));
+ }
+ 
+ /* The sine/cosine pair. `cosine` selects the second entry point.
