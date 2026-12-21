@@ -1,0 +1,118 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index c58ace2..f8a5ba0 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -49,6 +49,7 @@
+ #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
+ #include "InputCommon/ControllerEmu/ControllerEmu.h"
+ #include "Common/FileUtil.h"
++#include "Common/DynamicLibrary.h"
+ #include "Core/Config/SYSCONFSettings.h"
+ #include "UICommon/UICommon.h"
+ #include "VideoCommon/FrameDumper.h"
+@@ -1755,7 +1756,17 @@ RuntimeRunResult Runtime::Run() {
+   }
+   // Every 10 s of play, the speed and what the graphics did, on the console:
+   // the slow spots of one test run, told from the log alone.
+-  std::jthread perf_thread([](std::stop_token stop_token) {
++  // The game module's counters for its native routines (gx_native_stats),
++  // read from the module by name; a module without them just has none.
++  std::string stats_module_path;
++  if (m_impl->config.module.kind == ModuleSource::Kind::DynamicPath)
++    stats_module_path = m_impl->config.module.path.string();
++  std::jthread perf_thread([stats_module_path](std::stop_token stop_token) {
++    using NativeStatsFn = void (*)(uint64_t*, uint32_t);
++    Common::DynamicLibrary stats_library;
++    NativeStatsFn native_stats = nullptr;
++    bool stats_looked = false;
++    uint64_t natives_before[16] = {};
+     bool told = false;
+     double sum = 0, slowest = 1e9;
+     int seconds = 0, shaders_before = -1;
+@@ -1826,6 +1837,31 @@ RuntimeRunResult Runtime::Run() {
+                                sum / seconds, slowest, perf.GetFPS(),
+                                shaders_before < 0 ? 0 : std::max(shaders - shaders_before, 0))
+                 << std::endl;
++      // The sine/cosine shortcut (and its cache) and floor: how often they
++      // ran and how they ended, so a log shows whether they are working.
++      if (!stats_looked) {
++        stats_looked = true;
++        if (!stats_module_path.empty() && stats_library.Open(stats_module_path.c_str()))
++          native_stats = reinterpret_cast<NativeStatsFn>(
++              stats_library.GetSymbolAddress("gx_native_stats"));
++        if (native_stats == nullptr)
++          std::cout << "natives: this game module has no counters" << std::endl;
++      }
++      if (native_stats != nullptr) {
++        uint64_t now[16] = {};
++        native_stats(now, 16);
++        uint64_t d[16];
++        for (int i = 0; i < 16; ++i)
++          d[i] = now[i] - natives_before[i];
++        std::copy(std::begin(now), std::end(now), std::begin(natives_before));
++        const uint64_t handed_back = d[0] - std::min(d[0], d[1] + d[2] + d[3]);
++        if (d[0] > 0 || d[5] > 0)
++          std::cout << fmt::format("natives: last 10 s sin/cos {} calls: {} from the cache, "
++                                   "{} worked out, {} refused at entry, {} handed back; "
++                                   "floor {} calls, {} handed back",
++                                   d[0], d[2], d[3], d[1], handed_back, d[5], d[6])
++                    << std::endl;
++      }
+       // Disc reads: the host time they took and how long the game waited for
+       // them (a slow drive, network share or antivirus shows up here).
+       const DVD::ReadStats disc = DVD::TakeReadStats();
+diff --git a/src/runtime/profiler.cpp b/src/runtime/profiler.cpp
+index e52b60e..a2b0fc4 100644
+--- a/src/runtime/profiler.cpp
++++ b/src/runtime/profiler.cpp
+@@ -208,7 +208,10 @@ std::string HostName(const std::vector<ModuleInfo>& modules, uintptr_t addr, boo
+       info.SizeOfStruct = sizeof(info);
+       const bool pdb = SymGetModuleInfo64(GetCurrentProcess(), module->base, &info) &&
+                        (info.SymType == SymPdb || info.SymType == SymCv);
+-      if (pdb && symbol->Tag == 5 /* SymTagFunction */)
++      // The game module's .pdb holds public names only (no debug info, so
++      // no slower build): those are exact for its functions too.
++      if (pdb && (symbol->Tag == 5 /* SymTagFunction */ ||
++                  (module->recompiled && symbol->Tag == 10 /* SymTagPublicSymbol */)))
+         return module_name + "!" + std::string(symbol->Name, symbol->NameLen);
+       // Windows' own DLLs: the nearest export, when it is close (the
+       // functions a game waits or allocates in are exported).
+@@ -298,9 +301,19 @@ void Report(std::string& out, const Watched& thread, const std::vector<ModuleInf
+     by_module[module != nullptr ? module->name : "?"]++;
+     if (module != nullptr && module->recompiled)
+     {
+-      // The game's own code: its address in the game says more than the
+-      // host's.
+-      by_function[fmt::format("game code at {:08x}", s.pc & ~3u)]++;
++      // The game's own code, by the function the host was in (the module's
++      // .pdb): func_80059200 is the game code from 80059200 on (a block of
++      // 0x800 bytes), other names are the runtime's helpers in the module.
++      // Without names, the game's pc (stored before each instruction; inside
++      // a native routine, the routine's entry).
++      const std::string host = name_of(s.rip);
++      const size_t func = host.find("!func_");
++      if (func != std::string::npos)
++        by_function[fmt::format("game code {}..+800", host.substr(func + 6))]++;
++      else if (host.find('!') != std::string::npos)
++        by_function[host]++;
++      else
++        by_function[fmt::format("game code at {:08x}", s.pc & ~3u)]++;
+     }
+     else
+     {
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index d9dc529..9831c4c 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -698,8 +698,9 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+       // bump when they change how the module runs (2: inline float tests and
+       // hardware fma instead of C library calls; 6: native routines and forced
+       // inlining of the float, paired-single and byte-order helpers; 7: exact
+-      // results kept for the sine/cosine pair).
+-      "|gxruntime=7";
++      // results kept for the sine/cosine pair; 8: inline division, fctiwz and
++      // paired-single fast paths, native counters).
++      "|gxruntime=8";
+   std::ostringstream key_tail;
+   key_tail << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity);
+   const std::string cache_key = game.dol_sha256 + "-" + key_tail.str();

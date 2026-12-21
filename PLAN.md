@@ -675,3 +675,32 @@ Forcing them inline (always_inline) gained only ~3 points and made the module
 build 70% longer, so it was left out. Real gains now need code generation
 that keeps guest registers in host registers across a block (the JIT's main
 advantage), which is a larger DolRecomp project.
+
+## Wishlist
+
+- Custom music: let players replace the game's music tracks with their own
+  files, as paxdino, the Turok: Rage Wars port and conceptoflove's JSRF port
+  do (read those for how they find, name and loop the replacement tracks; the
+  conceptoflove checkout is read-only for us). The game streams its music as
+  .kRAW files from the disc (see "Disc reads"), so a replacement would hook
+  that stream. Players supply their own music; none goes in the repo.
+
+## Drone Select morph, what it really costs (2026-12-21)
+
+- Measured with real drawing, the morph calls the game's sine/cosine pair
+  about 83,000 times a frame (4.1 million in 10 s on the slow test VM). The
+  Null graphics backend makes the game skip most of that work, so speed tests
+  of the morph must draw: earlier Null-backend comparisons measured the wrong
+  thing.
+- The sine/cosine cache hits about 96% of calls. With real drawing the costs
+  on Linux were the morph loop (func_80059200, ~24%), sine/cosine (~13-17%),
+  the grid physics (func_80056A00) and the float helpers (~10%).
+- dolphin/0026: inline fast paths for fdivs/fdiv, fctiwz and the paired-single
+  add/sub/div/mul/muls0/muls1/sum0/sum1, exact whenever the results are
+  finite (44 million random and edge-case operations matched the helpers bit
+  for bit under gcc and clang); counters for the natives, read by the runtime
+  (ModernGekko/0046) into a `natives:` log line every 10 s; the Windows module
+  link writes a .pdb (public names only) so the profiler names game code by
+  function (`game code 80059200..+800`).
+- Next: the morph loop's per-instruction bookkeeping (code generator), and a
+  leaner sine/cosine hit path.

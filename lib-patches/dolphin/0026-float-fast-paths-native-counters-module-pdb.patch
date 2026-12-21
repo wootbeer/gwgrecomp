@@ -1,0 +1,334 @@
+diff --git a/GXRuntime/include/core/cpu_float_inline.h b/GXRuntime/include/core/cpu_float_inline.h
+index fc20a93..231f46d 100644
+--- a/GXRuntime/include/core/cpu_float_inline.h
++++ b/GXRuntime/include/core/cpu_float_inline.h
+@@ -242,6 +242,151 @@ GX_FI_INLINE void gx_fi_fcmp(CPUState* cpu, u8 crfd, f64 a, f64 b, bool ordered)
+     cpu->cr = (cpu->cr & ~(0xFu << shift)) | (compare << shift);
+ }
+ 
++/* Division: a finite quotient means a finite dividend and a nonzero divisor
++ * (or an infinite one, giving zero), where ni_div() raises nothing. */
++GX_FI_INLINE void gx_fi_fdivs(CPUState* cpu, u8 d, u8 a, u8 b) {
++    const f64 quotient = cpu->fpr[a] / cpu->fpr[b];
++    if (!gx_fi_finite(quotient)) {
++        ppc_fdivs(cpu, d, a, b);
++        return;
++    }
++    gx_fi_write_single(cpu, d, gx_fi_force_single(cpu, quotient));
++}
++
++GX_FI_INLINE void gx_fi_fdiv(CPUState* cpu, u8 d, u8 a, u8 b) {
++    const f64 quotient = cpu->fpr[a] / cpu->fpr[b];
++    if (!gx_fi_finite(quotient)) {
++        ppc_fdiv(cpu, d, a, b);
++        return;
++    }
++    gx_fi_write_double(cpu, d, quotient);
++}
++
++/* fctiwz (the C cast to int): a value that truncates into the int range. The
++ * helper's other cases (NaN, out of range, the other rounding modes) go to it. */
++GX_FI_INLINE bool gx_fi_fctiw(CPUState* cpu, f64 value, bool toward_zero, u64* output) {
++    if (!toward_zero || !(value > -2147483649.0 && value < 2147483648.0))
++        return ppc_fctiw(cpu, value, toward_zero, output);
++    const s32 truncated = (s32)value;
++    const f64 rounded = (f64)truncated;
++    cpu->fpscr &= ~(GX_FI_FPSCR_FI | GX_FI_FPSCR_FR);
++    if (rounded != value) {
++        /* set_fp_exception(XX) */
++        if ((cpu->fpscr & GX_FI_FPSCR_XX) != GX_FI_FPSCR_XX)
++            cpu->fpscr |= GX_FI_FPSCR_FX;
++        cpu->fpscr |= GX_FI_FPSCR_XX;
++        gx_fi_fpscr_updated(cpu);
++        cpu->fpscr |= GX_FI_FPSCR_FI;
++    }
++    const u32 result = (u32)truncated;
++    *output = 0xFFF8000000000000ull | result |
++              ((result == 0 && (f64_bits(value) >> 63) != 0) ? 0x100000000ull : 0ull);
++    return true;
++}
++
++/* Paired singles: both lanes worked out, then written (d may be a source).
++ * The helpers take no special branch when both results are finite. */
++GX_FI_INLINE void gx_fi_write_pair(CPUState* cpu, u8 d, f32 ps0, f32 ps1, f32 fprf_from) {
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    gx_fi_set_fprf(cpu, gx_fi_classify_f32(fprf_from));
++}
++
++GX_FI_INLINE void gx_fi_ps_add(CPUState* cpu, u8 d, u8 a, u8 b) {
++    const f64 r0 = cpu->fpr[a] + cpu->fpr[b];
++    const f64 r1 = cpu->ps1[a] + cpu->ps1[b];
++    if (!gx_fi_finite(r0) || !gx_fi_finite(r1)) {
++        ppc_ps_add_op(cpu, d, a, b);
++        return;
++    }
++    const f32 ps0 = gx_fi_force_single(cpu, r0);
++    gx_fi_write_pair(cpu, d, ps0, gx_fi_force_single(cpu, r1), ps0);
++}
++
++GX_FI_INLINE void gx_fi_ps_sub(CPUState* cpu, u8 d, u8 a, u8 b) {
++    const f64 r0 = cpu->fpr[a] - cpu->fpr[b];
++    const f64 r1 = cpu->ps1[a] - cpu->ps1[b];
++    if (!gx_fi_finite(r0) || !gx_fi_finite(r1)) {
++        ppc_ps_sub_op(cpu, d, a, b);
++        return;
++    }
++    const f32 ps0 = gx_fi_force_single(cpu, r0);
++    gx_fi_write_pair(cpu, d, ps0, gx_fi_force_single(cpu, r1), ps0);
++}
++
++GX_FI_INLINE void gx_fi_ps_div(CPUState* cpu, u8 d, u8 a, u8 b) {
++    const f64 r0 = cpu->fpr[a] / cpu->fpr[b];
++    const f64 r1 = cpu->ps1[a] / cpu->ps1[b];
++    if (!gx_fi_finite(r0) || !gx_fi_finite(r1)) {
++        ppc_ps_div_op(cpu, d, a, b);
++        return;
++    }
++    const f32 ps0 = gx_fi_force_single(cpu, r0);
++    gx_fi_write_pair(cpu, d, ps0, gx_fi_force_single(cpu, r1), ps0);
++}
++
++/* frC (or one of its lanes) rounded to 25 bits, as force_25bit_c() does for a
++ * normal number or zero; a denormal goes to the helper. */
++GX_FI_INLINE int gx_fi_ps_mul_lanes(CPUState* cpu, f64 a0, f64 a1, f64 c0, f64 c1,
++                                    f32* ps0, f32* ps1) {
++    f64 r0, r1;
++    if (!gx_fi_round_c(c0, &c0) || !gx_fi_round_c(c1, &c1) ||
++        !gx_fi_finite(r0 = a0 * c0) || !gx_fi_finite(r1 = a1 * c1))
++        return 0;
++    *ps0 = gx_fi_force_single(cpu, r0);
++    *ps1 = gx_fi_force_single(cpu, r1);
++    return 1;
++}
++
++GX_FI_INLINE void gx_fi_ps_mul(CPUState* cpu, u8 d, u8 a, u8 c) {
++    f32 ps0, ps1;
++    if (!gx_fi_ps_mul_lanes(cpu, cpu->fpr[a], cpu->ps1[a], cpu->fpr[c], cpu->ps1[c], &ps0, &ps1)) {
++        ppc_ps_mul_op(cpu, d, a, c);
++        return;
++    }
++    gx_fi_write_pair(cpu, d, ps0, ps1, ps0);
++}
++
++GX_FI_INLINE void gx_fi_ps_muls0(CPUState* cpu, u8 d, u8 a, u8 c) {
++    f32 ps0, ps1;
++    if (!gx_fi_ps_mul_lanes(cpu, cpu->fpr[a], cpu->ps1[a], cpu->fpr[c], cpu->fpr[c], &ps0, &ps1)) {
++        ppc_ps_muls0(cpu, d, a, c);
++        return;
++    }
++    gx_fi_write_pair(cpu, d, ps0, ps1, ps0);
++}
++
++GX_FI_INLINE void gx_fi_ps_muls1(CPUState* cpu, u8 d, u8 a, u8 c) {
++    f32 ps0, ps1;
++    if (!gx_fi_ps_mul_lanes(cpu, cpu->fpr[a], cpu->ps1[a], cpu->ps1[c], cpu->ps1[c], &ps0, &ps1)) {
++        ppc_ps_muls1(cpu, d, a, c);
++        return;
++    }
++    gx_fi_write_pair(cpu, d, ps0, ps1, ps0);
++}
++
++/* ps_sum0/ps_sum1: the lane that is only copied takes no branch in the helper
++ * whatever its value; the sum must be finite. */
++GX_FI_INLINE void gx_fi_ps_sum0(CPUState* cpu, u8 d, u8 a, u8 c, u8 b) {
++    const f64 sum = cpu->fpr[a] + cpu->ps1[b];
++    if (!gx_fi_finite(sum)) {
++        ppc_ps_sum0(cpu, d, a, c, b);
++        return;
++    }
++    const f32 ps0 = gx_fi_force_single(cpu, sum);
++    gx_fi_write_pair(cpu, d, ps0, gx_fi_force_single(cpu, cpu->ps1[c]), ps0);
++}
++
++GX_FI_INLINE void gx_fi_ps_sum1(CPUState* cpu, u8 d, u8 a, u8 c, u8 b) {
++    const f64 sum = cpu->fpr[a] + cpu->ps1[b];
++    if (!gx_fi_finite(sum)) {
++        ppc_ps_sum1(cpu, d, a, c, b);
++        return;
++    }
++    const f32 ps1 = gx_fi_force_single(cpu, sum);
++    gx_fi_write_pair(cpu, d, gx_fi_force_single(cpu, cpu->fpr[c]), ps1, ps1);
++}
++
+ #define ppc_fadds gx_fi_fadds
+ #define ppc_fsubs gx_fi_fsubs
+ #define ppc_fmuls gx_fi_fmuls
+@@ -251,5 +396,16 @@ GX_FI_INLINE void gx_fi_fcmp(CPUState* cpu, u8 crfd, f64 a, f64 b, bool ordered)
+ #define ppc_fma gx_fi_fma
+ #define ppc_frsp gx_fi_frsp
+ #define ppc_fcmp gx_fi_fcmp
++#define ppc_fdivs gx_fi_fdivs
++#define ppc_fdiv gx_fi_fdiv
++#define ppc_fctiw gx_fi_fctiw
++#define ppc_ps_add_op gx_fi_ps_add
++#define ppc_ps_sub_op gx_fi_ps_sub
++#define ppc_ps_div_op gx_fi_ps_div
++#define ppc_ps_mul_op gx_fi_ps_mul
++#define ppc_ps_muls0 gx_fi_ps_muls0
++#define ppc_ps_muls1 gx_fi_ps_muls1
++#define ppc_ps_sum0 gx_fi_ps_sum0
++#define ppc_ps_sum1 gx_fi_ps_sum1
+ 
+ #endif /* GXRUNTIME_CPU_FLOAT_INLINE_H */
+diff --git a/GXRuntime/include/core/cpu_natives.h b/GXRuntime/include/core/cpu_natives.h
+index fccf6bf..9246dd8 100644
+--- a/GXRuntime/include/core/cpu_natives.h
++++ b/GXRuntime/include/core/cpu_natives.h
+@@ -113,6 +113,19 @@ typedef struct GxnStack {
+     u32 offset;
+ } GxnStack;
+ 
++/* Counters read by the host (gx_native_stats in cpu.c). */
++extern u64 g_gxn_stats[16];
++enum GxnStat {
++    GXN_STAT_SINCOS_CALLS = 0, /* sin/cos entered */
++    GXN_STAT_SINCOS_GATED,     /* refused at the entry checks */
++    GXN_STAT_SINCOS_HITS,      /* answered from the memo */
++    GXN_STAT_SINCOS_COMPUTED,  /* worked out and committed */
++    GXN_STAT_SINCOS_BAILED,    /* handed back to the game code midway */
++    GXN_STAT_FLOOR_CALLS,
++    GXN_STAT_FLOOR_BAILED,
++};
++#define GXN_COUNT(stat) (++g_gxn_stats[(stat)])
++
+ static inline bool gxn_stack_open(CPUState* cpu, GxnStack* st, u32 low, u32 high) {
+     u32 offset;
+     u8* host = high > low ? get_ram_ptr(cpu, low, high - low, &offset) : NULL;
+@@ -361,14 +374,19 @@ done:
+ static inline bool gx_native_floor(CPUState* cpu) {
+     const u32 sp = cpu->gpr[1];
+     GxnStack st;
+-    if (!gxn_fp_usable(cpu) || !gxn_stack_open(cpu, &st, sp - 16u, sp))
++    GXN_COUNT(GXN_STAT_FLOOR_CALLS);
++    if (!gxn_fp_usable(cpu) || !gxn_stack_open(cpu, &st, sp - 16u, sp)) {
++        GXN_COUNT(GXN_STAT_FLOOR_BAILED);
+         return false;
++    }
+     GxnFp s = {cpu->fpscr, cpu->cr, cpu->xer};
+     GxnFloorRegs g = {cpu->gpr[0], cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7],
+                       cpu->fpr[0], cpu->fpr[1], cpu->fpr[2]};
+     const u32 cycles = gxn_floor_body(cpu, &s, &st, sp, &g);
+-    if (cycles == 0)
++    if (cycles == 0) {
++        GXN_COUNT(GXN_STAT_FLOOR_BAILED);
+         return false;
++    }
+     cpu->gpr[0] = g.r0;
+     cpu->gpr[3] = g.r3;
+     cpu->gpr[4] = g.r4;
+@@ -415,7 +433,6 @@ static inline bool gxn_sincos_key(CPUState* cpu, bool cosine, GxnSincosKey* k) {
+     const u8* c = get_ram_ptr(cpu, r2 + (u32)(s32)-32720, 32720u - 27440u, &unused);
+     if (!c)
+         return false;
+-    memset(k, 0, sizeof(*k));
+     k->f1 = f64_bits(cpu->fpr[1]);
+     k->floor_k0 = read_be64(c + (32720 - 27456));
+     k->floor_k1 = read_be64(c + (32720 - 27448));
+@@ -432,6 +449,14 @@ static inline bool gxn_sincos_key(CPUState* cpu, bool cosine, GxnSincosKey* k) {
+     return true;
+ }
+ 
++/* Field by field, so no compiler turns it into a library call (Windows did). */
++static inline bool gxn_sincos_key_eq(const GxnSincosKey* a, const GxnSincosKey* b) {
++    return a->f1 == b->f1 && a->valid == b->valid && a->cosine == b->cosine &&
++           a->fpscr == b->fpscr && a->cr == b->cr && a->xer == b->xer && a->r2 == b->r2 &&
++           a->floor_k0 == b->floor_k0 && a->floor_k1 == b->floor_k1 && a->scale == b->scale &&
++           a->offset == b->offset && a->k_a == b->k_a && a->k_b == b->k_b;
++}
++
+ static inline u32 gxn_sincos_slot(const GxnSincosKey* k) {
+     u64 h = k->f1 ^ ((u64)k->fpscr << 32) ^ k->cr ^ ((u64)k->cosine << 63);
+     h *= 0x9E3779B97F4A7C15ull;
+@@ -450,16 +475,19 @@ static inline bool gxn_sincos(CPUState* cpu, bool cosine) {
+     const u32 frame = sp - 48u;
+     const u32 gqr0 = cpu->gqr[0];
+     GxnStack st;
++    GXN_COUNT(GXN_STAT_SINCOS_CALLS);
+     if (!gxn_fp_usable(cpu) || (gqr0 & 7u) != 0u || ((gqr0 >> 16) & 7u) != 0u ||
+-        (cpu->hid2 & PPC_HID2_LSQE) == 0u || !gxn_stack_open(cpu, &st, frame - 16u, sp + 8u))
++        (cpu->hid2 & PPC_HID2_LSQE) == 0u || !gxn_stack_open(cpu, &st, frame - 16u, sp + 8u)) {
++        GXN_COUNT(GXN_STAT_SINCOS_GATED);
+         return false;
++    }
+ 
+     static GxnSincosMemo memo_table[GXN_SINCOS_MEMO_SIZE];
+     GxnSincosKey key;
+     GxnSincosMemo* memo = NULL;
+     if (gxn_sincos_key(cpu, cosine, &key)) {
+         memo = &memo_table[gxn_sincos_slot(&key)];
+-        if (memcmp(&memo->key, &key, sizeof(key)) == 0) {
++        if (gxn_sincos_key_eq(&memo->key, &key)) {
+             /* The same stack words, in the same places, as the routine. */
+             const u32 lr_hit = cpu->lr;
+             const f64 f31_hit = cpu->fpr[31];
+@@ -489,6 +517,7 @@ static inline bool gxn_sincos(CPUState* cpu, bool cosine) {
+             cpu->cr = memo->cr;
+             cpu->xer = memo->xer;
+             cpu->downcount -= memo->cycles;
++            GXN_COUNT(GXN_STAT_SINCOS_HITS);
+             return true;
+         }
+     }
+@@ -615,6 +644,7 @@ static inline bool gxn_sincos(CPUState* cpu, bool cosine) {
+         memo->xer = cpu->xer;
+         memo->cycles = (cosine ? 10u : 12u) + floor_cycles + 44u;
+     }
++    GXN_COUNT(GXN_STAT_SINCOS_COMPUTED);
+     return true;
+ }
+ 
+diff --git a/GXRuntime/src/core/cpu.c b/GXRuntime/src/core/cpu.c
+index ccf0d73..fb5b0c1 100644
+--- a/GXRuntime/src/core/cpu.c
++++ b/GXRuntime/src/core/cpu.c
+@@ -104,6 +104,19 @@ void ppc_set_xer_ov(CPUState* cpu, bool ov) {
+ 
+ bool g_ppc_lazy_fp_enabled = true;
+ 
++/* How the native routines (core/cpu_natives.h) went, for the host's log:
++ * see GxnStat. Only the CPU thread writes them; the host reads them by name
++ * (gx_native_stats), so a host without the reader is unaffected. */
++u64 g_gxn_stats[16];
++#if defined(_MSC_VER)
++__declspec(dllexport) void gx_native_stats(u64* out, u32 count) {
++#else
++__attribute__((visibility("default"))) void gx_native_stats(u64* out, u32 count) {
++#endif
++    for (u32 i = 0; i < count && i < 16u; ++i)
++        out[i] = g_gxn_stats[i];
++}
++
+ void ppc_lazy_fp_set_enabled(bool enabled) {
+     g_ppc_lazy_fp_enabled = enabled;
+ }
+diff --git a/module-template/CMakeLists.txt b/module-template/CMakeLists.txt
+index 266645b..c8677ab 100644
+--- a/module-template/CMakeLists.txt
++++ b/module-template/CMakeLists.txt
+@@ -127,6 +127,12 @@ target_include_directories(${MODULE_NAME} PRIVATE
+ if(NOT WIN32)
+   target_link_libraries(${MODULE_NAME} PRIVATE m)
+ endif()
++if(WIN32)
++  # A .pdb beside the module with the names of its functions (the public
++  # symbols only: the compile is unchanged), so the runtime's profiler can name
++  # the game code a slow second spent its time in.
++  target_link_options(${MODULE_NAME} PRIVATE "LINKER:/DEBUG")
++endif()
+ if(UNIX AND NOT APPLE)
+   target_link_options(${MODULE_NAME} PRIVATE
+     "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/module.exports")
+diff --git a/module-template/module.exports b/module-template/module.exports
+index 6a4e9ca..3b004ee 100644
+--- a/module-template/module.exports
++++ b/module-template/module.exports
+@@ -8,6 +8,8 @@
+        already (GXRuntime marks it visibility("default")); only this version
+        script was hiding it on Linux. */
+     ppc_set_mem_write_journal;
++    /* The runtime's log reads the native routines' counters through this. */
++    gx_native_stats;
+   local:
+     *;
+ };
