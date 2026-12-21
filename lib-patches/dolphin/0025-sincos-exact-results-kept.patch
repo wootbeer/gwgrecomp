@@ -1,0 +1,129 @@
+diff --git a/GXRuntime/include/core/cpu_natives.h b/GXRuntime/include/core/cpu_natives.h
+index ca10b75..fccf6bf 100644
+--- a/GXRuntime/include/core/cpu_natives.h
++++ b/GXRuntime/include/core/cpu_natives.h
+@@ -385,6 +385,59 @@ static inline bool gx_native_floor(CPUState* cpu) {
+     return true;
+ }
+ 
++/* Results of the sine/cosine pair, kept by everything they depend on: the
++ * input, the FPSCR, CR and XER it starts from, and the constants it loads from
++ * the game's small-data area (read each call, so a changed constant is a
++ * miss). A game calls these with the same few inputs over and over (the drone
++ * select morph: 83,000 calls a frame, under 200 inputs), so the answer, the
++ * registers, flags and stack words alike, is the one the routine would give;
++ * it is only not worked out again. */
++typedef struct GxnSincosKey {
++    u64 f1;
++    u64 floor_k0, floor_k1;
++    u32 fpscr, cr, xer, r2;
++    u32 scale, offset, k_a, k_b;
++    u32 cosine, valid;
++} GxnSincosKey;
++
++typedef struct GxnSincosMemo {
++    GxnSincosKey key;
++    f64 fpr[8];
++    u32 r5, r6, r7, fpscr, cr, xer, cycles;
++} GxnSincosMemo;
++
++enum { GXN_SINCOS_MEMO_SIZE = 4096 };
++
++/* The key for this call, false if the constants are not in RAM (no memo). */
++static inline bool gxn_sincos_key(CPUState* cpu, bool cosine, GxnSincosKey* k) {
++    const u32 r2 = cpu->gpr[2];
++    u32 unused;
++    const u8* c = get_ram_ptr(cpu, r2 + (u32)(s32)-32720, 32720u - 27440u, &unused);
++    if (!c)
++        return false;
++    memset(k, 0, sizeof(*k));
++    k->f1 = f64_bits(cpu->fpr[1]);
++    k->floor_k0 = read_be64(c + (32720 - 27456));
++    k->floor_k1 = read_be64(c + (32720 - 27448));
++    k->fpscr = cpu->fpscr;
++    k->cr = cpu->cr;
++    k->xer = cpu->xer;
++    k->r2 = r2;
++    k->scale = read_be32(c + (32720 - 32344));
++    k->offset = cosine ? 0u : read_be32(c + (32720 - 32348));
++    k->k_a = read_be32(c + (32720 - 32720));
++    k->k_b = read_be32(c + (32720 - 32704));
++    k->cosine = cosine ? 1u : 0u;
++    k->valid = 1;
++    return true;
++}
++
++static inline u32 gxn_sincos_slot(const GxnSincosKey* k) {
++    u64 h = k->f1 ^ ((u64)k->fpscr << 32) ^ k->cr ^ ((u64)k->cosine << 63);
++    h *= 0x9E3779B97F4A7C15ull;
++    return (u32)(h >> 52) & (GXN_SINCOS_MEMO_SIZE - 1);
++}
++
+ /* The sine/cosine pair. `cosine` selects the second entry point.
+  *
+  * FPSCR is worked out once: every op here rewrites FPRF, the multiplies after
+@@ -401,6 +454,45 @@ static inline bool gxn_sincos(CPUState* cpu, bool cosine) {
+         (cpu->hid2 & PPC_HID2_LSQE) == 0u || !gxn_stack_open(cpu, &st, frame - 16u, sp + 8u))
+         return false;
+ 
++    static GxnSincosMemo memo_table[GXN_SINCOS_MEMO_SIZE];
++    GxnSincosKey key;
++    GxnSincosMemo* memo = NULL;
++    if (gxn_sincos_key(cpu, cosine, &key)) {
++        memo = &memo_table[gxn_sincos_slot(&key)];
++        if (memcmp(&memo->key, &key, sizeof(key)) == 0) {
++            /* The same stack words, in the same places, as the routine. */
++            const u32 lr_hit = cpu->lr;
++            const f64 f31_hit = cpu->fpr[31];
++            const u32 f31_pair1_hit = convert_to_single_ftz(f64_bits(cpu->ps1[31]));
++            gxn_w32(&st, frame, sp);
++            gxn_w32(&st, frame + 52u, lr_hit);
++            gxn_w64(&st, frame + 32u, f64_bits(f31_hit));
++            gxn_w32(&st, frame + 40u, convert_to_single_ftz(f64_bits(f31_hit)));
++            gxn_w32(&st, frame + 44u, f31_pair1_hit);
++            gxn_w32(&st, frame - 16u, frame);
++            gxn_w64(&st, frame - 8u, ((u64)memo->r5 << 32) | memo->r6);
++            gxn_w32(&st, frame + (cosine ? 20u : 12u), 0xC2255DE1u);
++            gxn_w32(&st, frame + (cosine ? 24u : 8u), 0x40C90FDBu);
++            gxn_w32(&st, frame + 16u, 0x42A33458u);
++            gxn_w32(&st, frame + (cosine ? 12u : 20u), 0xC2992663u);
++            gxn_w32(&st, frame + (cosine ? 8u : 24u), 0x421ED7BBu);
++            cpu->gpr[0] = lr_hit;
++            cpu->gpr[3] = 0x421F0000u;
++            cpu->gpr[4] = 0xC2992663u;
++            cpu->gpr[5] = memo->r5;
++            cpu->gpr[6] = memo->r6;
++            cpu->gpr[7] = memo->r7;
++            for (int i = 0; i < 8; ++i)
++                cpu->fpr[i] = cpu->ps1[i] = memo->fpr[i];
++            cpu->ps1[31] = f64_value(convert_to_double(f31_pair1_hit));
++            cpu->fpscr = memo->fpscr;
++            cpu->cr = memo->cr;
++            cpu->xer = memo->xer;
++            cpu->downcount -= memo->cycles;
++            return true;
++        }
++    }
++
+     const u32 r2 = cpu->gpr[2];
+     const u32 lr = cpu->lr;
+     const u32 fpscr_in = cpu->fpscr;
+@@ -511,6 +603,18 @@ static inline bool gxn_sincos(CPUState* cpu, bool cosine) {
+     cpu->cr = s.cr;
+     cpu->xer = s.xer;
+     cpu->downcount -= (cosine ? 10u : 12u) + floor_cycles + 44u;
++    if (memo) {
++        memo->key = key;
++        for (int i = 0; i < 8; ++i)
++            memo->fpr[i] = cpu->fpr[i];
++        memo->r5 = g.r5;
++        memo->r6 = g.r6;
++        memo->r7 = g.r7;
++        memo->fpscr = cpu->fpscr;
++        memo->cr = cpu->cr;
++        memo->xer = cpu->xer;
++        memo->cycles = (cosine ? 10u : 12u) + floor_cycles + 44u;
++    }
+     return true;
+ }
+ 

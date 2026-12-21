@@ -1,0 +1,74 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 2076342..c58ace2 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1767,8 +1767,11 @@ RuntimeRunResult Runtime::Run() {
+       for (int i = 0; i < 10 && !stop_token.stop_requested(); ++i)
+         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+       auto &system = Core::System::GetInstance();
+-      if (Core::GetState(system) != Core::State::Running)
++      if (Core::GetState(system) != Core::State::Running) {
++        // Paused or shutting down: no sampling (the game's state may go away).
++        runtime::profiler::StopRolling();
+         continue;
++      }
+       if (!told && g_video_backend) {
+         told = true;
+         std::string adapter = g_backend_info.AdapterName;
+@@ -1842,6 +1845,7 @@ RuntimeRunResult Runtime::Run() {
+   // Closing: silent at once while the game shuts down (the window hides too,
+   // on Windows), so quitting feels immediate.
+   PlatformInput::SetClosingHook(+[] {
++    runtime::profiler::StopRolling();
+ #if MODERNGEKKO_NATIVE_AUDIO
+     native_audio::SetVolumes(0, 0, 0);
+ #endif
+diff --git a/src/runtime/profiler.cpp b/src/runtime/profiler.cpp
+index 31e071d..e52b60e 100644
+--- a/src/runtime/profiler.cpp
++++ b/src/runtime/profiler.cpp
+@@ -370,6 +370,9 @@ static bool TakeSample(HANDLE handle, bool game_thread, const CPUState*& guest,
+     }
+     if (guest == nullptr && game_thread)
+       guest = FindGuestState(context);
++    // The game's state can be gone (the game shutting down): checked each time.
++    if (guest != nullptr && !Readable(reinterpret_cast<uintptr_t>(guest), sizeof(CPUState)))
++      guest = nullptr;
+     if (guest != nullptr)
+     {
+       s.pc = guest->pc;
+@@ -542,7 +545,6 @@ struct Rolling
+ 
+ std::mutex g_rolling_lifetime;
+ Rolling* g_rolling = nullptr;
+-bool g_rolling_started = false;
+ 
+ double NowMs()
+ {
+@@ -620,9 +622,8 @@ void RollingLoop(Rolling& r)
+ void StartRolling()
+ {
+   std::lock_guard lifetime(g_rolling_lifetime);
+-  if (g_rolling_started)
++  if (g_rolling != nullptr)
+     return;
+-  g_rolling_started = true;
+   auto* r = new Rolling;
+   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+   if (snap != INVALID_HANDLE_VALUE)
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index c3e4472..d9dc529 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -697,8 +697,9 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+       // The runtime's own C files (GXRuntime) are built into the module too:
+       // bump when they change how the module runs (2: inline float tests and
+       // hardware fma instead of C library calls; 6: native routines and forced
+-      // inlining of the float, paired-single and byte-order helpers).
+-      "|gxruntime=6";
++      // inlining of the float, paired-single and byte-order helpers; 7: exact
++      // results kept for the sine/cosine pair).
++      "|gxruntime=7";
+   std::ostringstream key_tail;
+   key_tail << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity);
+   const std::string cache_key = game.dol_sha256 + "-" + key_tail.str();
