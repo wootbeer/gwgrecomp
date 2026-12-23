@@ -769,3 +769,10 @@ focus, so keys and pads are ignored while another window is in use (Dolphin's
 2026-12-23, netplay again on this build: two games over localhost through the
 real lobby, scripted input from both: 3,600 read sweeps at full speed, no
 mismatch (`GWG_FAKE_DESYNC` on one of them is reported by both).
+
+Windows on 62488c5: Drone Select is fixed. Three 10 s stretches with the
+morph in them (337,009, 680,766 and 343,754 cells, none handed back) all ran
+at 100%, slowest second 100% (82-83% on 2d993d2), and no slow-second profile
+was logged. Closing took 202 ms. The grid physics can stay as it is on this
+PC; it is the next target if a slower machine (Steam Deck, phones) needs it.
+Only the start still dips (slowest second 69% while the game loads).
