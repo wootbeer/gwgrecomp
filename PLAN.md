@@ -722,3 +722,16 @@ the morph. Also: the Windows controller battery level is read every 5 s
 instead of on every input update (a slow Windows call on the emulated CPU's
 thread), the game gets 3 s to answer the power button on close, and the
 closing steps are timed in the log with a 10 s watchdog.
+
+Windows on that build (f8519b4): 92% from the cache on the first morph, 65%
+on later ones, slowest seconds 90/75/71%; closing took 201 ms. The key was
+still wrong: it held all of XER, and the routine sets XER[CA] but never
+reads it, so whatever the game added last made known inputs look new. With
+only XER[SO] in the key, a Linux morph of 4,113,400 calls worked out 338
+values (340,548 on Windows before, for the same number of calls). So a morph
+has a few hundred inputs, not thousands. Entries are now one 64-byte cache
+line, two a slot. Checked against the plain recompiled code with cr, XER and
+the overwritten fpscr bits randomised between calls, gcc and clang, and with
+a 16-entry table to force evictions: all match. Later morphs on Windows are
+still to be confirmed; what is left after this is the morph loop (80059200)
+and the grid physics (80056A00).
