@@ -18,7 +18,7 @@ extern "C" {
 
 #include "frontend_config.hpp"
 #include "moderngekko/lockstep.hpp"
-#include "netplay/chat_overlay.h"
+#include "moderngekko/menu.hpp"
 #include "netplay/messages.h"
 
 #include "Core/Core.h"
@@ -74,7 +74,7 @@ void OnKey(unsigned char key, int down) {
     if (down)
       ciface::Touch::SetControlState(Player(), control, 1.0);
     else
-      ciface::Touch::ClearControlState(Player(), control);
+      ciface::Touch::ReleaseControlState(Player(), control);
   }
 }
 
@@ -87,8 +87,8 @@ void OnStick(int index, float x, float y) {
   const ControlID cx = move ? ControlID::CLASSIC_LEFT_STICK_X : ControlID::CLASSIC_RIGHT_STICK_X;
   const ControlID cy = move ? ControlID::CLASSIC_LEFT_STICK_Y : ControlID::CLASSIC_RIGHT_STICK_Y;
   if (x == 0.0f && y == 0.0f) {
-    ciface::Touch::ClearControlState(Player(), cx);
-    ciface::Touch::ClearControlState(Player(), cy);
+    ciface::Touch::ReleaseControlState(Player(), cx);
+    ciface::Touch::ReleaseControlState(Player(), cy);
     return;
   }
   ciface::Touch::SetControlState(Player(), cx, std::clamp(x, -1.0f, 1.0f));
@@ -101,7 +101,7 @@ void ReleaseAll() {
   if (!overrider_registered)
     return;
   for (int i = ControlID::FIRST_WII_CONTROL; i <= ControlID::LAST_WII_CONTROL; ++i)
-    ciface::Touch::ClearControlState(Player(), static_cast<ControlID>(i));
+    ciface::Touch::ReleaseControlState(Player(), static_cast<ControlID>(i));
 }
 
 // Both sticks low in the corners, where thumbs rest; BOMB just above the aim
@@ -234,6 +234,7 @@ JNIEXPORT jstring JNICALL TOUCH_JNI(nativeButtonLabel)(JNIEnv *env, jclass, jint
   return env->NewStringUTF(button >= 0 && button < BUTTON_COUNT ? kLabels[button] : "");
 }
 
+// Bit 1: the in-game menu is open (its rows take the taps).
 // Bit 0: the game is running, so touch is for the controls (before that, and
 // while it is paused in the background, touches are let through). The first
 // time, hooks the controls into this player's (player 1's offline) emulated Wii Remote and Classic
@@ -245,12 +246,34 @@ JNIEXPORT jint JNICALL TOUCH_JNI(nativePoll)(JNIEnv *, jclass) {
     overrider_registered = true;
     SDL_Log("touch: controls hooked into player %d", Player() + 1);
   }
-  return running ? 1 : 0;
+  return (running ? 1 : 0) | (moderngekko::menu::IsOpen() ? 2 : 0);
+}
+
+// The in-game menu: the phone's Back button (false: no menu), a tap (as
+// fractions of the screen), and what was chosen in it for Java to open: 1 the
+// touch settings, 2 the chat, 0 nothing.
+JNIEXPORT jboolean JNICALL TOUCH_JNI(nativeMenuBack)(JNIEnv *, jclass) {
+  return moderngekko::menu::Back() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL TOUCH_JNI(nativeMenuTap)(JNIEnv *, jclass, jfloat x, jfloat y) {
+  moderngekko::menu::Tap(x, y);
+}
+
+JNIEXPORT jint JNICALL TOUCH_JNI(nativeMenuRequest)(JNIEnv *, jclass) {
+  switch (moderngekko::menu::TakeHostRequest()) {
+  case moderngekko::menu::HostRequest::TouchSettings:
+    return 1;
+  case moderngekko::menu::HostRequest::Chat:
+    return 2;
+  default:
+    return 0;
+  }
 }
 
 // The touch settings live in config.ini's [Touch] (touch, touch_size,
 // touch_opacity), with the launcher's other settings: its Controls page
-// and the in-game Back dialog change the same values.
+// and the in-game menu's Touch controls change the same values.
 JNIEXPORT jintArray JNICALL TOUCH_JNI(nativeTouchSettings)(JNIEnv *env, jclass,
                                                            jstring user_directory) {
   moderngekko::frontend::ConfigResult config = LoadUserConfig(env, user_directory);
@@ -281,13 +304,9 @@ JNIEXPORT void JNICALL TOUCH_JNI(nativeSaveTouchSettings)(JNIEnv *env, jclass,
     SDL_Log("touch: settings not saved: %s", error.c_str());
 }
 
-// Netplay, from the in-game Back dialog: the chat (Android has no T key for
-// the overlay) and the players' list. The text comes from an EditText as
+// Netplay's chat, from the in-game menu (Android has no T key for the
+// overlay). The text comes from an EditText as
 // Java's modified UTF-8; chat_send keeps only plain ASCII of it.
-JNIEXPORT jboolean JNICALL TOUCH_JNI(nativeNetplayActive)(JNIEnv *, jclass) {
-  return moderngekko::lockstep::Active() ? JNI_TRUE : JNI_FALSE;
-}
-
 JNIEXPORT jstring JNICALL TOUCH_JNI(nativeSendChat)(JNIEnv *env, jclass, jstring text) {
   std::string typed;
   if (text != nullptr) {
@@ -299,10 +318,6 @@ JNIEXPORT jstring JNICALL TOUCH_JNI(nativeSendChat)(JNIEnv *env, jclass, jstring
   }
   const std::string problem = mgnet::chat_send(typed);
   return env->NewStringUTF(problem.c_str());
-}
-
-JNIEXPORT void JNICALL TOUCH_JNI(nativeTogglePlayers)(JNIEnv *, jclass) {
-  mgnet::overlay_toggle_players();
 }
 
 } // extern "C"

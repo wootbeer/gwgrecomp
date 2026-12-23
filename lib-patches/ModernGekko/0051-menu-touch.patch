@@ -1,0 +1,478 @@
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+index eb9b2d2..86a7b33 100644
+--- a/include/moderngekko/menu.hpp
++++ b/include/moderngekko/menu.hpp
+@@ -24,4 +24,18 @@ struct NetplayPage
+   std::function<void()> toggle_players;
+ };
+ void SetNetplayPage(NetplayPage page);
++
++// For a host with a touch screen (Android). SetTouch: rows far enough apart
++// to tap, texts to match, and what only the host can show goes through
++// TakeHostRequest() (its own dialogs) instead of the desktop's.
++void SetTouch(bool touch);
++bool IsOpen();
++// The host's Back button: opens the menu, or goes back a page, or closes it.
++// False: there is no menu (not in a game).
++bool Back();
++// A tap, as fractions of the picture's width and height.
++void Tap(float x, float y);
++enum class HostRequest { None, TouchSettings, Chat };
++// What the player chose in the menu for the host to open (once).
++HostRequest TakeHostRequest();
+ }  // namespace moderngekko::menu
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 61b13e8..7f7bc62 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -8,6 +8,7 @@
+ #endif
+ #include "leaderboard.hpp"
+ #include "ingame_menu.hpp"
++#include "moderngekko/menu.hpp"
+ #include "lockstep.hpp"
+ #include "moderngekko/lockstep.hpp"
+ #include "Core/Config/WiimoteSettings.h"
+@@ -982,6 +983,12 @@ std::optional<RuntimeError> ApplyAutomationCommand(Runtime& runtime,
+     if (auto error = WriteAutomationMemory(command.address, command.data))
+       return error;
+     break;
++  case automation::CommandType::MenuBack:
++    moderngekko::menu::Back();
++    break;
++  case automation::CommandType::MenuTap:
++    moderngekko::menu::Tap(command.x, command.y);
++    break;
+   case automation::CommandType::Stop:
+     runtime.RequestStop();
+     break;
+@@ -1002,6 +1009,8 @@ bool AutomationCommandNeedsReadyCore(automation::CommandType type)
+   case automation::CommandType::ReadMemory:
+   case automation::CommandType::WriteMemory:
+   case automation::CommandType::PadFrames:
++  case automation::CommandType::MenuBack:
++  case automation::CommandType::MenuTap:
+     return true;
+   case automation::CommandType::Pad:
+   case automation::CommandType::ClearPad:
+@@ -1656,9 +1665,15 @@ RuntimeRunResult Runtime::Run() {
+                          "Dolphin rejected the extracted disc"}};
+   }
+   // The in-game menu (Guide, F10, Esc): not headless, nor under automation
+-  // (which drives every control itself). Before the boot, for its overrider.
++  // (which drives every control itself; GWG_TEST_MENU=touch or desktop puts
++  // it in, to test it). Before the boot, for its overrider.
+   g_menu = false;
+-  if (!m_impl->config.headless && m_impl->config.automation.directory.empty()) {
++  const char *test_menu_kind = std::getenv("GWG_TEST_MENU");
++  const bool test_menu = test_menu_kind != nullptr;
++  if (test_menu && std::string_view(test_menu_kind) == "touch")
++    moderngekko::menu::SetTouch(true);
++  if (!m_impl->config.headless &&
++      (m_impl->config.automation.directory.empty() || test_menu)) {
+     runtime::ingame_menu::Context menu;
+     menu.volume = m_impl->config.audio.volume;
+     menu.music_volume = m_impl->config.audio.music_volume;
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index b37ad37..d47c47f 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -18,6 +18,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <mutex>
++#include <span>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -115,10 +116,32 @@ struct State
+   clock::time_point closed_at{};
+   bool holding = false;    // buttons still held back after closing
+   clock::time_point quit_asked{};  // the first press of Quit, to confirm
++  bool tapped = false;             // a tap to handle (Poll)
++  float tap_x = 0, tap_y = 0;
++};
++
++// Where the last picture had the menu, as fractions of the picture: what a
++// tap hits. `middle`: the middle of a setting's value (left of it: less).
++struct Row
++{
++  float top = 0, bottom = 0, middle = 0;
++};
++struct Shown
++{
++  Page page = Page::Main;
++  float left = 0, top = 0, right = 0, bottom = 0;
++  std::vector<Row> rows;
+ };
+ 
+ std::mutex g_mutex;
+ State g_state;
++Shown g_shown;
++#ifdef __ANDROID__
++std::atomic<bool> g_touch{true};
++#else
++std::atomic<bool> g_touch{false};
++#endif
++std::atomic<moderngekko::menu::HostRequest> g_request{moderngekko::menu::HostRequest::None};
+ std::atomic<bool> g_installed{false};
+ std::atomic<bool> g_redraw_pending{false};
+ // Alone, the menu holds the game: its thread waits in FrameHold().
+@@ -164,6 +187,8 @@ void Open(State& s)
+   s.page = Page::Main;
+   s.selected = 0;
+   s.quit_asked = {};
++  s.tapped = false;
++  g_shown = {};
+   HoldButtons(s.port, true);
+   s.holding = true;
+   if (s.online)
+@@ -260,6 +285,10 @@ std::vector<Item> Items(const State& s)
+     items.push_back(GoTo("Sound", Page::Sound));
+     items.push_back(GoTo("Picture", Page::Picture));
+     items.push_back(GoTo("Controls", Page::Controls));
++    if (g_touch.load())
++      items.push_back({"Touch controls", "", nullptr, [](State&) {
++                         g_request = moderngekko::menu::HostRequest::TouchSettings;
++                       }});
+     const bool confirming = clock::now() - s.quit_asked < std::chrono::seconds(3);
+     std::string quit = s.online ? "Leave the game" : "Quit the game";
+     if (confirming)
+@@ -334,10 +363,13 @@ std::vector<Item> Items(const State& s)
+                          open_chat = moderngekko::menu::g_netplay.open_chat;
+                        }
+                        Close(st);
+-                       if (open_chat)
++                       if (g_touch.load())
++                         g_request = moderngekko::menu::HostRequest::Chat;
++                       else if (open_chat)
+                          open_chat();
+                      }});
+-    items.push_back({"Players on screen (F2)", "", nullptr, [](State&) {
++    items.push_back({g_touch.load() ? "Players on screen" : "Players on screen (F2)", "", nullptr,
++                     [](State&) {
+                        std::function<void()> toggle;
+                        {
+                          std::lock_guard lock(moderngekko::menu::g_hooks_mutex);
+@@ -436,6 +468,40 @@ struct Repeat
+   }
+ };
+ 
++// The page above, or closed on the first.
++void GoBack(State& s, const std::vector<Item>& items)
++{
++  if (s.page == Page::Main || items.empty())
++    Close(s);
++  else
++    items.back().choose(s);  // every other page ends with Back
++}
++
++void HandleTap(State& s, std::vector<Item>& items)
++{
++  const Shown& shown = g_shown;
++  // Not drawn yet, or another page since.
++  if (shown.page != s.page || shown.rows.size() != items.size())
++    return;
++  if (s.tap_x < shown.left || s.tap_x > shown.right || s.tap_y < shown.top ||
++      s.tap_y > shown.bottom)
++  {
++    Close(s);
++    return;
++  }
++  for (std::size_t i = 0; i < items.size(); ++i)
++  {
++    if (s.tap_y < shown.rows[i].top || s.tap_y >= shown.rows[i].bottom)
++      continue;
++    s.selected = static_cast<int>(i);
++    if (items[i].choose)
++      items[i].choose(s);
++    else if (items[i].change)
++      items[i].change(s, s.tap_x < shown.rows[i].middle ? -1 : 1);
++    return;
++  }
++}
++
+ void Poll(std::stop_token stop)
+ {
+   Buttons last{};
+@@ -491,10 +557,12 @@ void Poll(std::stop_token stop)
+         }
+         else if (now_held.b && !last.b)
+         {
+-          if (s.page == Page::Main)
+-            Close(s);
+-          else
+-            items.back().choose(s);  // every other page ends with Back
++          GoBack(s, items);
++        }
++        else if (s.tapped)
++        {
++          s.tapped = false;
++          HandleTap(s, items);
+         }
+         else if (now_held.a && !last.a && count > 0)
+         {
+@@ -538,9 +606,17 @@ bool OnKey(PlatformInput::Key key, const char*)
+   return true;
+ }
+ 
+-void DrawControls()
++std::span<const char* const> ControlsLines()
+ {
+-  const char* lines[] = {
++  static constexpr const char* touch[] = {
++      "Open and close this menu: Back, or a gamepad's Guide",
++      "Left stick: move    Right stick: aim and fire",
++      "BOMB: above the right stick",
++      "OK: above the left stick, for the game's menus",
++      "BACK and PAUSE: the top corners",
++      "Size, opacity, when they show: Touch controls.",
++  };
++  static constexpr const char* desktop[] = {
+       "Open and close this menu: Guide (Home) button or F10",
+       "Move: D-pad or left stick (WASD, arrow keys)",
+       "Choose: A (Enter)    Back: B (Backspace)",
+@@ -549,9 +625,9 @@ void DrawControls()
+       "Netplay chat: T    Players: F2",
+       "Your buttons are set in the launcher: Controls.",
+   };
+-  for (const char* line : lines)
+-    ImGui::TextUnformatted(line);
+-  ImGui::Separator();
++  if (g_touch.load())
++    return touch;
++  return desktop;
+ }
+ 
+ void Draw()
+@@ -589,6 +665,7 @@ void Draw()
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, std::max(1.5f, line * 0.06f));
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, line * 0.2f);
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(line * 0.9f, line * 0.7f));
++  Shown shown;
+   // Wide enough for the longest row (label and value), within the screen.
+   float widest = line * 18.0f;
+   for (const Item& item : items)
+@@ -598,7 +675,15 @@ void Draw()
+                                ImGui::CalcTextSize(value.c_str()).x) * font_scale +
+                                   line * 3.5f);
+   }
+-  const char* footer = online ? "A choose   B back   Guide/F10 close   (the game plays on)"
++  if (page == Page::Controls)
++  {
++    for (const char* text : ControlsLines())
++      widest = std::max(widest, ImGui::CalcTextSize(text).x * font_scale + line * 2.2f);
++  }
++  const bool touch = g_touch.load();
++  const char* footer = touch ? (online ? "Tap to choose   Back: close   (the game plays on)" :
++                                         "Tap to choose   Back: close") :
++                       online ? "A choose   B back   Guide/F10 close   (the game plays on)"
+                               : "A choose   B back   Guide/F10 close";
+   widest = std::max(widest, ImGui::CalcTextSize(footer).x * font_scale + line * 2.2f);
+   const float width = std::min(display.x * 0.92f, widest);
+@@ -627,14 +712,23 @@ void Draw()
+     }
+     else if (page == Page::Controls)
+     {
+-      DrawControls();
++      for (const char* text : ControlsLines())
++        ImGui::TextUnformatted(text);
++      ImGui::Separator();
+     }
+     const float right = ImGui::GetContentRegionAvail().x;
++    // A fingertip a row.
++    const float gap = touch ? line * 0.9f : ImGui::GetStyle().ItemSpacing.y;
++    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, gap));
++    if (touch)
++      ImGui::Dummy(ImVec2(1.0f, line * 0.1f));
++    shown.page = page;
+     for (int i = 0; i < static_cast<int>(items.size()); ++i)
+     {
+       const Item& item = items[i];
+       const bool on = i == selected;
+       const ImVec2 at = ImGui::GetCursorScreenPos();
++      Row row{(at.y - gap * 0.5f) / display.y, (at.y + line + gap * 0.5f) / display.y, 0.0f};
+       if (on)
+       {
+         ImGui::GetWindowDrawList()->AddRectFilled(
+@@ -650,14 +744,25 @@ void Draw()
+             item.change ? "< " + item.value + " >" : item.value;
+         ImGui::SameLine(right - ImGui::CalcTextSize(value.c_str()).x);
+         ImGui::TextColored(on ? green : ImVec4(0.7f, 0.75f, 0.85f, 1.0f), "%s", value.c_str());
++        row.middle = (ImGui::GetItemRectMin().x + ImGui::GetItemRectMax().x) * 0.5f / display.x;
+       }
++      shown.rows.push_back(row);
+     }
++    ImGui::PopStyleVar();
+     ImGui::Separator();
+     ImGui::TextDisabled("%s", footer);
++    const ImVec2 at = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
++    shown.left = at.x / display.x;
++    shown.top = at.y / display.y;
++    shown.right = (at.x + size.x) / display.x;
++    shown.bottom = (at.y + size.y) / display.y;
+   }
+   ImGui::End();
+   ImGui::PopStyleVar(3);
+   ImGui::PopStyleColor(2);
++  std::lock_guard lock(g_mutex);
++  if (g_state.open)
++    g_shown = std::move(shown);
+ }
+ }  // namespace
+ 
+@@ -727,3 +832,50 @@ void Uninstall()
+   g_state.open = false;
+ }
+ }  // namespace moderngekko::runtime::ingame_menu
++
++namespace moderngekko::menu
++{
++namespace impl = moderngekko::runtime::ingame_menu;
++
++void SetTouch(bool touch)
++{
++  impl::g_touch = touch;
++}
++
++bool IsOpen()
++{
++  if (!impl::g_installed.load())
++    return false;
++  std::lock_guard lock(impl::g_mutex);
++  return impl::g_state.open;
++}
++
++bool Back()
++{
++  if (!impl::g_installed.load())
++    return false;
++  std::lock_guard lock(impl::g_mutex);
++  if (impl::g_state.open)
++    impl::GoBack(impl::g_state, impl::Items(impl::g_state));
++  else
++    impl::Open(impl::g_state);
++  return true;
++}
++
++void Tap(float x, float y)
++{
++  if (!impl::g_installed.load())
++    return;
++  std::lock_guard lock(impl::g_mutex);
++  if (!impl::g_state.open)
++    return;
++  impl::g_state.tapped = true;
++  impl::g_state.tap_x = x;
++  impl::g_state.tap_y = y;
++}
++
++HostRequest TakeHostRequest()
++{
++  return impl::g_request.exchange(HostRequest::None);
++}
++}  // namespace moderngekko::menu
+diff --git a/tests/automation_protocol_test.cpp b/tests/automation_protocol_test.cpp
+index 812f449..d0d9b00 100644
+--- a/tests/automation_protocol_test.cpp
++++ b/tests/automation_protocol_test.cpp
+@@ -180,7 +180,25 @@ int main()
+     return 14;
+   }
+ 
++  {
++    std::ofstream output(commands / "menu_tap.txt");
++    output << "command=menu_tap\nx=0.25\ny=1\n";
++  }
++  if (!automation::ParseCommandFile(commands / "menu_tap.txt", &command, &error) ||
++      command.type != automation::CommandType::MenuTap || command.x != 0.25f || command.y != 1.0f)
++    return 60;
++  for (const char* bad : {"x=0.5\n", "x=0.5\ny=1.5\n", "x=0.5\ny=nan\n", "x=0.5\ny=1 2\n"})
++  {
++    {
++      std::ofstream output(commands / "menu_tap.txt");
++      output << "command=menu_tap\n" << bad;
++    }
++    if (automation::ParseCommandFile(commands / "menu_tap.txt", &command, &error))
++      return 61;
++  }
++
+   std::error_code ec;
+   std::filesystem::remove_all(root, ec);
++
+   return 0;
+ }
+diff --git a/tools/automation_protocol.cpp b/tools/automation_protocol.cpp
+index 27c1f40..f3800f8 100644
+--- a/tools/automation_protocol.cpp
++++ b/tools/automation_protocol.cpp
+@@ -194,6 +194,10 @@ std::optional<CommandType> ParseCommandType(std::string_view value)
+     return CommandType::ReadMemory;
+   if (text == "write_memory")
+     return CommandType::WriteMemory;
++  if (text == "menu_back")
++    return CommandType::MenuBack;
++  if (text == "menu_tap")
++    return CommandType::MenuTap;
+   if (text == "stop")
+     return CommandType::Stop;
+   return std::nullopt;
+@@ -512,6 +516,24 @@ bool ParseCommandFile(const std::filesystem::path& path, Command* command, std::
+     parsed.path = Trim(path_it->second);
+     break;
+   }
++  case CommandType::MenuTap:
++  {
++    for (const auto& [key, out] : {std::pair{"x", &parsed.x}, std::pair{"y", &parsed.y}})
++    {
++      const auto it = values.find(key);
++      const std::string text = it == values.end() ? std::string{} : Trim(it->second);
++      char* end = nullptr;
++      const float value = std::strtof(text.c_str(), &end);
++      if (text.empty() || *end != '\0' || !(value >= 0.0f && value <= 1.0f))
++      {
++        if (error)
++          *error = "menu_tap needs x and y from 0 to 1";
++        return false;
++      }
++      *out = value;
++    }
++    break;
++  }
+   case CommandType::ReadMemory:
+     if (!ParseReadMemoryCommand(values, &parsed, error))
+       return false;
+diff --git a/tools/automation_protocol.hpp b/tools/automation_protocol.hpp
+index 2396f01..ca59e90 100644
+--- a/tools/automation_protocol.hpp
++++ b/tools/automation_protocol.hpp
+@@ -23,6 +23,8 @@ enum class CommandType
+   Screenshot,
+   ReadMemory,
+   WriteMemory,
++  MenuBack,
++  MenuTap,
+   Stop,
+ };
+ 
+@@ -42,6 +44,7 @@ struct Command
+   std::uint32_t address = 0;
+   std::uint32_t size = 0;
+   std::uint32_t frames = 0;
++  float x = 0.0f, y = 0.0f;  // menu_tap
+   std::vector<std::uint8_t> data;
+ };
+ 
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index c362613..61b7930 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -678,7 +678,7 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+   moderngekko::menu::SetNetplayPage(
+       {mgnet::overlay_draw_menu_page, mgnet::overlay_open_chat, mgnet::overlay_toggle_players});
+ #ifdef __ANDROID__
+-  mgnet::chat_note("Online. Back: chat and the players.");
++  mgnet::chat_note("Online. Back: the menu, with the chat and the players.");
+ #else
+   mgnet::chat_note("Online. T: chat. F2: the players. Guide or F10: the menu.");
+ #endif

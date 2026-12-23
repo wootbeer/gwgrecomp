@@ -331,8 +331,8 @@ To do (Android unless noted):
      hint for the host). Chat commands: `/mute`, `/unmute`, `/kick` (by
      number or name), `/help`. The overlay is drawn by Dolphin's OSD (a
      hook after its messages); the game gets no input while the chat line
-     is open (and 400 ms after). On Android, Back in an online game opens
-     Chat / Show or hide the players / Touch controls. Closing the window or Ctrl+Esc sends
+     is open (and 400 ms after). On Android the in-game menu (Back) has the
+     chat and the players. Closing the window or Ctrl+Esc sends
      Leave, so the others see "X left the game" at once rather than
      waiting out the timeout. Savestates and the F-key hotkeys are off
      online (F9 screenshot stays).
@@ -353,8 +353,15 @@ To do (Android unless noted):
      and the button that closes the menu is held from the game until it's
      let go: Dolphin's touch overrider gained a locked hold the real
      control can't cancel. Esc is the game's + in the keyboard layout and
-     no longer closes the game in a window on Windows. Not yet: a touch
-     way in on Android (a gamepad's Guide works).
+     no longer closes the game in a window on Windows. On Android (2026-12-23,
+     ModernGekko 0051, dolphin 0031) the phone's Back button opens it and
+     goes back in it, rows are a fingertip high and taken by taps (left or
+     right of a value's middle: less or more; outside: close), and it leads
+     to the touch controls' settings and the chat (Java dialogs), which Back
+     opened before. Lifting a finger no longer lets go of controls the menu
+     holds: before, it also let Home through to the game (the Wii's HOME
+     Menu). `GWG_TEST_MENU=touch|desktop` puts the menu in under automation
+     (`tools/automate.sh ... menu_back | menu_tap`).
    - **Public games and codes (2026-12-16).** As btgarecomp: the Netplay
      page has Public game (and a lobby name) for the host and Browse public
      games for joiners (the netplay window lists them, 6 a page, refreshed
@@ -758,3 +765,7 @@ over the same 30 s).
 Also dolphin/0030: the Windows window now tells the emulator when it loses
 focus, so keys and pads are ignored while another window is in use (Dolphin's
 "background input" is off). Not yet tested on Windows.
+
+2026-12-23, netplay again on this build: two games over localhost through the
+real lobby, scripted input from both: 3,600 read sweeps at full speed, no
+mismatch (`GWG_FAKE_DESYNC` on one of them is reported by both).

@@ -1,0 +1,40 @@
+diff --git a/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp b/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp
+index b8919e3..2e3f117 100644
+--- a/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp
+@@ -228,10 +228,20 @@ void SetControlState(int controller_index, ControlID control, double state)
+ {
+   InputState& input_state = s_state_arrays[controller_index][control];
+ 
++  if (input_state.locked)
++    return;
+   input_state.override_state = state;
+   input_state.overriding = true;
+ }
+ 
++void ReleaseControlState(int controller_index, ControlID control)
++{
++  InputState& input_state = s_state_arrays[controller_index][control];
++
++  if (!input_state.locked)
++    input_state.overriding = false;
++}
++
+ void ClearControlState(int controller_index, ControlID control)
+ {
+   InputState& input_state = s_state_arrays[controller_index][control];
+diff --git a/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.h b/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.h
+index 26b636e..edaeb9e 100644
+--- a/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.h
++++ b/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.h
+@@ -83,6 +83,10 @@ void UnregisterWiiInputOverrider(int controller_index);
+ 
+ void SetControlState(int controller_index, ControlID control, double state);
+ void ClearControlState(int controller_index, ControlID control);
++// ClearControlState, but a control held with LockControlState stays held (a
++// finger lifted off the on-screen controls must not let the menu's go).
++// SetControlState leaves those alone too.
++void ReleaseControlState(int controller_index, ControlID control);
+ // Like SetControlState, but the real control doesn't take over until
+ // ClearControlState (the port's in-game menu holds buttons with it).
+ void LockControlState(int controller_index, ControlID control, double state);

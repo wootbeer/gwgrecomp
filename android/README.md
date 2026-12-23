@@ -50,8 +50,10 @@ game while no gamepad is connected:
 - **BOMB** (above the right stick), **OK** (above the left stick, menus' A)
 - **BACK** and **PAUSE**, small, in the top corners
 
-In the game, press the phone's Back button for the touch settings: show them automatically
-(hidden while a gamepad is connected), always or never; size; opacity.
+In the game, press the phone's Back button for the in-game menu: tap a row to choose it, or the
+left or right side of a value to change it. It has the sound and picture settings, online the
+players and the chat, Quit, and **Touch controls**: show them automatically (hidden while a
+gamepad is connected), always or never; size; opacity.
 
 ## Launcher and settings
 

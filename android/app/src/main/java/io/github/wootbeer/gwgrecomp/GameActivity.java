@@ -84,6 +84,13 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             applyTouchSettings();
             // The launcher before the game may have changed them.
             touchControls.setOnGameStarted(this::applyTouchSettings);
+            touchControls.setOnMenuRequest(request -> {
+                if (request == 1) {
+                    showTouchSettings();
+                } else {
+                    showChat();
+                }
+            });
             InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
             if (inputManager != null) {
                 inputManager.registerInputDeviceListener(this, null);
@@ -193,23 +200,6 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
                 .show();
     }
 
-    // Online, Back offers the chat and the players' list as well (there's no T or F2 key).
-    private void showNetplayMenu() {
-        String[] items = {"Chat", "Show or hide the players", "Touch controls"};
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Online")
-                .setItems(items, (dialog, which) -> {
-                    if (which == 0) {
-                        showChat();
-                    } else if (which == 1) {
-                        TouchControlsView.nativeTogglePlayers();
-                    } else {
-                        showTouchSettings();
-                    }
-                })
-                .show();
-    }
-
     // A line to send to the other players: shown over the game with theirs. Plain Latin letters,
     // digits and punctuation only (the rest is left out), 255 characters at most.
     private void showChat() {
@@ -244,18 +234,16 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         }
     }
 
-    // In the game, Back opens the touch controls' settings instead of closing the app (SDL's
-    // default), which on a phone is one press away in the middle of a game; the app closes from
-    // the recent apps. In the launcher it goes to SDL: a page back there, or quit.
+    // In the game, Back opens the in-game menu (or goes back in it) instead of closing the app (SDL's
+    // default), which on a phone is one press away in the middle of a game; the menu has
+    // Quit. In the launcher it goes to SDL: a page back there, or quit.
     // Not a gamepad's own Back (some controllers send B as one): SDL hands that to the game.
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && !isGamepadEvent(event.getSource())
                 && touchControls != null && touchControls.isGameActive()) {
             if (event.getAction() == KeyEvent.ACTION_UP) {
-                if (TouchControlsView.nativeNetplayActive()) {
-                    showNetplayMenu();
-                } else {
+                if (!touchControls.menuBack()) {
                     showTouchSettings();
                 }
             }
