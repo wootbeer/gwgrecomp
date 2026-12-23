@@ -55,6 +55,17 @@ npx wrangler dev --port 8787
 ```
 and launch both games with `GWG_MATCHMAKER=http://127.0.0.1:8787`.
 
+## Testing it
+
+```
+node tools/matchmaker/test.mjs
+```
+
+from the top of the repository (Node.js 20 or newer, nothing to install).
+It runs `worker.js` with in-memory stand-ins for the Durable Objects and a
+fake clock, and sends nothing over the network. Run it before deploying a
+change. Another copy of the worker: give its path as the argument.
+
 ## Public games
 
 In the game: **Public game** on the Netplay page (with a lobby name) lists
@@ -70,4 +81,5 @@ spaces and a little punctuation, 24 characters at most, cleaned here and in
 the game) in one more Durable Object, `Directory`. The host's polls refresh
 its entry and player count (every 10 seconds at most); it goes when the
 host's game starts or it stops hosting, or 30 seconds after the last poll.
-The game's Join panel asks for the list every 15 seconds while it's open.
+One address can list three new games every 10 minutes (over IPv6, one /64
+network counts as one address). The game's Join panel asks for the list every 15 seconds while it's open.
