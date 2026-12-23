@@ -1,0 +1,473 @@
+diff --git a/GXRuntime/include/core/cpu_natives.h b/GXRuntime/include/core/cpu_natives.h
+index 9918999..56eebf4 100644
+--- a/GXRuntime/include/core/cpu_natives.h
++++ b/GXRuntime/include/core/cpu_natives.h
+@@ -30,6 +30,8 @@
+  *              coefficients the routine builds on its own stack. The two entry
+  *              points differ only in a first subtraction, the order of the stack
+  *              words and which registers hold the intermediate terms.
++ *   grid row -- the row loop of the planet/grid morph (a loop, not a routine:
++ *              DolRecomp's k_native_loops).
+  * The constants are read from guest memory at run time, as the guest does. */
+ 
+ #define GXN_FPSCR_FPRF_MASK (0x1Fu << 12)
+@@ -125,6 +127,9 @@ enum GxnStat {
+     GXN_STAT_SINCOS_BAILED,    /* handed back to the game code midway */
+     GXN_STAT_FLOOR_CALLS,
+     GXN_STAT_FLOOR_BAILED,
++    GXN_STAT_GRID_CELLS,       /* grid cells drawn by gx_native_grid_row */
++    GXN_STAT_GRID_POINTS,      /* corner points worked out for them */
++    GXN_STAT_GRID_BAILED,      /* cells handed back to the game code */
+ };
+ #define GXN_COUNT(stat) (++g_gxn_stats[(stat)])
+ 
+@@ -167,7 +172,7 @@ static inline f64 gxn_lfs(CPUState* cpu, u32 addr) {
+ /* Value-only forms of the single-precision ops, for a run of them whose FPSCR
+  * effects the caller works out once at the end. False where the gx_fi fast
+  * path would hand over to the full helper. */
+-static inline f32 gxn_single(bool ni, f64 value) {
++static GXRUNTIME_ALWAYS_INLINE f32 gxn_single(bool ni, f64 value) {
+     if (ni) {
+         const u64 no_sign = f64_bits(value) & 0x7FFFFFFFFFFFFFFFull;
+         if (no_sign < 0x3810000000000000ull)
+@@ -176,7 +181,7 @@ static inline f32 gxn_single(bool ni, f64 value) {
+     return (f32)value;
+ }
+ 
+-static inline bool gxn_q_fsubs(bool ni, f64 a, f64 b, f64* out) {
++static GXRUNTIME_ALWAYS_INLINE bool gxn_q_fsubs(bool ni, f64 a, f64 b, f64* out) {
+     const f64 diff = a - b;
+     if (!gx_fi_finite(diff))
+         return false;
+@@ -184,7 +189,7 @@ static inline bool gxn_q_fsubs(bool ni, f64 a, f64 b, f64* out) {
+     return true;
+ }
+ 
+-static inline bool gxn_q_fmuls(bool ni, f64 a, f64 c, f64* out) {
++static GXRUNTIME_ALWAYS_INLINE bool gxn_q_fmuls(bool ni, f64 a, f64 c, f64* out) {
+     f64 c_value;
+     f64 product;
+     if (!gx_fi_round_c(c, &c_value) || !gx_fi_finite(product = a * c_value))
+@@ -194,17 +199,25 @@ static inline bool gxn_q_fmuls(bool ni, f64 a, f64 c, f64* out) {
+ }
+ 
+ /* fmadds d = a * c + b; rounds to single without FPSCR[NI], as gx_fi_fma. */
+-static inline bool gxn_q_fmadds(f64 a, f64 c, f64 b, f64* out) {
++#if defined(GX_HOST_X64) && !defined(GX_HOST_MSVC)
++#define GXN_HAVE_FMA_BUILD 1
++#define GXN_FMA(hw, a, b, c) ((hw) ? __builtin_fma((a), (b), (c)) : fma((a), (b), (c)))
++#else
++#define GXN_FMA(hw, a, b, c) fma((a), (b), (c))
++#endif
++/* `hw`, a constant: the caller is built for a processor with fused
++ * multiply-add, so the builtin is the instruction itself. */
++static GXRUNTIME_ALWAYS_INLINE bool gxn_q_fmadds_hw(bool hw, f64 a, f64 c, f64 b, f64* out) {
+     f64 rounded_c;
+     if (!gx_fi_finite(a) || !gx_fi_finite(b) || !gx_fi_finite(c) ||
+         !gx_fi_round_c(c, &rounded_c) || !gx_fi_finite(rounded_c))
+         return false;
+-    f64 result = fma(a, rounded_c, b);
++    f64 result = GXN_FMA(hw, a, rounded_c, b);
+     u64 bits = f64_bits(result);
+     if ((bits & 0x000000001FFFFFFFull) == 0x0000000010000000ull) {
+         const f64 a_prime = b - result;
+         const f64 b_prime = result + a_prime;
+-        const f64 error = fma(a, rounded_c, a_prime) + (b - b_prime);
++        const f64 error = GXN_FMA(hw, a, rounded_c, a_prime) + (b - b_prime);
+         if (error != 0.0) {
+             if ((error > 0.0) == (result > 0.0)) bits++;
+             else bits--;
+@@ -215,6 +228,10 @@ static inline bool gxn_q_fmadds(f64 a, f64 c, f64 b, f64* out) {
+     return true;
+ }
+ 
++static GXRUNTIME_ALWAYS_INLINE bool gxn_q_fmadds(f64 a, f64 c, f64 b, f64* out) {
++    return gxn_q_fmadds_hw(false, a, c, b, out);
++}
++
+ /* The floor body on the caller's locals, with the frame at sp-16 inside `st`.
+  * f1 in and out. Writes r0, r3-r7, cr0, cr1, XER[CA], FPSCR's FPRF, f0 and f2
+  * (paired lane 0 only), and the frame's words. Returns the cycles spent, 0 to
+@@ -705,4 +722,336 @@ static inline bool gxn_sincos(CPUState* cpu, bool cosine) {
+ static inline bool gx_native_sin(CPUState* cpu) { return gxn_sincos(cpu, false); }
+ static inline bool gx_native_cos(CPUState* cpu) { return gxn_sincos(cpu, true); }
+ 
++/* The inner loop of the planet/grid morph: a row of grid cells, each cell
++ * three corner points, each point four calls of the sine/cosine pair and three
++ * blends, then four vertices to the graphics FIFO. Here a point is worked out
++ * once and looked up by the cells that share it (up to four), by value only;
++ * registers, flags and stack words are written once, as the last cell leaves
++ * them. */
++typedef struct GxnTrigConstants {
++    f64 scale, offset, k_a, k_b;
++    bool ni;
++} GxnTrigConstants;
++
++typedef struct GxnGridContext {
++    u64 floor_k0, floor_k1;
++    u32 scale, offset, k_a, k_b;
++    u32 width, height; /* the divisors, as single bits */
++    u64 to_phi, to_theta;
++    u32 ni;
++} GxnGridContext;
++
++typedef struct GxnGridPoint {
++    u32 y, z;
++    u32 generation;
++    u16 cycles;
++    u16 ca_cleared;
++    f32 cos_theta, sin_phi, cos_phi, sin_theta;
++} GxnGridPoint;
++
++enum {
++    GXN_GRID_MEMO_BITS = 13,
++    /* A cell's instructions but for its sine and cosine calls. */
++    GXN_GRID_CELL_CYCLES = 440
++};
++
++/* gxn_sincos by value, for |x| < 2^20 only (x: the angle in turns, negated by
++ * the game's scale): its cycles, those of the floor's path included, and
++ * whether that path clears XER[CA]. */
++static GXRUNTIME_ALWAYS_INLINE bool gxn_trig_value(bool hw, const GxnTrigConstants* k, bool cosine, f64 angle, f32* out,
++                                  u32* cycles, u32* ca_cleared) {
++    const bool ni = k->ni;
++    f64 x, t, u, z, z2, z3, w, z5, z7, z9, acc;
++    if (!cosine && !gxn_q_fsubs(ni, angle, k->offset, &angle))
++        return false;
++    if (!gxn_q_fmuls(ni, k->scale, gxn_fabs(angle), &x) || !(x > -1048576.0 && x < 1048576.0))
++        return false;
++    f64 whole = (f64)(s32)x;
++    const bool below = x < whole;
++    if (below)
++        whole -= 1.0;
++    if (x > -1.0 && x < 1.0) {
++        *cycles += below ? 28u : 25u;
++    } else {
++        *cycles += x == whole ? 19u : (below ? 33u : 31u);
++        *ca_cleared = 1;
++    }
++    *cycles += (cosine ? 10u : 12u) + 44u;
++    if (!gxn_q_fsubs(ni, x, whole, &t) || !gxn_q_fsubs(ni, t, k->k_a, &u) ||
++        !gxn_q_fsubs(ni, gxn_fabs(u), k->k_b, &z) || !gxn_q_fmuls(ni, z, z, &z2) ||
++        !gxn_q_fmuls(ni, z, z2, &z3) ||
++        !gxn_q_fmuls(ni, f64_value(convert_to_double(0xC2255DE1u)), z3, &w) ||
++        !gxn_q_fmuls(ni, z3, z2, &z5) ||
++        !gxn_q_fmadds_hw(hw, f64_value(convert_to_double(0x40C90FDBu)), z, w, &acc) ||
++        !gxn_q_fmuls(ni, z5, z2, &z7) ||
++        !gxn_q_fmadds_hw(hw, f64_value(convert_to_double(0x42A33458u)), z5, acc, &acc) ||
++        !gxn_q_fmuls(ni, z7, z2, &z9) ||
++        !gxn_q_fmadds_hw(hw, f64_value(convert_to_double(0xC2992663u)), z7, acc, &acc) ||
++        !gxn_q_fmadds_hw(hw, f64_value(convert_to_double(0x421ED7BBu)), z9, acc, &acc))
++        return false;
++    *out = (f32)acc;
++    return true;
++}
++
++/* fdivs then fmuls: factor * (value / divisor). */
++static GXRUNTIME_ALWAYS_INLINE bool gxn_grid_angle(bool ni, f64 factor, f64 value, f64 divisor, f64* out) {
++    const f64 quotient = value / divisor;
++    return gx_fi_finite(quotient) && gxn_q_fmuls(ni, factor, (f64)gxn_single(ni, quotient), out);
++}
++
++/* fmadds(t, target - from, from) */
++static GXRUNTIME_ALWAYS_INLINE bool gxn_grid_blend(bool hw, bool ni, f64 t, f64 from, f64 target, f64* out) {
++    f64 delta;
++    return gxn_q_fsubs(ni, target, from, &delta) && gxn_q_fmadds_hw(hw, t, delta, from, out);
++}
++
++static inline void gxn_fifo_vertex(CPUState* cpu, f64 x, f64 y, f64 z, u32 colour) {
++    const u32 words[4] = {convert_to_single(f64_bits(x)), convert_to_single(f64_bits(y)),
++                          convert_to_single(f64_bits(z)), colour};
++    if (cpu->gather_pipe_ptr) {
++        u8* p = *cpu->gather_pipe_ptr;
++        for (int i = 0; i < 4; ++i)
++            write_be32(p + 4 * i, words[i]);
++        *cpu->gather_pipe_ptr = p + 16;
++        if (p + 16 >= cpu->gather_pipe_flush_at)
++            cpu->gather_pipe_burst(cpu);
++        return;
++    }
++    for (int i = 0; i < 4; ++i)
++        mem_write32(cpu, 0xCC008000u, words[i]);
++}
++
++/* A corner's values: the three stored on the stack and the three blended. */
++typedef struct GxnGridCorner {
++    f64 radius, px, pz, py; /* cos*t, and the sphere's x, z and y */
++    f64 x, z, y;
++} GxnGridCorner;
++
++/* `loop` is the address of the loop's first instruction. Returns false with
++ * nothing changed if the first cell is not for it; else runs cells until the
++ * row ends, the time slice does or a cell is not for it, and sets pc. */
++static GXRUNTIME_ALWAYS_INLINE bool gxn_grid_row_body(bool hw, CPUState* cpu, u32 loop) {
++    static _Alignas(64) GxnGridPoint points[1 << GXN_GRID_MEMO_BITS];
++    static GxnGridContext points_context;
++    static u32 generation;
++    const u32 sp = cpu->gpr[1];
++    const u32 r13 = cpu->gpr[13];
++    const u32 r2 = cpu->gpr[2];
++    const u32 gqr0 = cpu->gqr[0];
++    GxnStack st;
++    u32 unused;
++    /* gxn_sincos's own conditions, for the call that leaves the state. */
++    if (!gxn_fp_usable(cpu) || (gqr0 & 7u) != 0u || ((gqr0 >> 16) & 7u) != 0u ||
++        (cpu->hid2 & PPC_HID2_LSQE) == 0u || !gxn_stack_open(cpu, &st, sp - 64u, sp + 96u))
++        return false;
++    const u8* const g = get_ram_ptr(cpu, r13 + (u32)(s32)-31496, 31496u - 25448u, &unused);
++    const u8* const c = get_ram_ptr(cpu, r2 + (u32)(s32)-32720, 32720u - 27440u, &unused);
++    if (!g || !c)
++        return false;
++
++    const bool ni = (cpu->fpscr & GX_FI_FPSCR_NI) != 0;
++    GxnGridContext context;
++    context.floor_k0 = read_be64(c + (32720 - 27456));
++    context.floor_k1 = read_be64(c + (32720 - 27448));
++    context.scale = read_be32(c + (32720 - 32344));
++    context.offset = read_be32(c + (32720 - 32348));
++    context.k_a = read_be32(c);
++    context.k_b = read_be32(c + (32720 - 32704));
++    context.width = read_be32(g);
++    context.height = read_be32(g + (31496 - 31492));
++    context.to_phi = f64_bits(cpu->fpr[30]);
++    context.to_theta = f64_bits(cpu->fpr[28]);
++    context.ni = ni;
++    if (generation == 0 || context.floor_k0 != points_context.floor_k0 ||
++        context.floor_k1 != points_context.floor_k1 || context.scale != points_context.scale ||
++        context.offset != points_context.offset || context.k_a != points_context.k_a ||
++        context.k_b != points_context.k_b || context.width != points_context.width ||
++        context.height != points_context.height || context.to_phi != points_context.to_phi ||
++        context.to_theta != points_context.to_theta || context.ni != points_context.ni) {
++        /* The floor adds a huge constant and compares with zero: always true
++         * for what gxn_trig_value takes. */
++        const f64 huge = f64_value(context.floor_k0);
++        if (!(huge >= 4294967296.0 && huge <= 1.0e300) || context.floor_k1 != 0)
++            return false;
++        points_context = context;
++        if (++generation == 0) {
++            for (u32 i = 0; i < (1u << GXN_GRID_MEMO_BITS); ++i)
++                points[i].generation = 0;
++            generation = 1;
++        }
++    }
++    const GxnTrigConstants trig = {
++        f64_value(convert_to_double(context.scale)), f64_value(convert_to_double(context.offset)),
++        f64_value(convert_to_double(context.k_a)), f64_value(convert_to_double(context.k_b)), ni};
++    const f64 width = f64_value(convert_to_double(context.width));
++    const f64 height = f64_value(convert_to_double(context.height));
++    const f64 to_phi = cpu->fpr[30], to_theta = cpu->fpr[28];
++    const f64 radius = cpu->fpr[27], blend = cpu->fpr[31];
++    /* What each corner's third coordinate blends towards. */
++    const f64 depth[3] = {
++        f64_value(convert_to_double(read_be32(g + (31496 - 31440)))),
++        f64_value(convert_to_double(read_be32(g + (31496 - 31436)))),
++        f64_value(convert_to_double(read_be32(g + (31496 - 31432))))};
++    const u32 columns = read_be32(g + (31496 - 31488));
++    const u32 grid = read_be32(g + (31496 - 25452));
++    const u32 colour = cpu->gpr[31];
++
++    u32 column = cpu->gpr[28];
++    u32 stride = cpu->gpr[3];
++    u32 cells = 0, ca_cleared = 0;
++    u32 address[3] = {0, 0, 0};
++    f64 last_z = 0.0;
++    GxnGridCorner done[3];
++    bool more = true;
++    do {
++        const u32 index = column + cpu->gpr[29];
++        const u32 at[3] = {grid + index * 28u, grid + (index + 1u) * 28u,
++                           grid + (stride + index + 1u) * 28u};
++        GxnGridCorner k[3];
++        u32 cycles = 0, cell_ca = 0;
++        f64 z_value = 0.0;
++        bool ok = true;
++        for (int i = 0; i < 3 && ok; ++i) {
++            const u8* const from = get_ram_ptr(cpu, at[i], 16, &unused);
++            if (!from) {
++                ok = false;
++                break;
++            }
++            const u32 y_bits = read_be32(from + 8), z_bits = read_be32(from + 12);
++            const f64 y = f64_value(convert_to_double(y_bits));
++            const f64 z = f64_value(convert_to_double(z_bits));
++            u64 h = ((u64)y_bits << 32) | z_bits;
++            h ^= h >> 31;
++            h *= 0x9E3779B97F4A7C15ull;
++            h ^= h >> 29;
++            GxnGridPoint* const point = &points[h >> (64 - GXN_GRID_MEMO_BITS)];
++            if (point->generation != generation || point->y != y_bits || point->z != z_bits) {
++                f64 theta, phi;
++                u32 point_cycles = 0, point_ca = 0;
++                GxnGridPoint fresh;
++                if (!gxn_grid_angle(ni, to_theta, z, height, &theta) ||
++                    !gxn_grid_angle(ni, to_phi, y, width, &phi) ||
++                    !gxn_trig_value(hw, &trig, true, theta, &fresh.cos_theta, &point_cycles, &point_ca) ||
++                    !gxn_trig_value(hw, &trig, false, phi, &fresh.sin_phi, &point_cycles, &point_ca) ||
++                    !gxn_trig_value(hw, &trig, true, phi, &fresh.cos_phi, &point_cycles, &point_ca) ||
++                    !gxn_trig_value(hw, &trig, false, theta, &fresh.sin_theta, &point_cycles, &point_ca)) {
++                    ok = false;
++                    break;
++                }
++                fresh.y = y_bits;
++                fresh.z = z_bits;
++                fresh.generation = generation;
++                fresh.cycles = (u16)point_cycles;
++                fresh.ca_cleared = (u16)point_ca;
++                *point = fresh;
++                GXN_COUNT(GXN_STAT_GRID_POINTS);
++            }
++            cycles += point->cycles;
++            cell_ca |= point->ca_cleared;
++            ok = gxn_q_fmuls(ni, radius, (f64)point->cos_theta, &k[i].radius) &&
++                 gxn_q_fmuls(ni, k[i].radius, (f64)point->sin_phi, &k[i].px) &&
++                 gxn_q_fmuls(ni, k[i].radius, (f64)point->cos_phi, &k[i].pz) &&
++                 gxn_q_fmuls(ni, radius, (f64)point->sin_theta, &k[i].py) &&
++                 gxn_grid_blend(hw, ni, blend, k[i].px, y, &k[i].x) &&
++                 gxn_grid_blend(hw, ni, blend, k[i].pz, depth[i], &k[i].z) &&
++                 gxn_grid_blend(hw, ni, blend, k[i].py, z, &k[i].y);
++            z_value = z;
++        }
++        if (!ok) {
++            GXN_COUNT(GXN_STAT_GRID_BAILED);
++            break;
++        }
++        gxn_fifo_vertex(cpu, k[0].x, -k[0].y, k[0].z, colour);
++        gxn_fifo_vertex(cpu, k[1].x, -k[1].y, k[1].z, colour);
++        gxn_fifo_vertex(cpu, k[0].x, -k[0].y, k[0].z, colour);
++        gxn_fifo_vertex(cpu, k[2].x, -k[2].y, k[2].z, colour);
++        for (int i = 0; i < 3; ++i) {
++            done[i] = k[i];
++            address[i] = at[i];
++        }
++        last_z = z_value;
++        ca_cleared |= cell_ca;
++        cpu->downcount -= GXN_GRID_CELL_CYCLES + cycles;
++        ++cells;
++        ++column;
++        stride = columns;
++        more = (s32)column < (s32)columns;
++    } while (more && cpu->downcount > 0);
++    if (cells == 0)
++        return false;
++    g_gxn_stats[GXN_STAT_GRID_CELLS] += cells;
++
++    /* The registers as the last cell leaves them: its last sine call for
++     * real (its cycles are counted above), then what follows it. */
++    const s64 downcount = cpu->downcount;
++    f64 theta = 0.0;
++    (void)gxn_grid_angle(ni, to_theta, last_z, height, &theta);
++    cpu->fpr[1] = cpu->ps1[1] = theta;
++    cpu->lr = loop + 0x208u;
++    if (ca_cleared)
++        cpu->xer &= ~0x20000000u;
++    (void)gxn_sincos(cpu, false);
++    cpu->downcount = downcount;
++    for (int i = 0; i < 3; ++i) {
++        gxn_w32(&st, sp + 88u - 4u * (u32)i, convert_to_single(f64_bits(done[i].px)));
++        gxn_w32(&st, sp + 76u - 4u * (u32)i, convert_to_single(f64_bits(done[i].pz)));
++        gxn_w32(&st, sp + 64u - 4u * (u32)i, convert_to_single(f64_bits(done[i].py)));
++    }
++    f64 delta = 0.0;
++    (void)gxn_q_fsubs(ni, last_z, done[2].py, &delta);
++    cpu->fpr[0] = cpu->ps1[0] = delta;
++    cpu->fpr[1] = done[2].x;
++    cpu->ps1[1] = done[2].y;
++    cpu->fpr[2] = -done[2].y;
++    cpu->ps1[2] = done[2].py;
++    cpu->fpr[3] = done[2].z;
++    cpu->fpr[19] = done[1].y;
++    cpu->fpr[20] = done[2].y;
++    cpu->fpr[21] = done[0].z;
++    cpu->fpr[22] = done[2].x;
++    cpu->fpr[23] = done[1].x;
++    cpu->fpr[24] = done[0].x;
++    cpu->fpr[25] = done[2].z;
++    cpu->ps1[25] = done[2].radius;
++    cpu->fpr[26] = done[1].z;
++    cpu->ps1[26] = done[1].radius;
++    cpu->fpr[29] = done[0].y;
++    cpu->ps1[29] = done[0].radius;
++    gx_fi_set_fprf(cpu, gx_fi_classify_f32((f32)done[2].y));
++    cpu->gpr[3] = columns;
++    cpu->gpr[4] = 0xCC010000u;
++    cpu->gpr[25] = address[2];
++    cpu->gpr[26] = address[1];
++    cpu->gpr[27] = address[0];
++    cpu->gpr[28] = column;
++    cpu->lr = loop + 0x284u;
++    {
++        GxnFp s = {cpu->fpscr, cpu->cr, cpu->xer, 0};
++        gxn_cmp_signed(&s, 0, (s32)column, (s32)columns);
++        cpu->cr = s.cr;
++    }
++    cpu->pc = more ? loop : loop + 0x294u;
++    return true;
++}
++
++/* Out of line, it is entered once a row; and built twice, so that where the
++ * processor has fused multiply-add the 25 or so of a cell are instructions
++ * rather than library calls (same results, about half the time). */
++static GXRUNTIME_NOINLINE bool gxn_grid_row_generic(CPUState* cpu, u32 loop) {
++    return gxn_grid_row_body(false, cpu, loop);
++}
++#if defined(GXN_HAVE_FMA_BUILD)
++__attribute__((target("fma")))
++static GXRUNTIME_NOINLINE bool gxn_grid_row_fma(CPUState* cpu, u32 loop) {
++    return gxn_grid_row_body(true, cpu, loop);
++}
++#endif
++static inline bool gx_native_grid_row(CPUState* cpu, u32 loop) {
++#if defined(GXN_HAVE_FMA_BUILD)
++    if (gx_host_fma3 > 0 || (gx_host_fma3 < 0 && gx_host_detect_fma3()))
++        return gxn_grid_row_fma(cpu, loop);
++#endif
++    return gxn_grid_row_generic(cpu, loop);
++}
++
+ #endif /* GXRUNTIME_CPU_NATIVES_H */
+diff --git a/GXRuntime/include/core/host_math.h b/GXRuntime/include/core/host_math.h
+index a2e4388..46c7f97 100644
+--- a/GXRuntime/include/core/host_math.h
++++ b/GXRuntime/include/core/host_math.h
+@@ -12,14 +12,16 @@
+  * it has one (FMA3), which rounds exactly as fma() does.
+  *
+  * Clang on Windows inlines the tests but still calls ucrtbase for fma(),
+- * trunc(), floor() and ceil(), so it uses these too. Clang and GCC elsewhere
+- * keep the library's (glibc's are fast). Define GXRUNTIME_HOST_MATH to use
+- * these anyway (to test them). Include after <math.h>. */
++ * trunc(), floor() and ceil(), so it uses these too, as does any other 64-bit
++ * x86 build, so that what is tested on Linux is what runs on Windows.
++ * Elsewhere the library's are kept unless GXRUNTIME_HOST_MATH is defined.
++ * Include after <math.h>. */
+ 
+ #include <math.h>
+ #include <string.h>
+ 
+-#if defined(_MSC_VER) && !defined(__cplusplus) && !defined(GXRUNTIME_HOST_MATH)
++#if (defined(_MSC_VER) || defined(__x86_64__)) && !defined(__cplusplus) && \
++    !defined(GXRUNTIME_HOST_MATH)
+ #define GXRUNTIME_HOST_MATH 1
+ #endif
+ 
+diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+index ba025b0..492f5b4 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+@@ -509,7 +509,16 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+     }
+     break;
+ 
++  // Host_RendererHasFocus: keys and pads read by the input backends reach the
++  // game only while its window is the one in use.
++  case WM_SETFOCUS:
++    if (platform)
++      platform->m_window_focus = true;
++    break;
++
+   case WM_KILLFOCUS:
++    if (platform)
++      platform->m_window_focus = false;
+     // Never leave emulation running fast because Space was released while
+     // another window had focus and the key-up went elsewhere.
+     Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);

@@ -1,0 +1,32 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index d71c1dc..61b13e8 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1861,6 +1861,11 @@ RuntimeRunResult Runtime::Run() {
+                                    "floor {} calls, {} handed back",
+                                    d[0], d[2], d[3], d[1], handed_back, d[5], d[6])
+                     << std::endl;
++        if (d[7] > 0 || d[9] > 0)
++          std::cout << fmt::format("natives: planet/grid morph: {} cells drawn natively, "
++                                   "{} corner points worked out, {} cells handed back",
++                                   d[7], d[8], d[9])
++                    << std::endl;
+       }
+       // Disc reads: the host time they took and how long the game waited for
+       // them (a slow drive, network share or antivirus shows up here).
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index f4fc2bb..b89c3fc 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -700,8 +700,9 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+       // inlining of the float, paired-single and byte-order helpers; 7: exact
+       // results kept for the sine/cosine pair; 8: inline division, fctiwz and
+       // paired-single fast paths, native counters; 9: larger sine/cosine cache; 10: its key only what the
+-      // routine reads; 11: compact two-way sine/cosine cache).
+-      "|gxruntime=11";
++      // routine reads; 11: compact two-way sine/cosine cache;
++      // 12: the planet/grid morph's row loop).
++      "|gxruntime=12";
+   std::ostringstream key_tail;
+   key_tail << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity);
+   const std::string cache_key = game.dol_sha256 + "-" + key_tail.str();

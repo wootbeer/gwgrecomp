@@ -735,3 +735,26 @@ the overwritten fpscr bits randomised between calls, gcc and clang, and with
 a 16-entry table to force evictions: all match. Later morphs on Windows are
 still to be confirmed; what is left after this is the morph loop (80059200)
 and the grid physics (80056A00).
+
+Windows on 2d993d2: slowest seconds 83/82/86-89%, still 2.0M of 10.1M and
+3.4M of 10.7M sin/cos worked out in the bad stretches. The "few hundred
+inputs" above held only for the galaxy tested on Linux; caching sin/cos has
+gone as far as it can. So the morph's whole row loop is now native
+(dolphin/0030, `gx_native_grid_row`; DolRecomp/0004 recognises the loop
+80059780..80059A10 by a hash of its 165 words and asks for the same per-chunk
+permission as a direct call for every chunk it stands in for). A cell needs 12
+sin/cos and 9 blends for its four corners, and neighbours share corners, so
+each point is worked out once. The routine is built twice, with and without
+the processor's fused multiply-add. 2,500 ns a cell before, 340-500 after (on
+the Linux VM). Checked against the plain recompiled code (registers, both PS
+lanes, cr, xer, fpscr, stack, cycles and every word sent to the GPU) over
+hundreds of thousands of random cells, gcc and clang: all match; a one-cycle
+error fails at once. The `natives:` log line counts the cells. In a real morph on
+Linux 337,015 cells went through it, none handed back, the picture is the
+same, and the loop with its sin/cos took 356 profiler samples instead of 908.
+Next if it is still slow: the grid physics (80056A00, 24% of the game's thread
+over the same 30 s).
+
+Also dolphin/0030: the Windows window now tells the emulator when it loses
+focus, so keys and pads are ignored while another window is in use (Dolphin's
+"background input" is off). Not yet tested on Windows.
