@@ -708,3 +708,17 @@ advantage), which is a larger DolRecomp project.
   The sine/cosine cache answered 96% in the first morph but 36-66% in later
   ones; dolphin/0027 makes it 16K entries (ModernGekko/0047: cache key 9).
   Linux, two morphs: 98% and 97%.
+
+2026-12-23: the 16K table changed nothing on Windows (41-45% from the
+cache on later morphs), so the misses were the key, not the size. The key
+held the whole fpscr and cr, and the same input came back with different
+leftovers from the game's earlier compares (cr0/cr1, the float result-class
+bits), which the routine overwrites before reading. The key now holds only
+what the routine reads; a hit restores cr0/cr1 and keeps cr2-cr7. Checked
+against the plain recompiled code with cr and those fpscr bits randomised
+between the first and second call of each input: 1.2M sin/cos, all match
+(a deliberately wrong restore fails at once). Linux: 92% from the cache on
+the morph. Also: the Windows controller battery level is read every 5 s
+instead of on every input update (a slow Windows call on the emulated CPU's
+thread), the game gets 3 s to answer the power button on close, and the
+closing steps are timed in the log with a 10 s watchdog.

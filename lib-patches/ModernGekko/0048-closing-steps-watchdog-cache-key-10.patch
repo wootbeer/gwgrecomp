@@ -1,0 +1,87 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index f8a5ba0..d71c1dc 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1888,23 +1888,66 @@ RuntimeRunResult Runtime::Run() {
+     Config::SetCurrent(Config::MAIN_AUDIO_MUTED, true);
+   });
+   m_impl->platform->MainLoop();
++
++  // Closing: each step that takes a while is logged, and a close stuck for
++  // 10 s says where and ends the process (the window is already hidden and
++  // the game's saves are written when it makes them).
++  const auto closing_start = std::chrono::steady_clock::now();
++  std::atomic<const char *> closing_step{"stopping the log threads"};
++  std::atomic<bool> closing_done{false};
++  std::thread closing_watchdog([&] {
++    while (!closing_done.load()) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(100));
++      if (std::chrono::steady_clock::now() - closing_start > std::chrono::seconds(10) &&
++          !closing_done.load()) {
++        std::cout << "closing: stuck for 10 s while " << closing_step.load()
++                  << "; ending the process" << std::endl;
++        std::fflush(nullptr);
++        std::_Exit(0);
++      }
++    }
++  });
++  auto step_start = closing_start;
++  const auto closing_next = [&](const char *next) {
++    const auto now = std::chrono::steady_clock::now();
++    const auto ms =
++        std::chrono::duration_cast<std::chrono::milliseconds>(now - step_start).count();
++    if (ms >= 250)
++      std::cout << "closing: " << closing_step.load() << " took " << ms << " ms" << std::endl;
++    step_start = now;
++    closing_step = next;
++  };
+   perf_thread.request_stop();
+   if (perf_thread.joinable())
+     perf_thread.join();
+   title_thread.request_stop();
+   if (title_thread.joinable())
+     title_thread.join();
++  closing_next("saving the window position");
+   m_impl->platform->SaveWindowGeometry();
++  closing_next("stopping automation");
+   StopAutomation();
++  closing_next("stopping the emulated console");
+   Core::Stop(Core::System::GetInstance());
++  closing_next("shutting down the emulated console");
+   Core::Shutdown(Core::System::GetInstance());
++  closing_next("shutting down leaderboards and netplay");
+   RemoveGpuDriverGuard(m_impl->gpu_driver_guard_set, m_impl->config.graphics);
+   g_leaderboard = false;
+   runtime::leaderboard::Shutdown();
+   runtime::lockstep::Shutdown();
++  closing_next("stopping the sound");
+ #if MODERNGEKKO_NATIVE_AUDIO
+   native_audio::Stop();
+ #endif
++  closing_next("done");
++  closing_done = true;
++  closing_watchdog.join();
++  std::cout << "closing: done in "
++            << std::chrono::duration_cast<std::chrono::milliseconds>(
++                   std::chrono::steady_clock::now() - closing_start)
++                   .count()
++            << " ms" << std::endl;
+   m_impl->booted = false;
+   m_impl->running = false;
+   return {};
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index 40e1393..787568e 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -699,8 +699,9 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+       // hardware fma instead of C library calls; 6: native routines and forced
+       // inlining of the float, paired-single and byte-order helpers; 7: exact
+       // results kept for the sine/cosine pair; 8: inline division, fctiwz and
+-      // paired-single fast paths, native counters; 9: larger sine/cosine cache).
+-      "|gxruntime=9";
++      // paired-single fast paths, native counters; 9: larger sine/cosine cache; 10: its key only what the
++      // routine reads).
++      "|gxruntime=10";
+   std::ostringstream key_tail;
+   key_tail << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity);
+   const std::string cache_key = game.dol_sha256 + "-" + key_tail.str();

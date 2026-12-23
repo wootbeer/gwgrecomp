@@ -1,0 +1,124 @@
+diff --git a/GXRuntime/include/core/cpu_natives.h b/GXRuntime/include/core/cpu_natives.h
+index 14f4d7e..467812b 100644
+--- a/GXRuntime/include/core/cpu_natives.h
++++ b/GXRuntime/include/core/cpu_natives.h
+@@ -439,8 +439,12 @@ static inline bool gxn_sincos_key(CPUState* cpu, bool cosine, GxnSincosKey* k) {
+     k->f1 = f64_bits(cpu->fpr[1]);
+     k->floor_k0 = read_be64(c + (32720 - 27456));
+     k->floor_k1 = read_be64(c + (32720 - 27448));
+-    k->fpscr = cpu->fpscr;
+-    k->cr = cpu->cr;
++    /* Only what the routine reads: it overwrites FPRF, FI and FR, and the
++     * floor inside it sets cr1 then cr0 before it reads either (cr2-cr7 it
++     * leaves alone). Keyed on those, one input took up to nine entries,
++     * depending on what the game compared just before. */
++    k->fpscr = cpu->fpscr & ~(GXN_FPSCR_FPRF_MASK | GX_FI_FPSCR_FI | GX_FI_FPSCR_FR);
++    k->cr = 0;
+     k->xer = cpu->xer;
+     k->r2 = r2;
+     k->scale = read_be32(c + (32720 - 32344));
+@@ -461,7 +465,7 @@ static inline bool gxn_sincos_key_eq(const GxnSincosKey* a, const GxnSincosKey*
+ }
+ 
+ static inline u32 gxn_sincos_slot(const GxnSincosKey* k) {
+-    u64 h = k->f1 ^ ((u64)k->fpscr << 32) ^ k->cr ^ ((u64)k->cosine << 63);
++    u64 h = k->f1 ^ ((u64)k->fpscr << 32) ^ ((u64)k->cosine << 63);
+     h *= 0x9E3779B97F4A7C15ull;
+     return (u32)(h >> (64 - GXN_SINCOS_MEMO_BITS));
+ }
+@@ -517,7 +521,7 @@ static inline bool gxn_sincos(CPUState* cpu, bool cosine) {
+                 cpu->fpr[i] = cpu->ps1[i] = memo->fpr[i];
+             cpu->ps1[31] = f64_value(convert_to_double(f31_pair1_hit));
+             cpu->fpscr = memo->fpscr;
+-            cpu->cr = memo->cr;
++            cpu->cr = (cpu->cr & 0x00FFFFFFu) | (memo->cr & 0xFF000000u);
+             cpu->xer = memo->xer;
+             cpu->downcount -= memo->cycles;
+             GXN_COUNT(GXN_STAT_SINCOS_HITS);
+diff --git a/Source/Core/DolphinNoGUI/Platform.cpp b/Source/Core/DolphinNoGUI/Platform.cpp
+index 6e1cdc0..ae2bd9e 100644
+--- a/Source/Core/DolphinNoGUI/Platform.cpp
++++ b/Source/Core/DolphinNoGUI/Platform.cpp
+@@ -119,6 +119,14 @@ void Platform::UpdateRunningFlag()
+     std::fprintf(stderr, "[nogui] SIGUSR2: loading state from slot 1\n");
+     State::Load(Core::System::GetInstance(), 1);
+   }
++  // The game was told the power button was pressed and has not shut itself
++  // down: some screens never answer. Stop it anyway.
++  if (m_tried_graceful_shutdown.IsSet() && m_running.IsSet() &&
++      std::chrono::steady_clock::now() >= m_graceful_shutdown_deadline)
++  {
++    std::fprintf(stderr, "[nogui] the game did not shut down within 3 s; stopping it\n");
++    m_running.Clear();
++  }
+   if (m_shutdown_requested.TestAndClear())
+   {
+     OnClosing();
+@@ -132,6 +140,7 @@ void Platform::UpdateRunningFlag()
+         std::static_pointer_cast<IOS::HLE::STMEventHookDevice>(stm)->HasHookInstalled())
+     {
+       system.GetProcessorInterface().PowerButton_Tap();
++      m_graceful_shutdown_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+       m_tried_graceful_shutdown.Set();
+     }
+     else
+diff --git a/Source/Core/DolphinNoGUI/Platform.h b/Source/Core/DolphinNoGUI/Platform.h
+index a7429a3..b12fc34 100644
+--- a/Source/Core/DolphinNoGUI/Platform.h
++++ b/Source/Core/DolphinNoGUI/Platform.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <chrono>
+ #include <memory>
+ #include <string>
+ 
+@@ -106,6 +107,7 @@ protected:
+   Common::Flag m_running{true};
+   Common::Flag m_shutdown_requested{false};
+   Common::Flag m_tried_graceful_shutdown{false};
++  std::chrono::steady_clock::time_point m_graceful_shutdown_deadline{};
+   Common::Flag m_save_state_requested{false};
+   Common::Flag m_load_state_requested{false};
+ 
+diff --git a/Source/Core/InputCommon/ControllerInterface/WGInput/WGInput.cpp b/Source/Core/InputCommon/ControllerInterface/WGInput/WGInput.cpp
+index 567090e..e4e12d3 100644
+--- a/Source/Core/InputCommon/ControllerInterface/WGInput/WGInput.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/WGInput/WGInput.cpp
+@@ -4,6 +4,7 @@
+ #include "InputCommon/ControllerInterface/WGInput/WGInput.h"
+ 
+ #include <array>
++#include <chrono>
+ #include <map>
+ #include <string_view>
+ #include <utility>
+@@ -526,9 +527,16 @@ private:
+       }
+     }
+ 
+-    // IGameControllerBatteryInfo:
+-    if (!UpdateBatteryLevel())
+-      DEBUG_LOG_FMT(CONTROLLERINTERFACE, "WGInput: UpdateBatteryLevel failed.");
++    // IGameControllerBatteryInfo: a slow call into Windows (device I/O and a
++    // wait), and the emulated Wii remote updates input hundreds of times a
++    // second on the emulated CPU's thread; the level changes slowly.
++    const auto now = std::chrono::steady_clock::now();
++    if (now >= m_next_battery_update)
++    {
++      m_next_battery_update = now + std::chrono::seconds(5);
++      if (!UpdateBatteryLevel())
++        DEBUG_LOG_FMT(CONTROLLERINTERFACE, "WGInput: UpdateBatteryLevel failed.");
++    }
+ 
+     return Core::DeviceRemoval::Keep;
+   }
+@@ -605,6 +613,7 @@ private:
+   WGI::GamepadVibration m_state_out{};
+ 
+   ControlState m_battery_level = 0;
++  std::chrono::steady_clock::time_point m_next_battery_update{};
+ };
+ 
+ enum class AddRemoveEventType
