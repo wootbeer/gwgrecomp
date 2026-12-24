@@ -1,0 +1,172 @@
+diff --git a/src/runtime/custom_music.cpp b/src/runtime/custom_music.cpp
+index cd7d501..75b5910 100644
+--- a/src/runtime/custom_music.cpp
++++ b/src/runtime/custom_music.cpp
+@@ -6,6 +6,7 @@
+ // couple of seconds ahead; Fill() takes from that, at the volume the game
+ // plays its own at (its fades and pauses included).
+ #include "custom_music.hpp"
++#include "ingame_menu.hpp"
+ 
+ #ifndef NOMINMAX
+ #define NOMINMAX  // miniaudio.h includes windows.h
+@@ -36,7 +37,6 @@
+ 
+ #include "Common/StringUtil.h"
+ #include "DiscIO/DirectoryBlob.h"
+-#include "VideoCommon/OnScreenDisplay.h"
+ 
+ namespace moderngekko::custom_music
+ {
+@@ -300,13 +300,8 @@ private:
+ void Announce(const fs::path& song)
+ {
+   std::string name = PathToString(song.stem());
+-  if (name.size() > 80)
+-    name.resize(80);
+-  // The overlay's font has only these.
+-  for (char& c : name)
+-    if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7e)
+-      c = '?';
+-  OSD::AddMessage("Now playing: " + name, 4000, 0xff32e6ff);
++  std::erase_if(name, [](char c) { return static_cast<unsigned char>(c) < 0x20; });
++  runtime::ingame_menu::ShowNotice("Now playing: " + name);
+ }
+ 
+ void Run(State& s)
+@@ -361,13 +356,14 @@ void Run(State& s)
+     lock.unlock();
+     std::size_t count = decoder.Read(piece.data(), piece.size() / 2);
+     bool playing = true;
+-    if (count == 0)
++    // At its end, the next one; a song that is alone for its track loops. One
++    // that opens but has no sound is passed over.
++    const auto* const list = songs.For(track);
++    for (std::size_t tries = list ? list->size() + 1 : 0; count == 0 && playing; --tries)
+     {
+-      // The next one; a song that is alone for its track loops.
+-      const auto* const list = songs.For(track);
+-      playing = open_next(list && list->size() > 1);
+-      if (playing && (count = decoder.Read(piece.data(), piece.size() / 2)) == 0)
+-        playing = false;  // an empty song
++      playing = tries > 0 && open_next(list->size() > 1);
++      if (playing)
++        count = decoder.Read(piece.data(), piece.size() / 2);
+     }
+     lock.lock();
+     if (s.ready != s.wanted)
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index 02d4b26..ebd67fb 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -669,9 +669,11 @@ std::span<const char* const> ControlsLines()
+ }
+ 
+ // How to open the menu, for the first seconds of a game.
++float g_hint_left = 0;  // seconds; the video thread's
++
+ void DrawHint()
+ {
+-  static float left = 0;
++  float& left = g_hint_left;
+   if (g_hint.exchange(false))
+     left = 10.0f;
+   if (g_hint_off.exchange(false))
+@@ -691,10 +693,61 @@ void DrawHint()
+   list->AddText(ImGui::GetFont(), size, at, IM_COL32(50, 230, 255, 255), text);
+ }
+ 
++std::mutex g_notice_mutex;
++std::string g_notice;
++float g_notice_left = 0;
++
++void DrawNotice()
++{
++  std::string text;
++  float left;
++  {
++    std::lock_guard lock(g_notice_mutex);
++    if (g_notice_left <= 0)
++      return;
++    g_notice_left -= std::min(ImGui::GetIO().DeltaTime, 0.05f);
++    text = g_notice;
++    left = g_notice_left;
++  }
++  const ImVec2 display = ImGui::GetIO().DisplaySize;
++  const float size = std::max(ImGui::GetFontSize(), display.y * 0.028f);
++  const auto measure = [size](const std::string& t) {
++    return ImGui::GetFont()->CalcTextSizeA(size, 10000.0f, 0.0f, t.c_str());
++  };
++  // At most half the screen's width.
++  if (measure(text).x > display.x * 0.5f)
++  {
++    while (!text.empty() && measure(text + "...").x > display.x * 0.5f)
++    {
++      do
++        text.pop_back();
++      while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0) == 0x80);
++      // The rest of a character: its first byte goes with it.
++      if (!text.empty() && static_cast<unsigned char>(text.back()) >= 0xC0)
++        text.pop_back();
++    }
++    text += "...";
++  }
++  const ImVec2 area = measure(text);
++  // Along the bottom, or above DrawHint's line while that shows.
++  const float bottom = g_hint_left > 0 ? 0.86f : 0.96f;
++  const ImVec2 at(display.x * 0.97f - area.x - size * 0.7f, display.y * bottom - area.y);
++  const float shown = std::clamp(left / 0.6f, 0.0f, 1.0f);  // fades out
++  const auto alpha = [shown](int full) { return static_cast<int>(full * shown); };
++  ImDrawList* list = ImGui::GetForegroundDrawList();
++  const ImVec2 from(at.x - size * 0.7f, at.y - size * 0.35f);
++  const ImVec2 to(at.x + area.x + size * 0.7f, at.y + area.y + size * 0.35f);
++  list->AddRectFilled(from, to, IM_COL32(5, 8, 20, alpha(200)), size * 0.3f);
++  list->AddRect(from, to, IM_COL32(50, 230, 255, alpha(140)), size * 0.3f, 0,
++                std::max(1.0f, size * 0.05f));
++  list->AddText(ImGui::GetFont(), size, at, IM_COL32(115, 255, 115, alpha(255)), text.c_str());
++}
++
+ void Draw()
+ {
+   if (!g_installed.load())
+     return;
++  DrawNotice();
+   std::vector<Item> items;
+   int page;
+   int selected;
+@@ -886,6 +939,13 @@ void Install(Context context)
+   g_thread = std::jthread(Poll);
+ }
+ 
++void ShowNotice(std::string text)
++{
++  std::lock_guard lock(g_notice_mutex);
++  g_notice = std::move(text);
++  g_notice_left = 4.5f;
++}
++
+ void FrameHold()
+ {
+   if (g_hint_due.load(std::memory_order_relaxed) && g_hint_due.exchange(false))
+diff --git a/src/runtime/ingame_menu.hpp b/src/runtime/ingame_menu.hpp
+index 715beaa..92b5743 100644
+--- a/src/runtime/ingame_menu.hpp
++++ b/src/runtime/ingame_menu.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <functional>
++#include <string>
+ 
+ // The in-game menu (moderngekko/menu.hpp has what the front end gives it).
+ namespace moderngekko::runtime::ingame_menu
+@@ -16,6 +17,9 @@ void Install(Context context);
+ // On the game's thread once a frame (the frame hook): alone, it waits here
+ // while the menu is open.
+ void FrameHold();
++// A line over the game for a few seconds, at the bottom right (the song that
++// starts). From any thread.
++void ShowNotice(std::string text);
+ // Once emulation has stopped.
+ void Uninstall();
+ }  // namespace moderngekko::runtime::ingame_menu
