@@ -1,0 +1,453 @@
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+index c1e3ba6..345155b 100644
+--- a/include/moderngekko/menu.hpp
++++ b/include/moderngekko/menu.hpp
+@@ -43,6 +43,11 @@ void SetSettingsPages(std::vector<SettingsPage> pages, std::function<void()> app
+ // (src/runtime/button_map.cpp). `mouse`: the keyboard and mouse scheme.
+ SettingsPage ButtonsPage(bool mouse);
+ 
++// "Play online" in the menu of a game played alone: its rows (their `choose`
++// only; the game closes right after it, and the front end goes on from
++// there). Empty: no such page.
++void SetPlayOnline(std::vector<Setting> rows);
++
+ // Netplay: its page in the menu. `draw` fills the page above its buttons
+ // (Dear ImGui, on the video thread: the players, their connections, the
+ // chat); `open_chat` opens the chat line. Both empty: no Netplay page.
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index 8cae2f2..02d4b26 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -53,6 +53,7 @@ namespace
+ std::mutex g_hooks_mutex;
+ std::vector<SettingsPage> g_pages;
+ std::function<void()> g_apply;
++std::vector<Setting> g_play_online;
+ NetplayPage g_netplay;
+ }  // namespace
+ 
+@@ -63,6 +64,12 @@ void SetSettingsPages(std::vector<SettingsPage> pages, std::function<void()> app
+   g_apply = std::move(apply);
+ }
+ 
++void SetPlayOnline(std::vector<Setting> rows)
++{
++  std::lock_guard lock(g_hooks_mutex);
++  g_play_online = std::move(rows);
++}
++
+ void SetNetplayPage(NetplayPage page)
+ {
+   std::lock_guard lock(g_hooks_mutex);
+@@ -78,7 +85,7 @@ using clock = std::chrono::steady_clock;
+ using ciface::Touch::ControlID;
+ 
+ // A settings page is kSettings + its place in the front end's list.
+-enum Page : int { kMain, kNetplay, kControls, kSettingsList, kSettings };
++enum Page : int { kMain, kNetplay, kPlayOnline, kControls, kSettingsList, kSettings };
+ 
+ // Held back from the game while the menu is open, and a moment after it
+ // closes (the A that chose Resume is still down): every button, not the
+@@ -287,6 +294,8 @@ std::vector<Item> Items(const State& s)
+     items.push_back({"Resume", "", nullptr, [](State& st) { Close(st); }});
+     if (s.online && HasNetplayPage())
+       items.push_back(GoTo("Netplay: players and chat", kNetplay));
++    if (!s.online && !moderngekko::menu::g_play_online.empty())
++      items.push_back(GoTo("Play online", kPlayOnline));
+     if (!pages.empty())
+       items.push_back(GoTo("Settings", kSettingsList));
+     items.push_back(GoTo("Help: the menu's buttons", kControls));
+@@ -339,6 +348,20 @@ std::vector<Item> Items(const State& s)
+     items.push_back(back());
+     break;
+   }
++  case kPlayOnline:
++    for (const auto& row : moderngekko::menu::g_play_online)
++    {
++      items.push_back({row.label, "", nullptr,
++                       [choose = row.choose](State& st) {
++                         choose();
++                         Close(st);
++                         if (st.context.quit)
++                           st.context.quit();
++                       },
++                       row.help});
++    }
++    items.push_back(back());
++    break;
+   case kSettingsList:
+     for (std::size_t i = 0; i < pages.size(); ++i)
+       items.push_back(GoTo(pages[i].title, kSettings + static_cast<int>(i)));
+@@ -358,7 +381,7 @@ std::string PageTitle(int page)
+     const std::size_t index = static_cast<std::size_t>(page - kSettings);
+     return index < SettingsPages().size() ? SettingsPages()[index].title : "";
+   }
+-  return page == kSettingsList ? "Settings" : page == kNetplay ? "Netplay" : page == kControls ? "The menu's buttons" : "Paused";
++  return page == kPlayOnline ? "Play online" : page == kSettingsList ? "Settings" : page == kNetplay ? "Netplay" : page == kControls ? "The menu's buttons" : "Paused";
+ }
+ 
+ // The player's controls, as mapped: what the menu reads.
+@@ -811,7 +834,7 @@ void Draw()
+     }
+     ImGui::PopStyleVar();
+     ImGui::Separator();
+-    if (page >= kSettings)
++    if (page >= kSettings || page == kPlayOnline)
+     {
+       const float top = ImGui::GetCursorPosY();
+       const std::string& help = items[std::clamp(selected, 0, count - 1)].help;
+diff --git a/src/runtime/picture_shader.hpp b/src/runtime/picture_shader.hpp
+index 0fa30bb..228b4c3 100644
+--- a/src/runtime/picture_shader.hpp
++++ b/src/runtime/picture_shader.hpp
+@@ -109,7 +109,10 @@ void main()
+     // Added as light. What doesn't fit in a colour goes to the others, so the
+     // brightest lines burn white in the middle and keep their colour around.
+     float3 light = pow(max(c, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+-    light += SampleGlow().rgb * PIC_BLOOM;
++    // From lines and sparks: where all around is bright already (a white
++    // screen), there is nothing to glow against, and it would only wash out.
++    float3 glow = SampleGlow().rgb;
++    light += glow * (PIC_BLOOM * (1.0 - smoothstep(0.25, 0.7, PicLuma(glow))));
+     float3 over = max(light - 1.0, float3(0.0, 0.0, 0.0));
+     light += (over.r + over.g + over.b) * 0.06;
+     c = pow(min(light, float3(1.0, 1.0, 1.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+diff --git a/tools/crash_report.cpp b/tools/crash_report.cpp
+index 2045105..0457009 100644
+--- a/tools/crash_report.cpp
++++ b/tools/crash_report.cpp
+@@ -857,6 +857,30 @@ void SetUserDirectory(const std::filesystem::path& user_directory)
+   early_output.shrink_to_fit();
+ }
+ 
++void StopCapture()
++{
++  fflush(stdout);
++  fflush(stderr);
++#if !defined(__ANDROID__)
++  if (original_stdout >= 0)
++  {
++    // The capture thread ends once nothing writes to the pipe.
++#if defined(_WIN32)
++    _dup2(original_stdout, _fileno(stdout));
++    _dup2(original_stdout, _fileno(stderr));
++#else
++    dup2(original_stdout, STDOUT_FILENO);
++    dup2(original_stdout, STDERR_FILENO);
++#endif
++  }
++#endif
++  std::this_thread::sleep_for(std::chrono::milliseconds(100));
++  std::lock_guard lock(log_mutex);
++  if (log_file != nullptr)
++    fclose(log_file);
++  log_file = nullptr;
++}
++
+ void ReportFatalError(const char* message)
+ {
+   fflush(stdout);
+diff --git a/tools/crash_report.hpp b/tools/crash_report.hpp
+index 7b1814f..0581c10 100644
+--- a/tools/crash_report.hpp
++++ b/tools/crash_report.hpp
+@@ -27,6 +27,10 @@ void Install();
+ // Output printed before this is kept and written to log.txt then.
+ void SetUserDirectory(const std::filesystem::path& user_directory);
+ 
++// Gives stdout and stderr back and closes log.txt: before this program starts
++// itself again, which then keeps the log.
++void StopCapture();
++
+ // Reports a fatal error that isn't a CPU exception (an exception caught in
+ // main): writes a crash report holding the message.
+ void ReportFatalError(const char* message);
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 1947cba..d1baa78 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -16,15 +16,22 @@
+ #include "Common/FileUtil.h"
+ #include "Common/StringUtil.h"
+ 
++#include <SDL3/SDL_error.h>
++#include <SDL3/SDL_messagebox.h>
++#include <SDL3/SDL_process.h>
++
+ #include <algorithm>
++#include <cerrno>
+ #include <charconv>
+ #include <chrono>
+ #include <csignal>
+ #include <cstdlib>
++#include <cstring>
+ #include <exception>
+ #include <filesystem>
+ #include <fstream>
+ #include <iostream>
++#include <optional>
+ #include <span>
+ #include <string>
+ #include <string_view>
+@@ -47,6 +54,10 @@
+ #define NOMINMAX
+ #include <windows.h>
+ #endif
++#if !defined(_WIN32) && !defined(__ANDROID__)
++#include <fcntl.h>
++#include <unistd.h>
++#endif
+ 
+ namespace {
+ #ifndef MODERNGEKKO_RUNNER_NAME
+@@ -61,6 +72,105 @@ volatile std::sig_atomic_t s_stop_requested = 0;
+ 
+ void HandleStopSignal(int) { s_stop_requested = 1; }
+ 
++#ifndef __ANDROID__
++// "Play online" in the in-game menu, and back: this program again with other
++// arguments, once this run has ended (main). Empty: no.
++std::optional<std::vector<std::string>> g_run_again;
++
++std::vector<std::string> CommandLine([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
++#ifdef _WIN32
++  return Common::CommandLineToUtf8Argv(GetCommandLineW());
++#else
++  return {argv, argv + argc};
++#endif
++}
++
++// The same command line, without what chose this run's netplay or savestate.
++std::vector<std::string> ArgumentsAlone(int argc, char **argv) {
++  std::vector<std::string> kept;
++  const std::vector<std::string> all = CommandLine(argc, argv);
++  for (std::size_t i = 0; i < all.size(); ++i) {
++    const std::string &arg = all[i];
++    if (arg == "--netplay-host" || arg == "--netplay-browse" || arg == "--netplay-private" ||
++        arg == "--from-menu")
++      continue;
++    if (arg == "--netplay-join" || arg == "--netplay-public" || arg == "--load-state") {
++      ++i;
++      continue;
++    }
++    kept.push_back(arg);
++  }
++  return kept;
++}
++
++// Runs it. On Linux in this process's place; on Windows as a child this one
++// waits for, so whoever started the first (the launcher) waits for both.
++int RunAgain(std::vector<std::string> arguments) {
++  std::cout << std::flush;
++  std::cerr << std::flush;
++  moderngekko::frontend::crash_report::StopCapture();
++#if defined(_WIN32)
++  std::wstring path(32768, L'\0');
++  path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
++  arguments[0] = WStringToUTF8(path);
++#elif defined(__linux__)
++  std::error_code ec;
++  if (const auto self = std::filesystem::read_symlink("/proc/self/exe", ec); !ec)
++    arguments[0] = PathToString(self);
++#endif
++  std::vector<char *> list;
++  for (std::string &argument : arguments)
++    list.push_back(argument.data());
++  list.push_back(nullptr);
++#ifndef _WIN32
++  // Nothing open but the terminal goes along (sockets, the disc, the GPU).
++  for (int fd = 3; fd < 1024; ++fd)
++    if (const int flags = fcntl(fd, F_GETFD); flags >= 0)
++      fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
++  execv(list[0], list.data());
++  std::cerr << "couldn't start again: " << std::strerror(errno) << '\n';
++  return 1;
++#else
++  SDL_Process *process = SDL_CreateProcess(const_cast<const char *const *>(list.data()), false);
++  if (!process) {
++    std::cerr << "couldn't start again: " << SDL_GetError() << '\n';
++    return 1;
++  }
++  int exit_code = 1;
++  SDL_WaitProcess(process, true, &exit_code);
++  SDL_DestroyProcess(process);
++  return exit_code;
++#endif
++}
++
++void InstallPlayOnline(int argc, char **argv) {
++  const auto row = [argc, argv](const char *label, const char *help,
++                                std::vector<std::string> with) {
++    moderngekko::menu::Setting setting;
++    setting.label = label;
++    setting.help = help;
++    setting.choose = [argc, argv, with = std::move(with)] {
++      auto arguments = ArgumentsAlone(argc, argv);
++      arguments.insert(arguments.end(), with.begin(), with.end());
++      arguments.emplace_back("--from-menu");
++      g_run_again = std::move(arguments);
++    };
++    return setting;
++  };
++  moderngekko::menu::SetPlayOnline({
++      row("Host a public game",
++          "Ends this game and opens a lobby anyone can find.",
++          {"--netplay-host", "--netplay-public", ""}),
++      row("Host for friends",
++          "Ends this game and opens a lobby with a code to give to friends.",
++          {"--netplay-host", "--netplay-private"}),
++      row("Find a game",
++          "Ends this game and shows the public games. You can also join with a code there.",
++          {"--netplay-browse"}),
++  });
++}
++#endif
++
+ void Usage() {
+   std::cerr << "usage: " MODERNGEKKO_RUNNER_NAME
+                " [--game <extracted-root>] [--module <path>]\n"
+@@ -332,6 +442,7 @@ int RunMain(int argc, char **argv) {
+   std::string netplay_nickname;
+   std::string netplay_buffer;
+   std::vector<std::string> netplay_controllers;
++  [[maybe_unused]] bool from_menu = false;
+   bool netplay_browse = false;
+   std::optional<bool> netplay_listed;
+   std::string netplay_lobby_name;
+@@ -509,6 +620,8 @@ int RunMain(int argc, char **argv) {
+     } else if (arg == "--netplay-public") {
+       netplay_listed = true;
+       netplay_lobby_name = value("--netplay-public");
++    } else if (arg == "--from-menu") {
++      from_menu = true;
+     } else if (arg == "--netplay-private") {
+       netplay_listed = false;
+     } else if (arg == "--netplay-port") {
+@@ -849,10 +962,29 @@ int RunMain(int argc, char **argv) {
+     }
+     return netplay_result;
+ #else
+-    return moderngekko::frontend::RunNetplayLobby(
+-        std::move(config), std::move(frontend_config), std::move(options));
++    if (!from_menu)
++      return moderngekko::frontend::RunNetplayLobby(
++          std::move(config), std::move(frontend_config), std::move(options));
++    // From the in-game menu: a lobby that was left, or failed, goes back to
++    // the game alone.
++    bool played = false;
++    const moderngekko::frontend::NetplayRole role = options.role;
++    const int netplay_result = moderngekko::frontend::RunNetplayLobby(
++        std::move(config), std::move(frontend_config), std::move(options), &played);
++    if (netplay_result != 0) {
++      const std::string message =
++          moderngekko::frontend::NetplayExitMessage(role, netplay_result);
++      std::cerr << "netplay: " << message << '\n';
++      SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Netplay", message.c_str(), nullptr);
++    }
++    if (!played)
++      g_run_again = ArgumentsAlone(argc, argv);
++    return netplay_result;
+ #endif
+   }
++#ifndef __ANDROID__
++  InstallPlayOnline(argc, argv);
++#endif
+ 
+   auto created = moderngekko::Runtime::Create(std::move(config));
+   if (!created) {
+@@ -1015,7 +1147,12 @@ int main(int argc, char **argv) {
+ #endif
+   try {
+     PinProcessToLargestCache(argc, argv);
+-    return RunMain(argc, argv);
++    const int result = RunMain(argc, argv);
++#ifndef __ANDROID__
++    if (g_run_again)
++      return RunAgain(std::move(*g_run_again));
++#endif
++    return result;
+   } catch (const std::exception &error) {
+     std::cerr << "fatal error: " << error.what() << '\n';
+     moderngekko::frontend::crash_report::ReportFatalError(error.what());
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index 61b7930..6a38af3 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -247,6 +247,7 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+                                  ? "Joining with code " + options.address
+                                  : "Joining " + options.address;
+   std::string browse_problem;
++  std::array<char, 128> typed_game{};
+   std::size_t browse_page = 0;
+   bool addresses_opened = false; // the host's fold, opened once there's no code to give
+   auto last_list = std::chrono::steady_clock::now() - std::chrono::hours(1);
+@@ -337,6 +338,29 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+           browse_page++;
+         ImGui::EndDisabled();
+       }
++      // A friend's game: by its code, or its address.
++      ImGui::Spacing();
++      ImGui::TextUnformatted("Or join with a code or an address");
++      ImGui::SetNextItemWidth(280 * scale);
++      bool join_typed = ImGui::InputText("##typed", typed_game.data(), typed_game.size(),
++                                         ImGuiInputTextFlags_EnterReturnsTrue |
++                                             ImGuiInputTextFlags_CharsNoBlank);
++      ImGui::SameLine();
++      join_typed |= ImGui::Button("Join##typed", ImVec2(110 * scale, 0));
++      if (join_typed && typed_game[0]) {
++        const std::string typed = typed_game.data();
++        const bool code = mgnet::looks_like_code(typed);
++        std::string problem;
++        if (code ? mgnet::join_by_code(typed, problem)
++                 : mgnet::join(typed, options.port, problem)) {
++          browsing = false;
++          browse_problem.clear();
++          joining_text = code ? "Joining with code " + typed : "Joining " + typed;
++          std::cerr << "netplay: joining " << (code ? "by code" : "an address") << '\n';
++        } else {
++          browse_problem = problem;
++        }
++      }
+       if (!browse_problem.empty())
+         ImGui::TextColored(red, "%s", browse_problem.c_str());
+       if (!picked.empty()) {
+@@ -582,7 +606,7 @@ std::string FirstGamepadDevice() {
+ 
+ 
+ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+-                    NetplayOptions options) {
++                    NetplayOptions options, bool *played) {
+   (void)frontend_config;
+   if (options.controllers.empty())
+     return static_cast<int>(NetplayExitCode::InvalidConfiguration);
+@@ -639,11 +663,15 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+   }
+   std::cerr << "netplay: opening lobby\n";
+   std::string error;
++  if (played)
++    *played = false;
+   if (!RunLobbyWindow(runtime_config, options, &error)) {
+     mgnet::cancel();
+     return finish(error.empty() ? 0 : static_cast<int>(NetplayExitCode::Failed));
+   }
+   mgnet::begin();
++  if (played)
++    *played = true;
+ 
+   // The game: by the host's settings, from the host's save.
+   const mgnet::SharedSettings &shared = mgnet::session_settings_in_use();
+diff --git a/tools/netplay_session.hpp b/tools/netplay_session.hpp
+index 6b068c3..18545a1 100644
+--- a/tools/netplay_session.hpp
++++ b/tools/netplay_session.hpp
+@@ -43,8 +43,9 @@ struct NetplayOptions {
+ // empty if there is none.
+ std::string FirstGamepadDevice();
+ 
++// `played`: whether a game began (false: the lobby was left, or failed).
+ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+-                    NetplayOptions options);
++                    NetplayOptions options, bool *played = nullptr);
+ 
+ // What went wrong, for the player, when RunNetplayLobby returned exit_code
+ // (not 0).
