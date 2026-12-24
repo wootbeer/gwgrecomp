@@ -36,6 +36,10 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--crt`, `--no-crt` | `crt` | `true`, `false` |
 | `--curve`, `--no-curve` | `curve` | `true`, `false` (default) |
 | `--lcd`, `--no-lcd` | `lcd` | `true`, `false` (default) |
+| `--fps-overlay`, `--no-fps-overlay` | `fps_overlay` | `true`, `false` (default): frames per second in the picture's corner |
+| `--background <what>` | `background` | while another window is in front: `play` (default), `mute`, `pause` |
+| `--stick-dead-zone <n>` | `stick_dead_zone` | `0` (default) to `50` percent |
+| `--swap-sticks`, `--no-swap-sticks` | `swap_sticks` | `true`, `false` (default): move with the right stick, fire with the left |
 | `--framegen <n>` | `framegen` | `off` (default), `2x`, `3x`, `4x`: Lossless Scaling frame generation |
 | `--framegen-mode <mode>` | `framegen_mode` | `quality` (default), `performance` |
 | `--lossless-dll <file>` | `lossless_dll` | your copy of Lossless Scaling's `Lossless.dll` |

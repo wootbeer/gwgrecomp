@@ -892,3 +892,12 @@ codes (2026-12-24, ModernGekko/0071):
   known what they mean); Plenty of Geoms holds slot +0x44 at 999,999. Both seen on the
   galaxy map with a new profile.
 - InstallDefaults adds codes the player's list lacks.
+
+FPS counter, sticks, switching away (2026-12-24, ModernGekko/0072, dolphin/0042):
+- button_map.cpp: Dolphin's own "Dead Zone" setting on both sticks, Swap sticks
+  over the player's mapping, LostGamepad() (missing at two looks in a row).
+- ingame_menu.cpp Poll: opens the menu when a gamepad goes away, and by
+  `background` when the window loses focus.
+- Checked with SDL's virtual gamepad, attached from gdb to the running game: a 27%
+  push reads -0.21 in the game's controller data, 0 with a 30% dead zone; a full
+  push reads -1 with both. Not tried with a real gamepad.

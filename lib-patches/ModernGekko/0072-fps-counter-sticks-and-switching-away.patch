@@ -1,0 +1,597 @@
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+index 4cba294..d23a168 100644
+--- a/include/moderngekko/menu.hpp
++++ b/include/moderngekko/menu.hpp
+@@ -66,7 +66,10 @@ void SetNetplayPage(NetplayPage page);
+ // Wii's 4:3 or 16:9, 3D on or off) and, online, the screen shape (the host's).
+ void ApplyPicture(const GraphicsSettings& graphics);
+ void ApplyVolumes(int volume, int music, int effects);
++void SetSilent(bool silent);  // no sound until it is false again
+ void ApplyVibration(int percent);  // 0: off
++void ApplySticks(int dead_zone, bool swap);  // RuntimeConfig's
++void ApplyBackground(const std::string& background);
+ void UseOwnMusic(bool use);  // the songs in <user>/Music
+ void ShowFpsInTitle(bool show);
+ void SetFullscreen(bool fullscreen);
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index 8ea0c8e..ab05659 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -68,6 +68,7 @@ struct GraphicsSettings
+   bool crt = false;  // a CRT's darker midtones
+   bool curve = false;  // a curved tube: bent edges, darker corners
+   bool lcd = false;    // the grid between a handheld screen's dots
++  bool show_fps = false;  // over the game, at the top right
+   // Lossless Scaling frame generation (Vulkan): pictures per game frame,
+   // 1 off or 2 to 4; its performance mode; the player's Lossless.dll (empty:
+   // looked for beside the program and in Steam's default library).
+@@ -160,6 +161,13 @@ struct RuntimeConfig
+   std::string leaderboard_name;
+   // How strongly the gamepad vibrates, 0 (off) to 100.
+   int vibration = 100;
++  // The sticks: how much of their middle does nothing, 0 to 50 percent, and
++  // left and right traded.
++  int stick_dead_zone = 0;
++  bool swap_sticks = false;
++  // While another window is in front: "play", "mute" or "pause" (the in-game
++  // menu opens; online the game goes on).
++  std::string background = "play";
+   // Which of the player's save files: 1 is <user>/Wii, N is <user>/Wii-N, each
+   // with save states of its own (StateSaves, StateSaves-N).
+   int save_file = 1;
+diff --git a/src/runtime/button_map.cpp b/src/runtime/button_map.cpp
+index 6bf8673..9ab55b2 100644
+--- a/src/runtime/button_map.cpp
++++ b/src/runtime/button_map.cpp
+@@ -147,6 +147,9 @@ struct Player
+ };
+ 
+ int g_vibration = 100;
++int g_dead_zone = 0;
++bool g_swap = false;
++std::array<int, 4> g_pad_seen{};  // its gamepad: 2 connected, 1 missing at the last look, 0 gone
+ std::mutex g_mutex;
+ std::string g_file;
+ std::array<std::map<std::string, Own>, 2> g_own;  // twin stick, mouse
+@@ -257,6 +260,29 @@ Pair Now(int port, const Action& action)
+   return pair;
+ }
+ 
++// The same place on the other stick, when they are traded.
++std::string OtherStick(const std::string& input)
++{
++  if (!g_swap)
++    return input;
++  for (const auto& [from, to] : {std::pair{"Left ", "Right "}, std::pair{"Right ", "Left "}})
++    if (input.starts_with(std::string(from) + "X") || input.starts_with(std::string(from) + "Y"))
++      return to + input.substr(std::string_view(from).size());
++  if (input == "Thumb L")
++    return "Thumb R";
++  if (input == "Thumb R")
++    return "Thumb L";
++  return input;
++}
++
++// What is pressed for it on the gamepad in hand.
++Pair InHand(Pair pair)
++{
++  for (std::string& input : pair.pad)
++    input = OtherStick(input);
++  return pair;
++}
++
+ // The player's choices into Dolphin's controls.
+ void Put(int port)
+ {
+@@ -271,7 +297,7 @@ void Put(int port)
+   {
+     if (!player.profile.contains(action.id))
+       continue;
+-    const std::string text = Join(player, device, Now(port, action));
++    const std::string text = Join(player, device, InHand(Now(port, action)));
+     for (const Place& place : action.places)
+     {
+       ControllerEmu::Control* const control = Find(port, place);
+@@ -437,7 +463,7 @@ std::string Value(std::size_t index)
+   const Action& action = actions[index];
+   if (g_listening && g_action == action.id)
+     return "press a button or key...";
+-  const Pair pair = Now(g_port, action);
++  const Pair pair = InHand(Now(g_port, action));
+   std::string text;
+   const auto add = [&](const Inputs& inputs, bool key) {
+     std::string part;
+@@ -495,6 +521,29 @@ void ApplyVibration()
+       rumble->controls.front()->control_ref->range = g_vibration / 100.0;
+   }
+ }
++
++void ApplyDeadZone()
++{
++  if (Wiimote::GetConfig()->ControllersNeedToBeCreated())
++    return;  // Apply does it, once they're there
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++  for (int i = 0; i < 4; ++i)
++  {
++    for (ControllerEmu::ControlGroup* const group :
++         {Wiimote::GetClassicGroup(i, ClassicGroup::LeftStick),
++          Wiimote::GetClassicGroup(i, ClassicGroup::RightStick),
++          Wiimote::GetNunchukGroup(i, NunchukGroup::Stick)})
++    {
++      if (!group)
++        continue;
++      for (const auto& setting : group->numeric_settings)
++        if (std::string_view(setting->GetININame()) == "Dead Zone" &&
++            setting->GetType() == ControllerEmu::SettingType::Double)
++          static_cast<ControllerEmu::NumericSetting<double>*>(setting.get())
++              ->SetValue(g_dead_zone);
++    }
++  }
++}
+ }  // namespace
+ 
+ void SetVibration(int percent)
+@@ -504,10 +553,44 @@ void SetVibration(int percent)
+   ApplyVibration();
+ }
+ 
++void SetSticks(int dead_zone, bool swap)
++{
++  std::lock_guard lock(g_mutex);
++  g_dead_zone = std::clamp(dead_zone, 0, 50);
++  ApplyDeadZone();
++  if (std::exchange(g_swap, swap) != swap && !Wiimote::GetConfig()->ControllersNeedToBeCreated())
++    PutAll();
++}
++
++std::string LostGamepad()
++{
++  std::lock_guard lock(g_mutex);
++  std::string lost;
++  for (int i = 0; i < 4; ++i)
++  {
++    const std::string& device = g_players[i].pad_device;
++    bool there = false;
++    if (!device.empty())
++    {
++      DeviceQualifier qualifier;
++      qualifier.FromString(device);
++      there = g_controller_interface.HasConnectedDevice(qualifier);
++    }
++    // Missing twice: the list of devices is empty for a moment when it is made
++    // again.
++    if (there)
++      g_pad_seen[i] = 2;
++    else if (g_pad_seen[i] > 0 && --g_pad_seen[i] == 0 && !device.empty())
++      lost = device.substr(device.rfind('/') + 1);  // "SDL/0/Name"
++  }
++  return lost;
++}
++
+ void Apply(bool online, int port)
+ {
+   std::lock_guard lock(g_mutex);
+   ApplyVibration();
++  ApplyDeadZone();
+   g_online = online;
+   g_port = std::clamp(port, 0, 3);
+   g_listening = false;
+@@ -603,7 +686,9 @@ void Update(bool menu_held)
+     return;
+   DeviceQualifier device;
+   device.FromDevice(results.front().device.get());
+-  Set(g_action, IsKeyboard(device.ToString()), results.front().input->GetName());
++  const bool key = IsKeyboard(device.ToString());
++  const std::string input = results.front().input->GetName();
++  Set(g_action, key, key ? input : OtherStick(input));
+ }
+ }  // namespace moderngekko::runtime::button_map
+ 
+diff --git a/src/runtime/button_map.hpp b/src/runtime/button_map.hpp
+index f62f202..4fa2d06 100644
+--- a/src/runtime/button_map.hpp
++++ b/src/runtime/button_map.hpp
+@@ -17,6 +17,12 @@ void SetUserDirectory(const std::filesystem::path& user_directory);
+ void Apply(bool online, int port);
+ // How strongly the gamepad vibrates, 0 (off) to 100. Any time.
+ void SetVibration(int percent);
++// The gamepads' sticks: the middle that does nothing, 0 to 50 percent, and
++// left and right traded (the keyboard stays). Any time.
++void SetSticks(int dead_zone, bool swap);
++// A gamepad of a player here that was connected and isn't any more: its name,
++// once ("" for none). Call it now and then.
++std::string LostGamepad();
+ // Waiting for the player to press something.
+ bool Listening();
+ // Sixty times a second while Listening(), once the devices are read.
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index ebaa0de..3427d9d 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -111,6 +111,10 @@ bool s_runtime_active = false;
+ Platform *s_platform = nullptr;
+ std::string s_window_title;
+ bool s_show_fps_in_title = true;
++// Volume, music and effects as set, for after a silence (SetSilent).
++std::mutex s_volumes_mutex;
++std::array<int, 3> s_volumes{100, 100, 100};
++bool s_silent = false;
+ bool s_external_ui_common = false;
+ std::unique_ptr<BootSessionData> s_boot_session_data;
+ u64 s_previous_net_wait_ns = 0;
+@@ -930,6 +934,7 @@ void SetPicture(const GraphicsSettings& g)
+   Config::SetBase(Config::GFX_STEREO_CONVERGENCE_PERCENTAGE,
+                   static_cast<float>(g.stereo_convergence));
+   Config::SetBase(Config::GFX_STEREO_SWAP_EYES, g.stereo_swap);
++  runtime::ingame_menu::ShowFps(g.show_fps);
+ }
+ 
+ void SetScreenShape(const GraphicsSettings& g)
+@@ -1454,6 +1459,8 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   const WindowSystemInfo wsi = impl->platform->GetWindowSystemInfo();
+   runtime::button_map::SetUserDirectory(impl->config.user_directory);
+   runtime::button_map::SetVibration(impl->config.vibration);
++  runtime::button_map::SetSticks(impl->config.stick_dead_zone, impl->config.swap_sticks);
++  menu::ApplyBackground(impl->config.background);
+   UICommon::InitControllers(wsi);
+   if (moderngekko::lockstep::Active() && moderngekko::lockstep::LocalPort() != 0)
+   {
+@@ -1612,6 +1619,12 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+     Config::SetBase(Config::MAIN_AUDIO_VOLUME, 0);
+   else
+     Config::SetBase(Config::MAIN_AUDIO_VOLUME, std::clamp(impl->config.audio.volume, 0, 100));
++  {
++    std::lock_guard volumes_lock(s_volumes_mutex);
++    s_volumes = {impl->config.audio.mute ? 0 : impl->config.audio.volume,
++                 impl->config.audio.music_volume, impl->config.audio.effects_volume};
++    s_silent = false;
++  }
+   Config::SetBase(Config::MAIN_INPUT_BACKGROUND_INPUT,
+                   impl->config.input.background_input);
+ 
+@@ -2150,8 +2163,26 @@ void ApplyVibration(int percent)
+   runtime::button_map::SetVibration(percent);
+ }
+ 
+-void ApplyVolumes(int volume, int music, int effects)
++void ApplySticks(int dead_zone, bool swap)
++{
++  runtime::button_map::SetSticks(dead_zone, swap);
++}
++
++void ApplyBackground(const std::string& background)
++{
++  using runtime::ingame_menu::Background;
++  runtime::ingame_menu::SetBackground(background == "pause" ? Background::Pause :
++                                      background == "mute"  ? Background::Mute :
++                                                              Background::Play);
++}
++
++namespace
+ {
++// Expects s_volumes_mutex held.
++void PutVolumes()
++{
++  const auto [set, music, effects] = s_volumes;
++  const int volume = s_silent ? 0 : set;
+ #if MODERNGEKKO_NATIVE_AUDIO
+   native_audio::SetVolumes(volume, music, effects);
+ #else
+@@ -2160,6 +2191,21 @@ void ApplyVolumes(int volume, int music, int effects)
+ #endif
+   Config::SetBase(Config::MAIN_AUDIO_VOLUME, std::clamp(volume, 0, 100));
+ }
++}  // namespace
++
++void ApplyVolumes(int volume, int music, int effects)
++{
++  std::lock_guard lock(s_volumes_mutex);
++  s_volumes = {volume, music, effects};
++  PutVolumes();
++}
++
++void SetSilent(bool silent)
++{
++  std::lock_guard lock(s_volumes_mutex);
++  if (std::exchange(s_silent, silent) != silent)
++    PutVolumes();
++}
+ 
+ void ShowFpsInTitle(bool show)
+ {
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index 9939df9..e3acb49 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -15,6 +15,8 @@
+ #include "moderngekko/lockstep.hpp"
+ #include "moderngekko/menu.hpp"
+ 
++#include "Core/Host.h"
++
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
+@@ -42,6 +44,7 @@
+ #include "InputCommon/ControllerEmu/ControllerEmu.h"
+ #include "InputCommon/ControllerInterface/ControllerInterface.h"
+ #include "InputCommon/ControllerInterface/Touch/InputOverrider.h"
++#include "VideoCommon/PerformanceMetrics.h"
+ #include "VideoCommon/AsyncRequests.h"
+ #include "VideoCommon/OnScreenDisplay.h"
+ #include "VideoCommon/Present.h"
+@@ -165,6 +168,8 @@ std::atomic<bool> g_hint_due{false}, g_hint{false}, g_hint_off{false};
+ std::atomic<bool> g_hold{false};
+ std::atomic<bool> g_holding{false};
+ std::jthread g_thread;
++std::atomic<Background> g_background{Background::Play};
++std::atomic<bool> g_show_fps{false};
+ 
+ // Everything below that takes State expects g_mutex held.
+ 
+@@ -563,6 +568,8 @@ void HandlePoint(State& s, const std::vector<Item>& items)
+ 
+ void Poll(std::stop_token stop)
+ {
++  bool in_front = true;
++  int until_look = 0;  // for a gamepad that went away
+   Buttons last{};
+   bool first = true;
+   Repeat up, down, left, right;
+@@ -581,6 +588,27 @@ void Poll(std::stop_token stop)
+       std::lock_guard lock(g_mutex);
+       port = g_state.port;
+     }
++    const bool running = Core::GetState(system) == Core::State::Running;
++    const bool was_in_front = std::exchange(in_front, Host_RendererHasFocus());
++    const Background background = g_background.load();
++    moderngekko::menu::SetSilent(!in_front && background == Background::Mute);
++    if (running && was_in_front && !in_front && background == Background::Pause)
++    {
++      std::lock_guard lock(g_mutex);
++      if (!g_state.online)
++        Open(g_state);
++    }
++    if (running && --until_look <= 0)
++    {
++      until_look = 30;
++      if (const std::string lost = button_map::LostGamepad(); !lost.empty())
++      {
++        ShowNotice(lost + " disconnected");
++        std::lock_guard lock(g_mutex);
++        if (!g_state.online)
++          Open(g_state);
++      }
++    }
+     const Buttons now_held = Read(port);
+     if (button_map::Listening())
+     {
+@@ -839,10 +867,29 @@ void DrawNotice()
+   list->AddText(ImGui::GetFont(), size, at, IM_COL32(115, 255, 115, alpha(255)), text.c_str());
+ }
+ 
++void DrawFps()
++{
++  const ImVec2 display = ImGui::GetIO().DisplaySize;
++  const float size = std::max(ImGui::GetFontSize(), display.y * 0.026f);
++  const double fps = Core::System::GetInstance().GetPerfMetrics().GetFPS();
++  const std::string text = std::to_string(static_cast<int>(fps + 0.5)) + " FPS";
++  // The widest there is, so it doesn't jump about.
++  const ImVec2 area = ImGui::GetFont()->CalcTextSizeA(size, 10000.0f, 0.0f, "000 FPS");
++  const ImVec2 own = ImGui::GetFont()->CalcTextSizeA(size, 10000.0f, 0.0f, text.c_str());
++  const ImVec2 to(display.x - size * 0.4f, size * 0.4f + area.y + size * 0.3f);
++  const ImVec2 from(to.x - area.x - size * 0.8f, size * 0.4f);
++  ImDrawList* const list = ImGui::GetForegroundDrawList();
++  list->AddRectFilled(from, to, IM_COL32(5, 8, 20, 170), size * 0.3f);
++  list->AddText(ImGui::GetFont(), size, ImVec2(to.x - size * 0.4f - own.x, from.y + size * 0.15f),
++                IM_COL32(115, 255, 115, 255), text.c_str());
++}
++
+ void Draw()
+ {
+   if (!g_installed.load())
+     return;
++  if (g_show_fps.load())
++    DrawFps();
+   DrawNotice();
+   std::vector<Item> items;
+   int page;
+@@ -1035,6 +1082,16 @@ void Install(Context context)
+   g_thread = std::jthread(Poll);
+ }
+ 
++void SetBackground(Background background)
++{
++  g_background = background;
++}
++
++void ShowFps(bool show)
++{
++  g_show_fps = show;
++}
++
+ void ShowNotice(std::string text)
+ {
+   std::lock_guard lock(g_notice_mutex);
+diff --git a/src/runtime/ingame_menu.hpp b/src/runtime/ingame_menu.hpp
+index 92b5743..f502786 100644
+--- a/src/runtime/ingame_menu.hpp
++++ b/src/runtime/ingame_menu.hpp
+@@ -20,6 +20,12 @@ void FrameHold();
+ // A line over the game for a few seconds, at the bottom right (the song that
+ // starts). From any thread.
+ void ShowNotice(std::string text);
++// What happens while another window is in front (RuntimeConfig's background).
++// Any time.
++enum class Background { Play, Mute, Pause };
++void SetBackground(Background background);
++// The frames per second, at the top right. Any time.
++void ShowFps(bool show);
+ // Once emulation has stopped.
+ void Uninstall();
+ }  // namespace moderngekko::runtime::ingame_menu
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 04492d3..0c83bda 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -334,6 +334,23 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+         { error = key + (file ? " must be 1, 2 or 3" : " must be from 0 to 100"); return false; }
+       (file ? config.save_file : config.vibration) = number;
+     }
++    else if (key == "stick_dead_zone") {
++      int number = -1;
++      const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
++      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || number < 0 ||
++          number > 50)
++        { error = "stick_dead_zone must be from 0 to 50"; return false; }
++      config.stick_dead_zone = number;
++    }
++    else if (key == "swap_sticks") {
++      if (!ParseBoolean(value, &config.swap_sticks))
++        { error = "swap_sticks must be true or false"; return false; }
++    }
++    else if (key == "background") {
++      if (value != "play" && value != "mute" && value != "pause")
++        { error = "background must be play, mute or pause"; return false; }
++      config.background = value;
++    }
+     else if (key == "own_music") {
+       if (!ParseBoolean(value, &config.custom_music))
+         { error = "own_music must be true or false"; return false; }
+@@ -430,6 +447,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+     } else if (key == "curve") {
+       if (!ParseBoolean(value, &config.curve))
+         { error = "curve must be true or false"; return false; }
++    } else if (key == "fps_overlay") {
++      if (!ParseBoolean(value, &config.fps_overlay))
++        { error = "fps_overlay must be true or false"; return false; }
+     } else if (key == "lcd") {
+       if (!ParseBoolean(value, &config.lcd))
+         { error = "lcd must be true or false"; return false; }
+@@ -663,6 +683,7 @@ std::string PictureLines(const ConfigResult &config) {
+   flag("crt", config.crt, defaults.crt);
+   flag("curve", config.curve, defaults.curve);
+   flag("lcd", config.lcd, defaults.lcd);
++  flag("fps_overlay", config.fps_overlay, defaults.fps_overlay);
+   text("stereo", config.stereo, defaults.stereo);
+   if (config.stereo_depth != defaults.stereo_depth)
+     out << "stereo_depth=" << config.stereo_depth << '\n';
+@@ -744,6 +765,9 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << (config.skip_intro != "press" ? "skip_intro=" + config.skip_intro + "\n" : std::string())
+        << (config.save_file != 1 ? "save_file=" + std::to_string(config.save_file) + "\n" : std::string())
+        << (config.vibration != 100 ? "vibration=" + std::to_string(config.vibration) + "\n" : std::string())
++       << (config.stick_dead_zone != 0 ? "stick_dead_zone=" + std::to_string(config.stick_dead_zone) + "\n" : std::string())
++       << (config.swap_sticks ? "swap_sticks=true\n" : "")
++       << (config.background != "play" ? "background=" + config.background + "\n" : std::string())
+        << PictureLines(config)
+        << AudioLines(config)
+        << TouchLines(config)
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index 2b6e012..bc14871 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -50,6 +50,9 @@ struct ConfigResult {
+   std::string skip_intro = "press";
+   int save_file = 1;    // 1 to 3 (RuntimeConfig::save_file)
+   int vibration = 100;  // percent
++  int stick_dead_zone = 0;  // percent, up to 50
++  bool swap_sticks = false;
++  std::string background = "play";  // or "mute", "pause": another window in front
+   // Enabled hacks, by name, with a value for codes that take one:
+   // "Infinite Lives, Weapon Modifier=3".
+   std::string hacks;
+@@ -76,6 +79,7 @@ struct ConfigResult {
+   bool crt = false;
+   bool curve = false;
+   bool lcd = false;
++  bool fps_overlay = false;
+   // Lossless Scaling frame generation: "off", "2x", "3x", "4x"; its mode
+   // "quality" or "performance"; the player's Lossless.dll ("" looks for it).
+   // Stereoscopic 3D: "off", "sbs" (side by side, half width each: 3D TVs),
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index eb7142d..999044f 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -165,6 +165,8 @@ void Usage() {
+                "       [--texture-filter <game|smooth|sharp>] [--upscale-filter <filter>]\n"
+                "       [--vsync | --no-vsync] [--bloom <game|low|medium|high>] [--crt | --no-crt]\n"
+                "       [--curve | --no-curve] [--lcd | --no-lcd]\n"
++               "       [--fps-overlay | --no-fps-overlay] [--background <play|mute|pause>]\n"
++               "       [--stick-dead-zone <0-50>] [--swap-sticks | --no-swap-sticks]\n"
+                "       [--glow-size <small|medium|large>] [--sharpen <0-100>]\n"
+                "       [--scanlines | --no-scanlines]\n"
+                "       [--brightness|--contrast|--saturation|--gamma <number>]\n"
+@@ -327,6 +329,7 @@ void SetGraphics(const moderngekko::frontend::ConfigResult &config,
+   g.crt = config.crt;
+   g.curve = config.curve;
+   g.lcd = config.lcd;
++  g.show_fps = config.fps_overlay;
+   const std::string &stereo = config.stereo;
+   g.stereo_mode = stereo == "sbs" || stereo == "vr" ? 1
+                   : stereo == "tab"                 ? 2
+@@ -464,6 +467,14 @@ int RunMain(int argc, char **argv) {
+       overrides.emplace_back("volume", value("--volume"));
+     else if (arg == "--music-volume")
+       overrides.emplace_back("music_volume", value("--music-volume"));
++    else if (arg == "--stick-dead-zone")
++      overrides.emplace_back("stick_dead_zone", value("--stick-dead-zone"));
++    else if (arg == "--background")
++      overrides.emplace_back("background", value("--background"));
++    else if (arg == "--swap-sticks" || arg == "--no-swap-sticks")
++      overrides.emplace_back("swap_sticks", arg == "--swap-sticks" ? "true" : "false");
++    else if (arg == "--fps-overlay" || arg == "--no-fps-overlay")
++      overrides.emplace_back("fps_overlay", arg == "--fps-overlay" ? "true" : "false");
+     else if (arg == "--vibration")
+       overrides.emplace_back("vibration", value("--vibration"));
+     else if (arg == "--save-file")
+@@ -699,6 +710,9 @@ int RunMain(int argc, char **argv) {
+   config.audio.custom_music = frontend_config.custom_music;
+   config.intro_skip = frontend_config.skip_intro;
+   config.vibration = frontend_config.vibration;
++  config.stick_dead_zone = frontend_config.stick_dead_zone;
++  config.swap_sticks = frontend_config.swap_sticks;
++  config.background = frontend_config.background;
+   config.save_file = frontend_config.save_file;
+   config.others_save = netplay_role == moderngekko::frontend::NetplayRole::Join;
+   config.leaderboard_url = moderngekko::frontend::ActiveLeaderboardUrl(frontend_config);
+@@ -895,6 +909,8 @@ int RunMain(int argc, char **argv) {
+         moderngekko::menu::ApplyVolumes(now.volume, now.music_volume, now.effects_volume);
+         moderngekko::menu::UseOwnMusic(now.custom_music);
+         moderngekko::menu::ApplyVibration(now.vibration);
++        moderngekko::menu::ApplySticks(now.stick_dead_zone, now.swap_sticks);
++        moderngekko::menu::ApplyBackground(now.background);
+         moderngekko::menu::ShowFpsInTitle(now.show_fps_in_title);
+       });
+ 
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index d54eb21..9ead087 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -247,6 +247,7 @@ const std::vector<Setting> &PageSettings(Page page) {
+             {"sharp", "Sharp"},
+             {"area", "Area (best downscale)"}},
+            "How the picture is scaled to the screen."),
++      Toggle("Show FPS", &C::fps_overlay, "Frames per second, in the corner of the picture."),
+       Toggle("Show FPS in window title", &C::show_fps_in_title, "", kDesktop),
+   };
+   static const std::vector<Setting> picture = {
+@@ -309,6 +310,9 @@ const std::vector<Setting> &PageSettings(Page page) {
+             {"mouse", "Keyboard and mouse (aim with the mouse)"}},
+            "Applies to a new controller profile.", kDesktop)),
+       Slide("Vibration", &C::vibration, 0, 100, "%d%%", "The gamepad's. 0 is off."),
++      Slide("Stick dead zone", &C::stick_dead_zone, 0, 50, "%d%%",
++            "Raise it a little if the ship moves or fires by itself."),
++      Toggle("Swap sticks", &C::swap_sticks, "Move with the right stick, fire with the left."),
+       Pick("Touch controls", &C::touch,
+            {{"auto", "Auto (hidden while a gamepad is connected)"},
+             {"always", "Always"},
+@@ -324,6 +328,9 @@ const std::vector<Setting> &PageSettings(Page page) {
+       AtStart(PickNumber("Save file", &C::save_file, {{"1", "1"}, {"2", "2"}, {"3", "3"}},
+                          "Three separate saves, each with its own progress, scores and save "
+                          "states. The first is the one you had.")),
++      Pick("When you switch away", &C::background,
++           {{"play", "Keep playing"}, {"mute", "Mute"}, {"pause", "Pause"}},
++           "While another window is in front. An online game never pauses.", kDesktop),
+   };
+   static const std::vector<Setting> advanced = {
+       Toggle("Save the game's textures", &C::dump_textures,

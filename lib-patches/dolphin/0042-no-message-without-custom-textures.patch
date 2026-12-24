@@ -1,0 +1,13 @@
+diff --git a/Source/Core/VideoCommon/HiresTextures.cpp b/Source/Core/VideoCommon/HiresTextures.cpp
+index 349a9e3..bda2951 100644
+--- a/Source/Core/VideoCommon/HiresTextures.cpp
++++ b/Source/Core/VideoCommon/HiresTextures.cpp
+@@ -146,7 +146,7 @@ void HiresTexture::Update()
+     OSD::AddMessage(fmt::format("Loading '{}' custom textures", s_hires_texture_cache.size()),
+                     10000);
+   }
+-  else
++  else if (!s_hires_texture_id_to_arbmipmap.empty())
+   {
+     OSD::AddMessage(
+         fmt::format("Found '{}' custom textures", s_hires_texture_id_to_arbmipmap.size()), 10000);

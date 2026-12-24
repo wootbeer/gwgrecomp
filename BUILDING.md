@@ -144,6 +144,11 @@ trades places. They are kept in `user/Config/Buttons.ini`, apart from the
 profile above, so they stay when the gamepad or the profile changes. The
 gamepad ones apply to every local player.
 
+**Sticks.** Controls also has a dead zone (raise it a little if a worn stick
+moves the ship by itself) and Swap sticks, to move with the right one and fire
+with the left. If a player's gamepad disconnects, the game pauses at the in-game
+menu; online it goes on, with a notice.
+
 **More players on one PC.** The launcher's Controls page has a row per player
 under "Players on this PC": pick a gamepad for each, up to four, for the
 game's Multi Player modes. The keyboard is player 1's as well as their
