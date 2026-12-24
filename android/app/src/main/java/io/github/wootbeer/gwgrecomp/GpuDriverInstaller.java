@@ -128,7 +128,7 @@ public final class GpuDriverInstaller {
         return meta;
     }
 
-    private static String displayName(Context context, Uri uri) {
+    static String displayName(Context context, Uri uri) {
         try (Cursor c = context.getContentResolver().query(uri, new String[] { OpenableColumns.DISPLAY_NAME },
                 null, null, null)) {
             if (c != null && c.moveToFirst()) {

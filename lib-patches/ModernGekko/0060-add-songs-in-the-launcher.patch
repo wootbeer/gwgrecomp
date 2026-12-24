@@ -1,0 +1,303 @@
+diff --git a/tools/gpu_driver.cpp b/tools/gpu_driver.cpp
+index 9fc4a5c..5aacbe4 100644
+--- a/tools/gpu_driver.cpp
++++ b/tools/gpu_driver.cpp
+@@ -72,8 +72,18 @@ std::string Library(const fs::path &user_directory, const std::string &name) {
+ 
+ bool Install(const fs::path &user_directory, const std::string &uri, std::string *name,
+              std::string *error) {
++  if (!CopyPicked("gpuDriverInstall", Directory(user_directory), uri, name, error))
++    return false;
++  if (SafeName(*name))
++    return true;
++  *error = "the app gave it no usable name";
++  return false;
++}
++
++bool CopyPicked(const char *java_method, const fs::path &folder, const std::string &uri,
++                std::string *name, std::string *error) {
+ #ifdef __ANDROID__
+-  // GameActivity.gpuDriverInstall(driversDir, uri): "ok:<name>" or "error:<why>".
++  // GameActivity's static java_method(folder, uri): "ok:<name>" or "error:<why>".
+   JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+   jobject activity = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
+   if (!activity) {
+@@ -82,10 +92,10 @@ bool Install(const fs::path &user_directory, const std::string &uri, std::string
+   }
+   jclass cls = env->GetObjectClass(activity);
+   jmethodID method = env->GetStaticMethodID(
+-      cls, "gpuDriverInstall", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
++      cls, java_method, "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+   std::string answer;
+   if (method) {
+-    jstring dir = env->NewStringUTF(Directory(user_directory).string().c_str());
++    jstring dir = env->NewStringUTF(folder.string().c_str());
+     jstring file = env->NewStringUTF(uri.c_str());
+     auto result = static_cast<jstring>(env->CallStaticObjectMethod(cls, method, dir, file));
+     if (!env->ExceptionCheck() && result) {
+@@ -103,7 +113,7 @@ bool Install(const fs::path &user_directory, const std::string &uri, std::string
+     env->ExceptionClear();
+   env->DeleteLocalRef(cls);
+   env->DeleteLocalRef(activity);
+-  if (answer.rfind("ok:", 0) == 0 && SafeName(answer.substr(3))) {
++  if (answer.rfind("ok:", 0) == 0) {
+     *name = answer.substr(3);
+     return true;
+   }
+@@ -112,10 +122,11 @@ bool Install(const fs::path &user_directory, const std::string &uri, std::string
+                                            : answer;
+   return false;
+ #else
+-  (void)user_directory;
++  (void)java_method;
++  (void)folder;
+   (void)uri;
+   (void)name;
+-  *error = "custom GPU drivers are for Android";
++  *error = "this is for Android";
+   return false;
+ #endif
+ }
+diff --git a/tools/gpu_driver.hpp b/tools/gpu_driver.hpp
+index 38128b3..8a1cada 100644
+--- a/tools/gpu_driver.hpp
++++ b/tools/gpu_driver.hpp
+@@ -34,6 +34,10 @@ std::string Library(const std::filesystem::path &user_directory, const std::stri
+ // into a new driver folder. Its name in *name, or false and why in *error.
+ bool Install(const std::filesystem::path &user_directory, const std::string &uri,
+              std::string *name, std::string *error);
++// Has GameActivity's static java_method(folder, uri) take a picked file into
++// folder; its name there in *name, or false and why in *error.
++bool CopyPicked(const char *java_method, const std::filesystem::path &folder,
++                const std::string &uri, std::string *name, std::string *error);
+ bool Remove(const std::filesystem::path &user_directory, const std::string &name);
+ 
+ // The crash guard: made before the GPU starts with a custom driver, removed
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index c377ced..f4d4e0a 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -45,7 +45,7 @@ struct Choice {
+ // how it is chosen, its label and a line of help.
+ struct Setting {
+   enum class Kind {
+-    Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend, GpuDriver, Look
++    Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend, GpuDriver, Look, Songs
+   };
+   Kind kind;
+   const char *label;
+@@ -241,6 +241,8 @@ const std::vector<Setting> &PageSettings(Page page) {
+       Toggle("Your own music", &C::custom_music,
+              "Songs from the Music folder in your user folder play in place of the game's. "
+              "Its README.txt says how to name them."),
++      {Setting::Kind::Songs, "Songs",
++       "MP3, OGG, FLAC or WAV files, copied into the Music folder. They play in a random order."},
+       AtStart(Pick("Speakers", &C::sound,
+            {{"stereo", "Stereo"},
+             {"surround", "Surround (5.1)"},
+@@ -470,7 +472,8 @@ bool DrawControl(const Setting &setting, ConfigResult &config) {
+     return true;
+   }
+   case Setting::Kind::GpuDriver:
+-    return false; // DrawGpuDriver, which needs the page's state
++  case Setting::Kind::Songs:
++    return false; // DrawGpuDriver, DrawSongs, which need the page's state
+   }
+   return false;
+ }
+@@ -552,6 +555,160 @@ bool DrawGpuDriver(SettingsState &state, ConfigResult &config, const fs::path &u
+ }
+ #endif
+ 
++// The songs row (src/runtime/custom_music.cpp plays them): what is in the
++// Music folder, and adding more. The file picker answers on a thread of its
++// own; the next frame copies.
++std::mutex g_songs_mutex;
++std::vector<std::string> g_picked_songs;
++bool g_songs_for_menus = false;
++
++void SDLCALL OnSongsPicked(void *for_menus, const char *const *files, int) {
++  std::lock_guard lock(g_songs_mutex);
++  g_picked_songs.clear();
++  g_songs_for_menus = for_menus != nullptr;
++  for (; files && *files; ++files)
++    g_picked_songs.emplace_back(*files);
++}
++
++bool IsSongFile(const fs::path &path) {
++  const std::string extension = Lower(PathText(path.extension()));
++  return extension == ".mp3" || extension == ".ogg" || extension == ".flac" ||
++         extension == ".wav";
++}
++
++// Copies a picked file into folder: its name in *name, or false and why.
++bool AddSong(const fs::path &folder, const std::string &file, std::string *name,
++             std::string *error) {
++  std::error_code ec;
++  fs::create_directories(folder, ec);
++#ifdef __ANDROID__
++  // A content:// address, which only the app's Java side can read.
++  return gpu_driver::CopyPicked("songInstall", folder, file, name, error);
++#else
++  const fs::path source(std::u8string(file.begin(), file.end()));
++  *name = PathText(source.filename());
++  if (!IsSongFile(source)) {
++    *error = "not an MP3, OGG, FLAC or WAV file";
++    return false;
++  }
++  if (fs::equivalent(source, folder / source.filename(), ec))
++    return true; // already there
++  if (!fs::copy_file(source, folder / source.filename(), fs::copy_options::overwrite_existing,
++                     ec)) {
++    *error = ec.message();
++    return false;
++  }
++  return true;
++#endif
++}
++
++// The next button goes on this line if there is room for it.
++void SameLineIfFits(const char *button) {
++  const ImGuiStyle &style = ImGui::GetStyle();
++  const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
++  const float width = ImGui::CalcTextSize(button).x + style.FramePadding.x * 2;
++  if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right)
++    ImGui::SameLine();
++}
++
++void DrawSongs(SettingsState &state, const fs::path &user_directory) {
++  const fs::path music = user_directory / "Music";
++  std::vector<std::string> picked;
++  bool menus = false;
++  {
++    std::lock_guard lock(g_songs_mutex);
++    picked.swap(g_picked_songs);
++    menus = g_songs_for_menus;
++  }
++  if (!picked.empty()) {
++    int added = 0;
++    state.songs_message.clear();
++    for (const std::string &file : picked) {
++      std::string name, error;
++      if (AddSong(music / (menus ? "Menus" : "Levels"), file, &name, &error))
++        ++added;
++      else
++        state.songs_message += "Couldn't add " + (name.empty() ? "a file" : name) + ": " +
++                               error + "\n";
++    }
++    if (added)
++      state.songs_message += "Added " + std::to_string(added) +
++                             (added == 1 ? " song for the " : " songs for the ") +
++                             (menus ? "menus." : "levels.");
++    state.songs_read = false;
++  }
++  // Every few seconds too: files are put in the folder by hand as well.
++  if (!state.songs_read || ImGui::GetTime() - state.songs_read_at > 3) {
++    state.songs_read = true;
++    state.songs_read_at = ImGui::GetTime();
++    state.songs.clear();
++    std::error_code ec;
++    for (fs::recursive_directory_iterator it(music, ec), end; !ec && it != end; it.increment(ec))
++      if (IsSongFile(it->path()))
++        state.songs.push_back(it->path());
++    std::ranges::sort(state.songs);
++  }
++
++  if (state.songs.empty()) {
++    ImGui::AlignTextToFramePadding();
++    ImGui::TextUnformatted("None yet: the game's own music plays");
++  } else {
++    const std::string count = std::to_string(state.songs.size()) +
++                              (state.songs.size() == 1 ? " song" : " songs");
++    const float line = ImGui::GetFrameHeightWithSpacing();
++    ImGui::TextUnformatted(count.c_str());
++    ImGui::BeginChild("songs", ImVec2(0, line * std::min<float>(5, state.songs.size()) + line / 2),
++                      ImGuiChildFlags_Borders);
++    for (std::size_t i = 0; i < state.songs.size(); ++i) {
++      ImGui::PushID(static_cast<int>(i));
++#ifdef __ANDROID__
++      // Copies only this app can reach: here is the only place to delete them.
++      // (On a PC they may be the player's only ones: that is the folder's job.)
++      const bool remove = ImGui::Button("Remove");
++      ImGui::SameLine();
++#endif
++      ImGui::AlignTextToFramePadding();
++      ImGui::TextUnformatted(PathText(state.songs[i].lexically_relative(music)).c_str());
++      ImGui::PopID();
++#ifdef __ANDROID__
++      if (remove) {
++        std::error_code ec;
++        fs::remove(state.songs[i], ec);
++        state.songs_message.clear();
++        state.songs_read = false;
++      }
++#endif
++    }
++    ImGui::EndChild();
++  }
++  static constexpr SDL_DialogFileFilter kSongs[] = {{"Songs", "mp3;ogg;flac;wav"}};
++#ifdef __ANDROID__
++  constexpr int filters = 0; // some phones know no type for some of these
++#else
++  constexpr int filters = 1;
++#endif
++  if (ImGui::Button("Add for levels..."))
++    SDL_ShowOpenFileDialog(OnSongsPicked, nullptr, nullptr, filters ? kSongs : nullptr, filters,
++                           nullptr, true);
++  SameLineIfFits("Add for menus...");
++  if (ImGui::Button("Add for menus..."))
++    SDL_ShowOpenFileDialog(OnSongsPicked, &g_songs_for_menus, nullptr, filters ? kSongs : nullptr,
++                           filters, nullptr, true);
++#ifndef __ANDROID__
++  SameLineIfFits("Open the folder");
++  if (ImGui::Button("Open the folder")) {
++    std::error_code ec;
++    fs::create_directories(music / "Levels", ec);
++    fs::create_directories(music / "Menus", ec);
++    if (!SDL_OpenURL(PathText(fs::absolute(music, ec)).c_str()))
++      state.songs_message = "It is " + PathText(fs::absolute(music, ec));
++    state.songs_read = false;
++  }
++#endif
++  if (!state.songs_message.empty())
++    ImGui::TextWrapped("%s", state.songs_message.c_str());
++}
++
+ } // namespace
+ 
+ bool BeginRows(const char *id) {
+@@ -763,6 +920,8 @@ void DrawSettings(SettingsState &state, ConfigResult &config, const fs::path &us
+     if (setting.kind == Setting::Kind::GpuDriver && DrawGpuDriver(state, config, user_directory))
+       Save(state, user_directory, config);
+ #endif
++    if (setting.kind == Setting::Kind::Songs)
++      DrawSongs(state, user_directory);
+     if (DrawControl(setting, config))
+       Save(state, user_directory, config);
+     RowHelp(setting.help);
+@@ -1416,7 +1575,7 @@ void InstallGameMenu(const ConfigResult &config, const std::filesystem::path &us
+       using C = ConfigResult;
+       // Typed ones, and Android's own dialogs (drivers, touch controls).
+       if (!Offered(setting) || setting.kind == Setting::Kind::Path ||
+-          setting.kind == Setting::Kind::GpuDriver || (setting.on & kDesktop) == 0)
++          setting.kind == Setting::Kind::GpuDriver || setting.kind == Setting::Kind::Songs || (setting.on & kDesktop) == 0)
+         continue;
+       // The host's choice online.
+       if (online && (setting.text == &C::aspect || setting.text == &C::skip_intro))
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+index 4fa1cd1..6390df2 100644
+--- a/tools/settings_ui.hpp
++++ b/tools/settings_ui.hpp
+@@ -42,6 +42,12 @@ struct SettingsState {
+   std::string gpu_driver_message;
+   std::string gpu_driver_notice;
+   bool gpu_driver_notice_read = false;
++  // The Sound page's songs row: the files in the Music folder (read again
++  // after a change), and what the last add did.
++  bool songs_read = false;
++  double songs_read_at = 0;
++  std::vector<std::filesystem::path> songs;
++  std::string songs_message;
+   // Netplay page: the text fields, filled from config once.
+   bool netplay_loaded = false;
+   std::array<char, 31> netplay_nickname{};

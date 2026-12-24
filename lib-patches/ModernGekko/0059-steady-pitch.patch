@@ -1,0 +1,33 @@
+diff --git a/src/runtime/native_audio.cpp b/src/runtime/native_audio.cpp
+index 2168d32..6bb6ebf 100644
+--- a/src/runtime/native_audio.cpp
++++ b/src/runtime/native_audio.cpp
+@@ -46,6 +46,7 @@ struct State
+   std::vector<float> song;      // its music
+   std::vector<float> decoded;   // a decoded block, 5.1
+   float ratio = 1;
++  double average_ms = kTargetMs;  // the queue, smoothed
+ 
+   // Shared by the game's thread and the device's.
+   std::mutex lock;
+@@ -167,11 +168,16 @@ void Queue(State& s, const float* samples, size_t count)
+                  "slower than full speed) and %u frames were dropped (it ran faster)\n",
+                  dry, dropped);
+   }
+-  const float target = 1.0f + std::clamp(float((ms - kTargetMs) / 2000.0), -0.02f, 0.02f);
+-  const float next = s.ratio + (target - s.ratio) * 0.05f;
+-  if (std::fabs(next - s.ratio) > 0.0005f)
++  // The queue's length jumps about with every burst in and pull out. Its average over a second
++  // or two says whether the game and the device drift apart; following anything quicker bends
++  // the pitch, heard as a wobble on held notes.
++  const double seconds = static_cast<double>(count) / s.channels / s.rate;
++  s.average_ms += (ms - s.average_ms) * std::min(1.0, seconds / 1.5);
++  const float target =
++      1.0f + std::clamp(static_cast<float>((s.average_ms - kTargetMs) / 4000.0), -0.02f, 0.02f);
++  if (std::fabs(target - s.ratio) > 0.0002f)
+   {
+-    s.ratio = next;
++    s.ratio = target;
+     SDL_SetAudioStreamFrequencyRatio(s.stream, s.ratio);
+   }
+ }

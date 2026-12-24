@@ -322,7 +322,9 @@ driver update makes things look wrong.
 
 ### Your own music
 
-The game makes a `Music` folder in its user folder (see "Where settings and
+In the launcher, Sound, **Songs** adds files for the levels or the menus (on
+Android this is the only way in: the folder is the app's own). By hand: the game
+makes a `Music` folder in its user folder (see "Where settings and
 saves go") with a `README.txt`. Put `.mp3`, `.ogg`, `.flac` or `.wav` files in:
 
 - `Music/Levels`: play in the levels, in a random order.

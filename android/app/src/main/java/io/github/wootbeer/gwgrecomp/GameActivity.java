@@ -52,6 +52,24 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         }
     }
 
+    /**
+     * Called by the launcher with a song the player picked (Sound > Songs): copies it into
+     * folder. Answers "ok:NAME" or "error:WHY".
+     */
+    public static String songInstall(String folder, String uri) {
+        try {
+            if (mSingleton == null) {
+                return "error:the app is not ready";
+            }
+            return "ok:" + SongInstaller.install(mSingleton, new File(folder),
+                    android.net.Uri.parse(uri));
+        } catch (Exception e) {
+            android.util.Log.w("gwgrecomp", "song not added", e);
+            String why = e.getMessage();
+            return "error:" + (why != null ? why : e.toString());
+        }
+    }
+
     /** SDL is linked into libmain.so, so that is the only library to load. */
     @Override
     protected String[] getLibraries() {
