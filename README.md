@@ -13,7 +13,7 @@ Status: early work. Plays on Windows and Linux (built from source); the Android 
 ## Planned features
 - Windows, Linux and Steam Deck (one-script setup, adds itself to Steam); Android in progress (builds, first device test to come)
 - Bloom/glow and anti-aliasing matching the console, plus higher resolutions and widescreen
-- Picture options: MSAA/SSAA, FXAA, anisotropic and forced texture filtering, upscaling filters, VSync, a smooth neon glow, sharpening, scanlines, color correction and a CRT look, with one-press looks (done)
+- Picture options: MSAA/SSAA, FXAA, anisotropic and forced texture filtering, upscaling filters, VSync, a smooth neon glow, sharpening, scanlines, a curved screen, an LCD grid, color correction and a CRT look, with one-press looks (done)
 - Lossless Scaling frame generation (2x to 4x, 120 to 240 fps) with your own copy of Lossless Scaling (PC, Vulkan) (done)
 - Stereoscopic 3D with depth by layer (stars behind, playfield on the screen, HUD in front): side by side for 3D TVs, full side by side for VR headsets and viewers, top and bottom, red/cyan, passive
 - Native sound output (SDL3, float) with separate music and effects volume, and 5.1 from the game's surround mix (done)
@@ -21,7 +21,7 @@ Status: early work. Plays on Windows and Linux (built from source); the Android 
 - Gamepad twin-stick, keyboard and mouse, Wii Remote pointer, touch controls on Android
 - In-game menu (the controller's Guide button, F10 or Android's Back; gamepad, keyboard, mouse or touch) with the launcher's settings: display, picture, 3D, sound, hacks and more, changed while the game runs where they can be; Play online to host or find a game, and online a Netplay page with the players, their ping, the input delay and the chat
 - Netplay for up to 4 players: lockstep input exchange at the game's controller update, join by address or code, UPnP, the host's save shared, join codes and a public game browser (no IP addresses on screen), a version check so everyone runs the same build, chat and a player list in the lobby and in game (T / F2), kick and mute, leave and drop handling, hardened against forged packets and bad names, chat or saves ([tools/matchmaker/](tools/matchmaker/README.md) for codes; deploy with `tools/deploy-cloudflare.ps1`)
-- Online leaderboards on a free Cloudflare Worker, opt-in, never with hacks on or after a save state ([leaderboard/](leaderboard/README.md); code done, server not deployed yet)
+- Online leaderboards on a free Cloudflare Worker, shown in the launcher, opt-in, never with hacks on or after a save state ([leaderboard/](leaderboard/README.md); code done, server not deployed yet)
 - Lambda unlocked without a DS (done)
 - True widescreen and ultrawide (more of the playfield, nothing stretched), and 4:3 (done)
 - Skip the safety and logo screens with a button press, or automatically (done)
@@ -31,7 +31,8 @@ Status: early work. Plays on Windows and Linux (built from source); the Android 
 - Add to Steam from the launcher, with our own artwork (done)
 - Portable by default: settings and saves next to the program (done)
 - Button and key remapping in the in-game menu (done)
-- Hacks page with Gecko codes to toggle (infinite lives, infinite bombs, weapon modifier, or your own) (done)
+- Hacks page with Gecko codes to toggle (infinite lives, infinite bombs, weapon modifier, all galaxies open, plenty of Geoms, or your own) (done)
+- Up to 4 players on one PC, each with a gamepad or one on the keyboard, set on the launcher's Controls page
 - A launcher in the game's neon-on-black look, with big text for a TV across the room that grows with the window, laid out for 4:3, 16:9, ultrawide and phones; an About page with the version, an update check and links (done)
 - Every setting on the command line too, see [COMMAND_LINE.md](COMMAND_LINE.md) (done)
 

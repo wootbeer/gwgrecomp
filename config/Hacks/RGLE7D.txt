@@ -23,3 +23,26 @@ E0000000 80008000
 3 = Wide wave
 4 = Laser (some enemies are immune)
 5 = No weapon
+
+All Galaxies Open [wootbeer]
+2827BFA4 00FFA900
+0027BFA4 000000A8
+E2000001 00000000
+0027BFA5 00000000
+2827C05C 00FFA900
+0027C05C 000000A8
+E2000001 00000000
+0027C05D 00000000
+2827C114 00FFA900
+0027C114 000000A8
+E2000001 00000000
+0027C115 00000000
+Opens Beta to Kappa without paying. They stay open in your save.
+Use another save file (Gameplay) to keep yours as it is.
+
+Plenty of Geoms [wootbeer]
+0427BF44 000F423F
+0427BFFC 000F423F
+0427C0B4 000F423F
+Keeps 999,999 Geoms to spend on galaxies and drones. They stay in your save.
+Use another save file (Gameplay) to keep yours as it is.

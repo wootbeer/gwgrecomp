@@ -144,6 +144,13 @@ trades places. They are kept in `user/Config/Buttons.ini`, apart from the
 profile above, so they stay when the gamepad or the profile changes. The
 gamepad ones apply to every local player.
 
+**More players on one PC.** The launcher's Controls page has a row per player
+under "Players on this PC": pick a gamepad for each, up to four, for the
+game's Multi Player modes. The keyboard is player 1's as well as their
+gamepad, or give it to another player as their own. Changing the list writes a
+new profile; the one before it is kept as `user/Config/WiimoteNew-previous.ini`.
+In netplay each PC plays with its player 1's controller.
+
 On Android, touch controls stand in for a gamepad: see
 [android/README.md](android/README.md#controls).
 
@@ -208,6 +215,8 @@ Under `[Video]` in `config.ini`, or on the command line (see
 | `brightness`, `contrast`, `gamma` | `0.5` to `2` (default `1`) | Color correction. |
 | `saturation` | `0` to `2` (default `1`) | `0` is black and white. |
 | `crt` | `false` (default), `true` | A CRT's darker midtones. |
+| `curve` | `false` (default), `true` | An old TV's bent glass, darker at the corners. |
+| `lcd` | `false` (default), `true` | The fine lines between a handheld screen's dots. |
 
 **Quality** on the Display page sets the resolution, anti-aliasing, filtering
 and frame rate at once: Lightest (30 fps), Light (where phones start),
@@ -450,7 +459,10 @@ hacks=Infinite Lives, Weapon Modifier=2
 ```
 
 The list starts with Corey64's codes from GameHacking.org: Infinite Lives,
-Infinite Bombs and Weapon Modifier. To add more, put them in
+Infinite Bombs and Weapon Modifier, and two of ours: All Galaxies Open and
+Plenty of Geoms. What those two give stays in your save, so use another save
+file (Gameplay page) to keep yours as it is. Codes that a newer version brings
+are added to the end of your list. To add more, put them in
 `user/Hacks/RGLE7D.txt` (the `.txt` download from GameHacking.org has the
 right format: a title line such as `Name [author]`, the code lines, then
 any notes; `0 = label` notes become the value menu). Codes run natively
@@ -475,7 +487,9 @@ again later (and on the next start).
 
 The server is a small Cloudflare Worker in `leaderboard/`, which anyone can
 deploy on Cloudflare's free plan; its README has the steps and the API.
-**Open the leaderboards** on the Online page shows the boards in a browser.
+The Online page shows the boards too: pick one for its best 25 and your own
+place, or **Open them in a browser**. Your install's public number is only sent
+along (to find your place) while the leaderboards are on.
 
 ## Packing a release for players
 

@@ -34,6 +34,8 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--brightness`, `--contrast`, `--gamma <n>` | `brightness`, `contrast`, `gamma` | `0.5` to `2`, default `1` |
 | `--saturation <n>` | `saturation` | `0` to `2`, default `1` |
 | `--crt`, `--no-crt` | `crt` | `true`, `false` |
+| `--curve`, `--no-curve` | `curve` | `true`, `false` (default) |
+| `--lcd`, `--no-lcd` | `lcd` | `true`, `false` (default) |
 | `--framegen <n>` | `framegen` | `off` (default), `2x`, `3x`, `4x`: Lossless Scaling frame generation |
 | `--framegen-mode <mode>` | `framegen_mode` | `quality` (default), `performance` |
 | `--lossless-dll <file>` | `lossless_dll` | your copy of Lossless Scaling's `Lossless.dll` |

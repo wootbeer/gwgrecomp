@@ -878,3 +878,17 @@ dolphin/0041):
   with the game's own textures dumped, recoloured and loaded back.
 - Android: Share log and the offer after a crash (from ortarecomp). Builds; not
   tried on a phone.
+
+Leaderboards in the launcher, players on one PC, curved screen and LCD grid, two
+codes (2026-12-24, ModernGekko/0071):
+- tools/leaderboard_view.cpp: the Online page's boards, from the Worker's GET
+  API; checked against the Worker's own code on Node, with the server gone and a
+  name of odd characters.
+- The launcher could set only one gamepad, and a game started without a profile
+  used only the first too. The Controls page now has a row per player. Checked:
+  Versus with player 1 on one device and player 2 on the keyboard.
+- All Galaxies Open clears bits 1-8 of the halfword at slot +0xA4 when it is the
+  new profile's high byte 0xA9 (bits 11, 13 and 15 are left as they are: not
+  known what they mean); Plenty of Geoms holds slot +0x44 at 999,999. Both seen on the
+  galaxy map with a new profile.
+- InstallDefaults adds codes the player's list lacks.

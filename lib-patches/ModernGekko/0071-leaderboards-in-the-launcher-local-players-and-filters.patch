@@ -1,0 +1,863 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a08c488..49ad774 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -542,6 +542,8 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdl3.cpp
+         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)
+     target_include_directories(moderngekko-run PRIVATE
++        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Externals/picojson"
++        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Externals/mbedtls/include"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tools"
+         "${CMAKE_CURRENT_SOURCE_DIR}/src"
+         "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Core"
+@@ -586,13 +588,14 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         set_target_properties(moderngekko-run PROPERTIES OUTPUT_NAME main)
+         # The launcher's settings pages before the game (as the desktop launcher).
+         target_sources(moderngekko-run PRIVATE
+-            tools/launcher_android.cpp tools/settings_ui.cpp tools/gpu_driver.cpp)
++            tools/launcher_android.cpp tools/settings_ui.cpp tools/leaderboard_view.cpp
++            tools/gpu_driver.cpp)
+         target_include_directories(moderngekko-run PRIVATE
+             "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Android")
+         target_link_libraries(moderngekko-run PRIVATE android log)
+     else()
+         # The launcher's look for the netplay lobby (settings_ui.cpp).
+-        target_sources(moderngekko-run PRIVATE tools/settings_ui.cpp)
++        target_sources(moderngekko-run PRIVATE tools/settings_ui.cpp tools/leaderboard_view.cpp)
+         set_target_properties(moderngekko-run PROPERTIES
+             OUTPUT_NAME "${MODERNGEKKO_RUNNER_OUTPUT_NAME}")
+     endif()
+@@ -683,12 +686,15 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         tools/steam_shortcut.cpp
+         tools/frontend_config.cpp
+         tools/settings_ui.cpp
++        tools/leaderboard_view.cpp
+         tools/netplay/http_get.cpp
+         tools/netplay/update_check.cpp
+         tools/dol_patch.cpp
+         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdl3.cpp
+         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)
+     target_include_directories(moderngekko-launcher PRIVATE
++        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Externals/picojson"
++        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Externals/mbedtls/include"
+         "${CMAKE_CURRENT_SOURCE_DIR}/tools"
+         "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Core"
+         "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Externals/imgui/imgui/backends")
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index f7a1ac3..8ea0c8e 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -66,6 +66,8 @@ struct GraphicsSettings
+   bool scanlines = false;
+   double brightness = 1, contrast = 1, saturation = 1, gamma = 1;
+   bool crt = false;  // a CRT's darker midtones
++  bool curve = false;  // a curved tube: bent edges, darker corners
++  bool lcd = false;    // the grid between a handheld screen's dots
+   // Lossless Scaling frame generation (Vulkan): pictures per game frame,
+   // 1 off or 2 to 4; its performance mode; the player's Lossless.dll (empty:
+   // looked for beside the program and in Steam's default library).
+diff --git a/src/runtime/picture_shader.hpp b/src/runtime/picture_shader.hpp
+index 228b4c3..32c76e3 100644
+--- a/src/runtime/picture_shader.hpp
++++ b/src/runtime/picture_shader.hpp
+@@ -15,7 +15,7 @@ inline constexpr const char* kPictureShaderName = "moderngekko-picture";
+ inline bool Wanted(const GraphicsSettings& g)
+ {
+   return g.fxaa || g.bloom != 0 || g.sharpen != 0 || g.scanlines || g.brightness != 1 || g.contrast != 1 ||
+-         g.saturation != 1 || g.gamma != 1 || g.crt;
++         g.saturation != 1 || g.gamma != 1 || g.crt || g.curve || g.lcd;
+ }
+ 
+ inline std::string ShaderSource(const GraphicsSettings& g)
+@@ -41,6 +41,8 @@ inline std::string ShaderSource(const GraphicsSettings& g)
+   s += "#define PIC_CONTRAST " + number(g.contrast) + "\n";
+   s += "#define PIC_SATURATION " + number(g.saturation) + "\n";
+   s += "#define PIC_GAMMA " + number(g.gamma) + "\n";
++  s += "#define PIC_CURVE " + std::string(g.curve ? "1" : "0") + "\n";
++  s += "#define PIC_LCD " + std::string(g.lcd ? "1" : "0") + "\n";
+   s += "#define PIC_CRT " + std::string(g.crt ? "1" : "0") + "\n";
+   s += R"glsl(
+ float3 PicFetch(float2 px)
+@@ -95,8 +97,17 @@ float3 PicSharpen(float2 px, float3 m)
+ 
+ void main()
+ {
+-  float2 px = GetCoordinates() * GetResolution();
+-  float4 original = Sample();
++  // In the picture, 0 to 1 (it can be a part of the texture).
++  float2 inside = (GetCoordinates() - src_rect.xy) / src_rect.zw;
++#if PIC_CURVE
++  // Bent outwards from the middle: what falls off the edge is black.
++  float2 bent = inside * 2.0 - 1.0;
++  bent *= 1.0 + bent.yx * bent.yx * float2(0.025, 0.04);
++  inside = bent * 0.5 + 0.5;
++#endif
++  float2 where = inside * src_rect.zw + src_rect.xy;
++  float2 px = where * GetResolution();
++  float4 original = SampleLocation(where);
+ #if PIC_FXAA
+   float3 c = PicSmooth(px);
+ #else
+@@ -111,7 +122,7 @@ void main()
+     float3 light = pow(max(c, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+     // From lines and sparks: where all around is bright already (a white
+     // screen), there is nothing to glow against, and it would only wash out.
+-    float3 glow = SampleGlow().rgb;
++    float3 glow = texture(samp2, float3(inside, 0.0)).rgb;
+     light += glow * (PIC_BLOOM * (1.0 - smoothstep(0.25, 0.7, PicLuma(glow))));
+     float3 over = max(light - 1.0, float3(0.0, 0.0, 0.0));
+     light += (over.r + over.g + over.b) * 0.06;
+@@ -127,9 +138,21 @@ void main()
+ #endif
+ #if PIC_SCANLINES
+   // The dark gaps between a TV's 480 lines; bright ones spill into them.
+-  float row = GetCoordinates().y * 480.0;
++  float row = inside.y * 480.0;
+   float gap = 0.5 + 0.5 * cos((fract(row) - 0.5) * 6.2832);
+   c *= mix(mix(0.55, 0.85, PicLuma(c)), 1.12, gap);
++#endif
++#if PIC_LCD
++  // A thin line round each dot, a whole number of the window's pixels apart
++  // (no moire), the dots a little brighter to make up for it.
++  float2 spot = floor(GetCoordinates() * GetTargetResolution());
++  float dots = max(3.0, floor(GetTargetResolution().y / 360.0));
++  float2 cell = fract(spot / dots) * dots;
++  c *= (cell.x < 0.5 || cell.y < 0.5) ? 0.68 : 1.14;
++#endif
++#if PIC_CURVE
++  float2 edge = clamp((1.0 - abs(bent)) * float2(90.0, 60.0), 0.0, 1.0);
++  c *= edge.x * edge.y * (1.0 - 0.22 * dot(bent * bent, bent * bent));
+ #endif
+   // A grain finer than one step of colour: no bands in the glow's long fades.
+   float2 at = GetCoordinates() * GetTargetResolution();
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index a3549f1..04492d3 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -57,7 +57,7 @@ std::string Key(std::string_view name) {
+ 
+ // One Wii Remote with a Classic Controller: the game's twin-stick controls
+ // (left stick moves, right stick aims and fires, L bombs). Player 1 also
+-// gets the keyboard: WASD moves, the arrow keys aim and fire, Space bombs.
++// gets the keyboard, unless another player has it for their own: WASD moves, the arrow keys aim and fire, Space bombs.
+ void WriteClassicController(std::ostream &output, std::string_view device,
+                             bool keyboard) {
+   const auto both = [&](std::string_view pad, std::string_view key) {
+@@ -427,6 +427,12 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+     } else if (key == "crt") {
+       if (!ParseBoolean(value, &config.crt))
+         { error = "crt must be true or false"; return false; }
++    } else if (key == "curve") {
++      if (!ParseBoolean(value, &config.curve))
++        { error = "curve must be true or false"; return false; }
++    } else if (key == "lcd") {
++      if (!ParseBoolean(value, &config.lcd))
++        { error = "lcd must be true or false"; return false; }
+     } else if (key == "stereo") {
+       static const char *const modes[] = {"off", "sbs", "vr", "tab", "anaglyph",
+                                           "passive", "quadbuffer"};
+@@ -655,6 +661,8 @@ std::string PictureLines(const ConfigResult &config) {
+   text("sharpen", std::to_string(config.sharpen), std::to_string(defaults.sharpen));
+   flag("scanlines", config.scanlines, defaults.scanlines);
+   flag("crt", config.crt, defaults.crt);
++  flag("curve", config.curve, defaults.curve);
++  flag("lcd", config.lcd, defaults.lcd);
+   text("stereo", config.stereo, defaults.stereo);
+   if (config.stereo_depth != defaults.stereo_depth)
+     out << "stereo_depth=" << config.stereo_depth << '\n';
+@@ -860,6 +868,14 @@ bool GenerateControllerConfig(const fs::path &user_directory,
+ 
+   const fs::path destination = ControllerConfigPath(user_directory);
+   std::error_code ec;
++#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++  // One player has the keyboard: the one it was given to, or player 1.
++  const auto keyboard_player = std::find(controllers.begin(), controllers.end(), kKeyboardDevice);
++  const std::size_t keyboard_index =
++      keyboard_player == controllers.end() || g_control_scheme == "mouse"
++          ? 0
++          : static_cast<std::size_t>(keyboard_player - controllers.begin());
++#endif
+   fs::create_directories(destination.parent_path(), ec);
+   if (ec) {
+     if (message)
+@@ -911,7 +927,7 @@ bool GenerateControllerConfig(const fs::path &user_directory,
+     if (i == 0 && g_control_scheme == "mouse")
+       WriteMouseController(output, controllers[i]);
+     else
+-      WriteClassicController(output, controllers[i], i == 0);
++      WriteClassicController(output, controllers[i], i == keyboard_index);
+ #else
+     output << "[Wiimote" << i + 1 << "]\n";
+     if (i >= controllers.size())
+@@ -1083,6 +1099,35 @@ std::filesystem::path ChooseUserDirectory(const std::filesystem::path &executabl
+   return profile_directory;
+ }
+ 
++namespace {
++// The codes of ours, whole blocks, that the player's list doesn't have.
++void AddNewHacks(const std::filesystem::path &ours, const std::filesystem::path &theirs) {
++  std::string error;
++  const std::vector<HackDefinition> have = LoadHacks(theirs, &error);
++  if (!error.empty())
++    return;
++  const auto lower = [](std::string s) {
++    for (char &c : s)
++      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++    return s;
++  };
++  std::string added;
++  for (const HackDefinition &hack : LoadHacks(ours)) {
++    if (std::any_of(have.begin(), have.end(), [&](const HackDefinition &h) {
++          return lower(h.name) == lower(hack.name);
++        }))
++      continue;
++    added += "\n\n" + hack.name + (hack.author.empty() ? "" : " [" + hack.author + "]");
++    for (const std::string &line : hack.lines)
++      added += "\n" + line;
++    for (const std::string &note : hack.notes)
++      added += "\n" + note;
++  }
++  if (!added.empty())
++    std::ofstream(theirs, std::ios::app) << added << '\n';
++}
++} // namespace
++
+ void InstallDefaults(const std::filesystem::path &executable_directory,
+                      const std::filesystem::path &user_directory) {
+   for (const char *folder : {"GameSettings", "Hacks"}) {
+@@ -1092,8 +1137,11 @@ void InstallDefaults(const std::filesystem::path &executable_directory,
+          !ec && it != end; it.increment(ec)) {
+       std::error_code copy_error;
+       std::filesystem::create_directories(to, copy_error);
+-      std::filesystem::copy_file(it->path(), to / it->path().filename(),
+-                                 std::filesystem::copy_options::skip_existing, copy_error);
++      const std::filesystem::path file = to / it->path().filename();
++      const bool copied = std::filesystem::copy_file(
++          it->path(), file, std::filesystem::copy_options::skip_existing, copy_error);
++      if (!copied && std::string_view(folder) == "Hacks")
++        AddNewHacks(it->path(), file);
+     }
+   }
+ }
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index c46f380..2b6e012 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -74,6 +74,8 @@ struct ConfigResult {
+   bool scanlines = false;
+   double brightness = 1, contrast = 1, saturation = 1, gamma = 1;
+   bool crt = false;
++  bool curve = false;
++  bool lcd = false;
+   // Lossless Scaling frame generation: "off", "2x", "3x", "4x"; its mode
+   // "quality" or "performance"; the player's Lossless.dll ("" looks for it).
+   // Stereoscopic 3D: "off", "sbs" (side by side, half width each: 3D TVs),
+@@ -181,7 +183,8 @@ std::filesystem::path ChooseUserDirectory(const std::filesystem::path &executabl
+ 
+ // First run: puts the port's own settings for the game (GameSettings and Hacks,
+ // from the defaults folder beside the program) in the user folder. Files that
+-// are there already are left alone.
++// are there already are left alone, but a list of codes gets those it lacks at
++// its end (a newer version may bring some).
+ void InstallDefaults(const std::filesystem::path &executable_directory,
+                      const std::filesystem::path &user_directory);
+ 
+diff --git a/tools/leaderboard_view.cpp b/tools/leaderboard_view.cpp
+new file mode 100644
+index 0000000..7cb5c85
+--- /dev/null
++++ b/tools/leaderboard_view.cpp
+@@ -0,0 +1,271 @@
++#include "leaderboard_view.hpp"
++
++#include "netplay/http.h"
++
++#include <imgui.h>
++#include <mbedtls/sha256.h>
++#include <picojson.h>
++
++#include <algorithm>
++#include <cmath>
++#include <fstream>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace moderngekko::frontend::ui::leaderboard_view {
++namespace {
++constexpr ImVec4 kGreen(0.40f, 1.00f, 0.35f, 1.0f);
++constexpr ImVec4 kYellow(1.00f, 0.88f, 0.25f, 1.0f);
++constexpr int kRows = 25;
++
++struct Board {
++  int number = 0;
++  std::string name;
++  long long players = 0;
++};
++struct Score {
++  long long rank = 0, score = 0;
++  std::string name;
++  bool mine = false;
++};
++// What one request brought; the thread that asked fills it in, and whoever
++// draws reads it once done. A newer request takes its place.
++struct Answer {
++  std::mutex mutex;
++  bool done = false, failed = false;
++  std::vector<Board> boards;
++  std::vector<Score> scores;
++  long long total = 0;
++  long long my_rank = 0, my_score = 0;
++};
++
++// Everything from the server is taken as untrusted: the wrong type or a
++// number out of range counts as missing.
++long long Number(const picojson::value &object, const char *key) {
++  if (!object.is<picojson::object>() || !object.contains(key) || !object.get(key).is<double>())
++    return 0;
++  const double v = object.get(key).get<double>();
++  return std::isfinite(v) && v >= 0 && v < 1e15 ? static_cast<long long>(v) : 0;
++}
++std::string Text(const picojson::value &object, const char *key) {
++  if (!object.is<picojson::object>() || !object.contains(key) ||
++      !object.get(key).is<std::string>())
++    return {};
++  std::string text = object.get(key).get<std::string>().substr(0, 96);
++  for (char &c : text)
++    if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
++      c = ' ';
++  return text;
++}
++const picojson::array &List(const picojson::value &object, const char *key) {
++  static const picojson::array empty;
++  if (!object.is<picojson::object>() || !object.contains(key) ||
++      !object.get(key).is<picojson::array>())
++    return empty;
++  return object.get(key).get<picojson::array>();
++}
++
++bool Get(const std::string &url, picojson::value *out) {
++  std::string body;
++  if (!mgnet::http::get(url, body, 10))
++    return false;
++  return picojson::parse(*out, body).empty() && out->is<picojson::object>();
++}
++
++// The public id the server knows this install by, made from its secret key
++// as playerIdForKey (worker.js) does. The key itself is never sent here.
++std::string MyId(const std::filesystem::path &user_directory) {
++  std::ifstream file(user_directory / "leaderboard.ini");
++  for (std::string line; std::getline(file, line);) {
++    if (line.rfind("key=", 0) != 0)
++      continue;
++    line.erase(0, 4);
++    while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
++      line.pop_back();
++    const std::string text = "gwg-player:" + line;
++    unsigned char hash[32];
++    if (mbedtls_sha256_ret(reinterpret_cast<const unsigned char *>(text.data()), text.size(),
++                           hash, 0) != 0)
++      return {};
++    std::string id;
++    for (int i = 0; i < 12; ++i) {
++      id += "0123456789abcdef"[hash[i] >> 4];
++      id += "0123456789abcdef"[hash[i] & 15];
++    }
++    return id;
++  }
++  return {};
++}
++
++std::shared_ptr<Answer> AskBoards(const std::string &url) {
++  auto answer = std::make_shared<Answer>();
++  std::thread([answer, url] {
++    picojson::value json;
++    std::vector<Board> boards;
++    const bool ok = Get(url + "/v1/boards", &json);
++    if (ok)
++      for (const picojson::value &b : List(json, "boards"))
++        if (boards.size() < 200 && !Text(b, "name").empty())
++          boards.push_back({static_cast<int>(std::min(Number(b, "board"), 999LL)),
++                            Text(b, "name"), Number(b, "players")});
++    std::lock_guard lock(answer->mutex);
++    answer->boards = std::move(boards);
++    answer->failed = !ok;
++    answer->done = true;
++  }).detach();
++  return answer;
++}
++
++std::shared_ptr<Answer> AskScores(const std::string &url, int board, const std::string &me) {
++  auto answer = std::make_shared<Answer>();
++  std::thread([answer, url, board, me] {
++    picojson::value json;
++    std::vector<Score> scores;
++    const bool ok = Get(url + "/v1/boards/" + std::to_string(board) +
++                            "?limit=" + std::to_string(kRows) + (me.empty() ? "" : "&me=" + me),
++                        &json);
++    long long total = 0, my_rank = 0, my_score = 0;
++    if (ok) {
++      total = Number(json, "total");
++      for (const picojson::value &s : List(json, "entries"))
++        if (scores.size() < kRows)
++          scores.push_back({Number(s, "rank"), Number(s, "score"), Text(s, "name"),
++                            !me.empty() && Text(s, "player") == me});
++      if (json.contains("me")) {
++        my_rank = Number(json.get("me"), "rank");
++        my_score = Number(json.get("me"), "score");
++      }
++    }
++    std::lock_guard lock(answer->mutex);
++    answer->scores = std::move(scores);
++    answer->total = total;
++    answer->my_rank = my_rank;
++    answer->my_score = my_score;
++    answer->failed = !ok;
++    answer->done = true;
++  }).detach();
++  return answer;
++}
++
++std::string Grouped(long long n) {
++  std::string s = std::to_string(n);
++  for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3)
++    s.insert(static_cast<std::size_t>(i), ",");
++  return s;
++}
++
++struct View {
++  std::string url;
++  std::string me;
++  bool find_me = false;
++  int board = -1;
++  std::shared_ptr<Answer> boards, scores;
++};
++} // namespace
++
++void Draw(const std::string &server, const std::filesystem::path &user_directory, bool find_me,
++          float scale) {
++  static View view; // the UI's thread only
++  std::string url = server;
++  while (!url.empty() && url.back() == '/')
++    url.pop_back();
++  const auto refresh = [&] {
++    view.url = url;
++    view.find_me = find_me;
++    view.me = find_me ? MyId(user_directory) : std::string();
++    view.boards = AskBoards(url);
++    view.scores = view.board >= 0 ? AskScores(url, view.board, view.me) : nullptr;
++  };
++  // Not while the server's address is being typed.
++  if (!view.boards || (view.url != url && !ImGui::GetIO().WantTextInput)) {
++    view.board = -1;
++    refresh();
++  } else if (view.find_me != find_me) {
++    refresh();
++  }
++
++  bool again = false, answered = true;
++  {
++    std::lock_guard lock(view.boards->mutex);
++    const Answer &list = *view.boards;
++    if (!list.done) {
++      ImGui::TextDisabled("Asking the server...");
++    } else if (list.failed) {
++      ImGui::TextWrapped("The server didn't answer.");
++      answered = false;
++      again = ImGui::Button("Try again", ImVec2(180 * scale, 42 * scale));
++    } else if (list.boards.empty()) {
++      ImGui::TextWrapped("No scores yet: the first one could be yours.");
++      again = ImGui::Button("Look again", ImVec2(180 * scale, 42 * scale));
++    } else {
++      auto current = std::find_if(list.boards.begin(), list.boards.end(),
++                                  [&](const Board &b) { return b.number == view.board; });
++      if (current == list.boards.end()) {
++        current = list.boards.begin();
++        view.board = current->number;
++        view.scores = AskScores(url, view.board, view.me);
++      }
++      ImGui::SetNextItemWidth(420 * scale);
++      if (ImGui::BeginCombo("##board", current->name.c_str(), ImGuiComboFlags_HeightLarge)) {
++        for (const Board &b : list.boards) {
++          ImGui::PushID(b.number);
++          const std::string label =
++              b.name + "  (" + Grouped(b.players) + (b.players == 1 ? " player)" : " players)");
++          if (ImGui::Selectable(label.c_str(), b.number == view.board) &&
++              b.number != view.board) {
++            view.board = b.number;
++            view.scores = AskScores(url, view.board, view.me);
++          }
++          ImGui::PopID();
++        }
++        ImGui::EndCombo();
++      }
++      ImGui::SameLine();
++      again = ImGui::Button("Refresh", ImVec2(150 * scale, 0));
++    }
++  }
++
++  if (view.scores && answered) {
++    std::lock_guard lock(view.scores->mutex);
++    const Answer &board = *view.scores;
++    if (!board.done) {
++      ImGui::TextDisabled("Asking the server...");
++    } else if (board.failed) {
++      ImGui::TextWrapped("The server didn't answer for this board.");
++    } else if (ImGui::BeginTable("##scores", 3,
++                                 ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
++      ImGui::TableSetupColumn("Place", ImGuiTableColumnFlags_WidthFixed, 110 * scale);
++      ImGui::TableSetupColumn("Name");
++      ImGui::TableSetupColumn("Score", ImGuiTableColumnFlags_WidthFixed, 230 * scale);
++      ImGui::TableHeadersRow();
++      const auto row = [](long long rank, const std::string &name, long long score, bool mine) {
++        ImGui::TableNextRow();
++        ImGui::PushStyleColor(ImGuiCol_Text, mine ? kYellow
++                                                  : rank <= 3 ? kGreen
++                                                              : ImGui::GetStyle().Colors[ImGuiCol_Text]);
++        ImGui::TableNextColumn();
++        ImGui::TextUnformatted(Grouped(rank).c_str());
++        ImGui::TableNextColumn();
++        ImGui::TextUnformatted(name.c_str());
++        ImGui::TableNextColumn();
++        ImGui::TextUnformatted(Grouped(score).c_str());
++        ImGui::PopStyleColor();
++      };
++      bool shown = false;
++      for (const Score &s : board.scores) {
++        row(s.rank, s.name, s.score, s.mine);
++        shown = shown || s.mine;
++      }
++      if (!shown && board.my_rank > 0)
++        row(board.my_rank, "You", board.my_score, true);
++      ImGui::EndTable();
++      if (board.total > static_cast<long long>(board.scores.size()))
++        ImGui::TextDisabled("%s players in all", Grouped(board.total).c_str());
++    }
++  }
++  if (again)
++    refresh();
++}
++} // namespace moderngekko::frontend::ui::leaderboard_view
+diff --git a/tools/leaderboard_view.hpp b/tools/leaderboard_view.hpp
+new file mode 100644
+index 0000000..3614768
+--- /dev/null
++++ b/tools/leaderboard_view.hpp
+@@ -0,0 +1,15 @@
++// The online leaderboards inside the launcher's Online page: a board picked
++// from a list, its best scores and the player's own place, from the server's
++// public API (leaderboard/src/worker.js: GET /v1/boards, /v1/boards/<n>).
++#pragma once
++
++#include <filesystem>
++#include <string>
++
++namespace moderngekko::frontend::ui::leaderboard_view {
++// Asks the server off the UI's thread, the first time it is drawn and when
++// the board or server changes. The player's public id goes along only with
++// find_me (the leaderboards are on). Uses the current ImGui window.
++void Draw(const std::string &url, const std::filesystem::path &user_directory, bool find_me,
++          float scale);
++} // namespace moderngekko::frontend::ui::leaderboard_view
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index e0196c0..9878273 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -645,6 +645,51 @@ int main(int argc, char** argv)
+       configured_controllers.empty() ? config.controller : configured_controllers.front();
+   int controller_index = FindController(controllers, selected_controller);
+   std::string controller_status;
++#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++  // Who plays with what on this PC, player 1 first: one row each on the
++  // Controls page. The list writes a new profile; the one before it is kept
++  // beside it, in case it was made by hand.
++  const auto local_players = [&]
++  {
++    std::vector<std::string> players =
++        config.controllers.empty() ? configured_controllers : config.controllers;
++    std::erase(players, std::string{});
++    if (players.empty())
++      players.push_back(selected_controller.empty() ? moderngekko::frontend::KeyboardDevice()
++                                                    : selected_controller);
++    if (players.size() > 4)
++      players.resize(4);
++    return players;
++  };
++  const auto set_local_players = [&](const std::vector<std::string>& players)
++  {
++    const fs::path profile = user_directory / "Config" / CONTROLLER_PROFILE_NAME;
++    fs::path before = profile;
++    before.replace_filename("WiimoteNew-previous.ini");
++    std::error_code ec;
++    fs::copy_file(profile, before, fs::copy_options::overwrite_existing, ec);
++    moderngekko::frontend::SetControlScheme(config.control_scheme);
++    std::string message;
++    auto updated = config;
++    updated.controllers = players;
++    updated.controller = players.front();
++    if (!moderngekko::frontend::GenerateControllerConfig(
++            user_directory, std::span<const std::string>(players), &message) ||
++        !moderngekko::frontend::SaveConfig(user_directory, updated, &message))
++    {
++      std::lock_guard lock(dialog.mutex);
++      dialog.error = std::move(message);
++      return;
++    }
++    config = std::move(updated);
++    configured_controllers = config.controllers;
++    selected_controller = config.controller;
++    controller_index = FindController(controllers, selected_controller);
++    controller_profile_exists = true;
++    controller_status = players.size() == 1 ? "1 player on this PC" :
++                                              std::to_string(players.size()) + " players on this PC";
++  };
++#endif
+   const auto select_controller = [&](int index)
+   {
+     std::string message;
+@@ -954,6 +999,76 @@ int main(int argc, char** argv)
+     {
+       if (settings.page == ui::Page::Controls)
+       {
++#ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
++        // Desktop only: a row per local player, and one more to add the next.
++        ui::Heading("Players on this PC");
++        std::vector<std::string> players = local_players();
++        const std::string keyboard = moderngekko::frontend::KeyboardDevice();
++        const bool mouse = config.control_scheme == "mouse";
++        const auto label_of = [&](const std::string& device) -> std::string
++        {
++          if (device == keyboard)
++            return mouse ? "Keyboard and mouse" : "Keyboard";
++          if (const int at = FindController(controllers, device); at >= 0)
++            return controllers[static_cast<std::size_t>(at)].label;
++          return device.substr(device.rfind('/') + 1) + " (not connected)";
++        };
++        const std::size_t rows = std::min<std::size_t>(players.size() + 1, 4);
++        std::optional<std::vector<std::string>> chosen;
++        if (ui::BeginRows("##players"))
++        {
++          for (std::size_t player = 0; player < rows; ++player)
++          {
++            const bool playing = player < players.size();
++            ImGui::PushID(static_cast<int>(player));
++            ui::Row(("Player " + std::to_string(player + 1)).c_str());
++            if (ImGui::BeginCombo("##device",
++                                  playing ? label_of(players[player]).c_str() : "Nobody"))
++            {
++              const auto offer = [&](const std::string& device)
++              {
++                const bool selected = playing && players[player] == device;
++                if (!ImGui::Selectable(label_of(device).c_str(), selected) || selected)
++                  return;
++                std::vector<std::string> next = players;
++                // Someone else's: they trade, or it moves to the new player.
++                const auto other = std::find(next.begin(), next.end(), device);
++                if (playing && other != next.end())
++                  std::swap(*other, next[player]);
++                else if (playing)
++                  next[player] = device;
++                else
++                {
++                  if (other != next.end())
++                    next.erase(other);
++                  next.push_back(device);
++                }
++                chosen = std::move(next);
++              };
++              for (const ControllerOption& option : controllers)
++                offer(option.device);
++              if (!mouse || player == 0)
++                offer(keyboard);
++              if (players.size() > 1 && playing && ImGui::Selectable("Nobody"))
++              {
++                chosen = players;
++                chosen->erase(chosen->begin() + static_cast<std::ptrdiff_t>(player));
++              }
++              ImGui::EndCombo();
++            }
++            if (player == 0)
++              ui::RowHelp(std::find(players.begin() + 1, players.end(), keyboard) == players.end() ?
++                              "The keyboard works for player 1 too, unless another player has it." :
++                              "");
++            else if (player + 1 == rows && !playing)
++              ui::RowHelp("Add a player for the game's Multi Player modes.");
++            ImGui::PopID();
++          }
++          ui::EndRows();
++        }
++        if (chosen)
++          set_local_players(*chosen);
++#else
+         // Desktop only: which gamepad the generated profile uses.
+         ImGui::Spacing();
+         ImGui::TextUnformatted("Controller profile");
+@@ -986,6 +1101,7 @@ int main(int argc, char** argv)
+         if (ImGui::Button(replace_profile.c_str()))
+           select_controller(controller_index);
+         ImGui::EndDisabled();
++#endif
+         ImGui::TextWrapped("Controller: %s", controller_status.c_str());
+       }
+       if (settings.page == ui::Page::Netplay)
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index b3363eb..eb7142d 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -164,6 +164,7 @@ void Usage() {
+                "       [--fxaa | --no-fxaa] [--anisotropy <1|2|4|8|16>]\n"
+                "       [--texture-filter <game|smooth|sharp>] [--upscale-filter <filter>]\n"
+                "       [--vsync | --no-vsync] [--bloom <game|low|medium|high>] [--crt | --no-crt]\n"
++               "       [--curve | --no-curve] [--lcd | --no-lcd]\n"
+                "       [--glow-size <small|medium|large>] [--sharpen <0-100>]\n"
+                "       [--scanlines | --no-scanlines]\n"
+                "       [--brightness|--contrast|--saturation|--gamma <number>]\n"
+@@ -257,6 +258,16 @@ std::filesystem::path ExecutableDirectory(const char *argv0) {
+       std::filesystem::weakly_canonical(argv0, ec);
+   return ec ? std::filesystem::current_path() : executable.parent_path();
+ }
++
++// The controllers of the players on this PC, player 1 first.
++std::vector<std::string>
++LocalControllers(const moderngekko::frontend::ConfigResult &config) {
++  std::vector<std::string> controllers = config.controllers;
++  std::erase(controllers, std::string{});
++  if (controllers.empty())
++    controllers.push_back(config.controller);
++  return controllers;
++}
+ } // namespace
+ 
+ #ifdef __ANDROID__
+@@ -314,6 +325,8 @@ void SetGraphics(const moderngekko::frontend::ConfigResult &config,
+   g.saturation = config.saturation;
+   g.gamma = config.gamma;
+   g.crt = config.crt;
++  g.curve = config.curve;
++  g.lcd = config.lcd;
+   const std::string &stereo = config.stereo;
+   g.stereo_mode = stereo == "sbs" || stereo == "vr" ? 1
+                   : stereo == "tab"                 ? 2
+@@ -522,6 +535,14 @@ int RunMain(int argc, char **argv) {
+       overrides.emplace_back("crt", "true");
+     else if (arg == "--no-crt")
+       overrides.emplace_back("crt", "false");
++    else if (arg == "--curve")
++      overrides.emplace_back("curve", "true");
++    else if (arg == "--no-curve")
++      overrides.emplace_back("curve", "false");
++    else if (arg == "--lcd")
++      overrides.emplace_back("lcd", "true");
++    else if (arg == "--no-lcd")
++      overrides.emplace_back("lcd", "false");
+     else if (arg == "--scale") {
+       const std::string scale = value("--scale");
+       int n = 0;
+@@ -697,7 +718,7 @@ int RunMain(int argc, char **argv) {
+   if (!netplay_role && !frontend_config.controller.empty()) {
+     std::string controller_message;
+     if (!moderngekko::frontend::EnsureControllerConfig(
+-            config.user_directory, frontend_config.controller,
++            config.user_directory, LocalControllers(frontend_config),
+             &controller_message)) {
+       std::cerr << "controller configuration: " << controller_message << '\n';
+       return 2;
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 80fea5b..d54eb21 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -1,6 +1,7 @@
+ #include "settings_ui.hpp"
+ 
+ #include "launcher_savestates.hpp"
++#include "leaderboard_view.hpp"
+ #include "moderngekko/menu.hpp"
+ 
+ #include <imgui.h>
+@@ -71,11 +72,14 @@ struct Look {
+   int sharpen;
+   bool scanlines, crt;
+   double brightness = 1, contrast = 1, saturation = 1, gamma = 1;
++  bool curve = false, lcd = false;
+ };
+ constexpr Look kLooks[] = {
+     {"Neon", "medium", "medium", 40, false, false},
+     {"Neon, full glow", "high", "large", 50, false, false, 1, 1, 1.1},
+     {"Arcade monitor", "medium", "small", 0, true, true, 1.1},
++    {"Old TV", "medium", "medium", 0, true, true, 1.15, 1, 1, 1, true},
++    {"Handheld", "low", "small", 0, false, false, 1.1, 1, 1, 1, false, true},
+     {"The Wii's picture", "game", "medium", 0, false, false},
+ };
+ int LookOf(const ConfigResult &c) {
+@@ -83,6 +87,7 @@ int LookOf(const ConfigResult &c) {
+     const Look &l = kLooks[i];
+     if (c.bloom == l.bloom && (c.bloom == "game" || c.glow_size == l.glow_size) &&
+         c.sharpen == l.sharpen && c.scanlines == l.scanlines && c.crt == l.crt &&
++        c.curve == l.curve && c.lcd == l.lcd &&
+         c.brightness == l.brightness && c.contrast == l.contrast &&
+         c.saturation == l.saturation && c.gamma == l.gamma)
+       return i;
+@@ -95,6 +100,8 @@ void SetLook(ConfigResult &c, const Look &l) {
+   c.sharpen = l.sharpen;
+   c.scanlines = l.scanlines;
+   c.crt = l.crt;
++  c.curve = l.curve;
++  c.lcd = l.lcd;
+   c.brightness = l.brightness;
+   c.contrast = l.contrast;
+   c.saturation = l.saturation;
+@@ -260,6 +267,8 @@ const std::vector<Setting> &PageSettings(Page page) {
+       Amount("Gamma", &C::gamma, 0.5, 2.0, ""),
+       Amount("Saturation", &C::saturation, 0.0, 2.0, "0 is black and white."),
+       Toggle("CRT look", &C::crt, "A CRT's darker midtones."),
++      Toggle("Curved screen", &C::curve, "An old TV's bent glass, darker at the corners."),
++      Toggle("LCD grid", &C::lcd, "The fine lines between a handheld screen's dots."),
+   };
+   static const std::vector<Setting> stereo = {
+       AtStart(Pick("3D", &C::stereo,
+@@ -1351,8 +1360,9 @@ bool PrimaryButton(const char *label, float width, float height) {
+   return pressed;
+ }
+ 
+-// Under the Online page's settings: what happens, and the boards in a browser.
+-static void DrawOnline(const ConfigResult &config, float scale) {
++// Under the Online page's settings: what happens, and the boards.
++static void DrawOnline(const ConfigResult &config, const fs::path &user_directory,
++                       float scale) {
+   const std::string url = LeaderboardUrl(config);
+   ImGui::Spacing();
+   if (url.empty()) {
+@@ -1361,8 +1371,10 @@ static void DrawOnline(const ConfigResult &config, float scale) {
+   }
+   ImGui::TextWrapped("%s", config.leaderboard
+                                ? "Your best scores are sent as you beat them, under the name above."
+-                               : "Off: nothing is sent.");
+-  if (ImGui::Button("Open the leaderboards", ImVec2(300 * scale, 42 * scale)))
++                               : "Off: your scores stay here. You can still look at the boards.");
++  Heading("Leaderboards");
++  leaderboard_view::Draw(url, user_directory, config.leaderboard, scale);
++  if (ImGui::Button("Open them in a browser", ImVec2(300 * scale, 42 * scale)))
+     SDL_OpenURL(url.c_str());
+ }
+ 
+@@ -1416,7 +1428,7 @@ bool DrawPage(SettingsState &state, ConfigResult &config, const fs::path &user_d
+   else
+     DrawSettings(state, config, user_directory, scale);
+   if (state.page == Page::Online)
+-    DrawOnline(config, scale);
++    DrawOnline(config, user_directory, scale);
+   if (!state.save_error.empty())
+     ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", state.save_error.c_str());
+   return true;
+@@ -1617,7 +1629,8 @@ void CopySetting(const Setting &setting, const ConfigResult &from, ConfigResult
+                     from.fxaa, from.anisotropy, from.frame_rate});
+   } else if (setting.kind == Setting::Kind::Look) {
+     SetLook(to, {"", from.bloom.c_str(), from.glow_size.c_str(), from.sharpen, from.scanlines,
+-                 from.crt, from.brightness, from.contrast, from.saturation, from.gamma});
++                 from.crt, from.brightness, from.contrast, from.saturation, from.gamma,
++                 from.curve, from.lcd});
+   } else if (setting.kind == Setting::Kind::Backend) {
+     to.graphics_backend = from.graphics_backend;
+   } else if (setting.text) {
