@@ -78,7 +78,9 @@ In an online game, **Back** opens a menu: **Chat** (type a line and send), **Sho
 player list: who is playing, waiting or gone, ping, input delay) and **Touch controls**. Names
 and chat are plain ASCII: accents and Cyrillic are spelled out, emoji are dropped.
 
-Tested on a PC over localhost; not yet tried on phones. In netplay every player skips the safety
+A phone and a PC can be in one game: both need the same version and the same game files. The game's
+code gives the same results on both (tested with an ARM emulator); not yet tried on real phones. The
+game runs in step, so a phone below full speed slows everyone down. In netplay every player skips the safety
 and logo screens, the same way on every device. See PLAN.md, "Netplay".
 
 ## GPU drivers (Snapdragon)

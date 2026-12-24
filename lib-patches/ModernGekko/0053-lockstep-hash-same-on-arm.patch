@@ -1,0 +1,42 @@
+diff --git a/src/runtime/lockstep.cpp b/src/runtime/lockstep.cpp
+index 2e34eb5..6d868ed 100644
+--- a/src/runtime/lockstep.cpp
++++ b/src/runtime/lockstep.cpp
+@@ -280,7 +280,10 @@ void LetGo(moderngekko::lockstep::PortRead &read) {
+ u64 StateHash(u32 objects) {
+   u64 hash = 0xCBF29CE484222325ull ^ ReadU32(kRandSeed);
+   if (const u8 *p = Pointer(objects, kObjectSize * kPorts))
+-    hash ^= Common::GetHash64(p, kObjectSize * kPorts, 0) * 31;
++    // Not Common::GetHash64: that is a CRC with one polynomial on x86 and
++    // another on ARM, so a phone and a PC in step would never agree.
++    for (u32 i = 0; i < kObjectSize * kPorts; ++i)
++      hash = (hash ^ p[i]) * 0x100000001B3ull;
+   return hash;
+ }
+ 
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index b89c3fc..26c2fe1 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -702,7 +702,7 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+       // paired-single fast paths, native counters; 9: larger sine/cosine cache; 10: its key only what the
+       // routine reads; 11: compact two-way sine/cosine cache;
+       // 12: the planet/grid morph's row loop).
+-      "|gxruntime=12";
++      "|gxruntime=13";
+   std::ostringstream key_tail;
+   key_tail << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity);
+   const std::string cache_key = game.dol_sha256 + "-" + key_tail.str();
+diff --git a/tools/netplay_compatibility.cpp b/tools/netplay_compatibility.cpp
+index 2d124cc..9171edb 100644
+--- a/tools/netplay_compatibility.cpp
++++ b/tools/netplay_compatibility.cpp
+@@ -158,7 +158,7 @@ std::string CompatibilityFingerprint(const RuntimeConfig &config,
+       module = "rejected";
+     }
+   }
+-  return "moderngekko-netplay-8|" + Common::GetScmRevGitStr() + "|" +
++  return "moderngekko-netplay-9|" + Common::GetScmRevGitStr() + "|" +
+          game.disc_id + "|" + game.dol_sha256 + "|" + game.rel_sha256 + "|" +
+          game.assets_sha256 + "|" +
+          std::to_string(MODERNGEKKO_MODULE_ABI_VERSION) + "|" +

@@ -782,3 +782,23 @@ game loading: its thread is flat out for the first 1.4 s on Linux, spread over
 many routines, and it sends only silence for over 12 s, so nobody hears it.
 ModernGekko/0052 counts dropouts from the first audible sound only, and the
 first performance line says the game was starting up.
+
+PC and Android in one netplay game (2026-12-24). Found by running the game's
+recompiled code as ARM (NDK clang, qemu-aarch64) and x86 on the same inputs:
+- The sync check hashed with Common::GetHash64, a CRC with one polynomial on
+  x86 and another on ARM: every PC/phone game would have reported a desync.
+  Now FNV (ModernGekko/0053); the match number is netplay-9, so older builds
+  can't join.
+- dolphin/0032: on ARM -(a*c+b) became fnmadd (the other sign for an exact
+  zero); (f32) just under 2^-126 flushed before rounding, x86 after; and clang
+  19 (NDK, and x86 too, so the Windows build) turned integer zero tests on a
+  double's bits into float compares, wrong for denormals while NI flushes them.
+- After: 7.9M operations over special values, all rounding modes, NI on and
+  off: gcc, clang 18, clang 19 on x86 and ARM all agree, except ARM double
+  fmadd results that round up to 2^-1022 with NI on (left: far below anything
+  the game's numbers reach). 120,000 random stretches of the game (state,
+  memory, fpscr, cycles): 0 differ (2 of 60,000 before, plus knock-ons). The
+  module descriptors, so the build check, are the same.
+- The native routines (grid row, sin/cos, floor) run as ARM match the recompiled
+  code there too: 40,000 grid cells, 300,000 calls of each of the others.
+- Not tried yet: a real phone against a real PC.

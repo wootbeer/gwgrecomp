@@ -1,0 +1,151 @@
+diff --git a/GXRuntime/include/core/cpu_float_inline.h b/GXRuntime/include/core/cpu_float_inline.h
+index 231f46d..af91d1b 100644
+--- a/GXRuntime/include/core/cpu_float_inline.h
++++ b/GXRuntime/include/core/cpu_float_inline.h
+@@ -196,11 +196,13 @@ GX_FI_INLINE bool gx_fi_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single,
+                 result = f64_value(bits);
+             }
+         }
+-        result = (f64)(f32)result;
++        result = (f64)gx_to_single(result);
+     }
+ 
+-    if (negative)
++    if (negative) {
++        GX_OPAQUE_F64(result);
+         result = -result;
++    }
+     gx_fi_set_fprf(cpu, single ? gx_fi_classify_f32((f32)result) : gx_fi_classify_f64(result));
+     *output = result;
+     return true;
+diff --git a/GXRuntime/include/core/cpu_natives.h b/GXRuntime/include/core/cpu_natives.h
+index 56eebf4..d3b1f61 100644
+--- a/GXRuntime/include/core/cpu_natives.h
++++ b/GXRuntime/include/core/cpu_natives.h
+@@ -224,7 +224,7 @@ static GXRUNTIME_ALWAYS_INLINE bool gxn_q_fmadds_hw(bool hw, f64 a, f64 c, f64 b
+             result = f64_value(bits);
+         }
+     }
+-    *out = (f64)(f32)result;
++    *out = (f64)gx_to_single(result);
+     return true;
+ }
+ 
+diff --git a/GXRuntime/include/core/types.h b/GXRuntime/include/core/types.h
+index cb651ea..584aab9 100644
+--- a/GXRuntime/include/core/types.h
++++ b/GXRuntime/include/core/types.h
+@@ -116,6 +116,45 @@ static GX_TYPES_INLINE f64 f64_value(u64 bits) {
+     return value;
+ }
+ 
++/* Keeps the compiler from looking through a value. Two transformations change
++ * results, and players on different processors must compute the same bits:
++ *  - an integer test for zero on a double's bits becomes a float compare
++ *    (clang 19), which takes a denormal for zero while FPSCR[NI] has the host
++ *    flush denormals: GX_OPAQUE_BITS;
++ *  - on ARM -(a * c + b) becomes fnmadd, -a * c - b, which has the other sign
++ *    for an exact zero and rounds the other way toward an infinity:
++ *    GX_OPAQUE_F64. */
++#if defined(__GNUC__) || defined(__clang__)
++#define GX_OPAQUE_BITS(value) __asm__("" : "+r"(value))
++#else
++#define GX_OPAQUE_BITS(value) ((void)0)
++#endif
++#if defined(__aarch64__)
++#define GX_OPAQUE_F64(value) __asm__("" : "+w"(value))
++#else
++#define GX_OPAQUE_F64(value) ((void)0)
++#endif
++
++/* (f32)value, the same on ARM as on x86. While denormals are flushed (NI),
++ * x86 flushes what is below 2^-126 after rounding, ARM what is below it
++ * before: they differ for the last step under 2^-126, where x86 gives 2^-126. */
++static GX_TYPES_INLINE f32 gx_to_single(f64 value) {
++    const f32 single = (f32)value;
++#if defined(__aarch64__)
++    const u64 magnitude = f64_bits(value) & 0x7FFFFFFFFFFFFFFFull;
++    if (magnitude - 0x380FFFFFE0000000ull < 0x20000000ull) {
++        u32 bits;
++        memcpy(&bits, &single, sizeof(bits));
++        if ((bits & 0x7FFFFFFFu) == 0) { /* flushed: round it an exponent up */
++            const f64 doubled = (f64)(f32)(value * 2.0);
++            if ((f64_bits(doubled) & 0x7FFFFFFFFFFFFFFFull) >= 0x3820000000000000ull)
++                return f32_value((bits & 0x80000000u) | 0x00800000u);
++        }
++    }
++#endif
++    return single;
++}
++
+ static GX_TYPES_INLINE u64 convert_to_double(u32 value) {
+     u64 x = value;
+     u64 exp = (x >> 23) & 0xFFu;
+@@ -141,7 +180,8 @@ static GX_TYPES_INLINE u64 convert_to_double(u32 value) {
+ 
+ static inline u32 convert_to_single(u64 x) {
+     u32 exp = (u32)((x >> 52) & 0x7FFu);
+-    if (exp > 896 || (x & ~0x8000000000000000ull) == 0) {
++    /* (A zero comes out right below, without a test of its own.) */
++    if (exp > 896) {
+         return (u32)(((x >> 32) & 0xC0000000u) | ((x >> 29) & 0x3FFFFFFFu));
+     } else if (exp >= 874) {
+         u32 t = (u32)(0x80000000u | ((x & 0x000FFFFFFFFFFFFFull) >> 21));
+@@ -156,7 +196,7 @@ static inline u32 convert_to_single(u64 x) {
+ 
+ static GX_TYPES_INLINE u32 convert_to_single_ftz(u64 x) {
+     u32 exp = (u32)((x >> 52) & 0x7FFu);
+-    if (exp > 896 || (x & ~0x8000000000000000ull) == 0)
++    if (exp > 896)
+         return (u32)(((x >> 32) & 0xC0000000u) | ((x >> 29) & 0x3FFFFFFFu));
+     return (u32)((x >> 32) & 0x80000000u);
+ }
+diff --git a/GXRuntime/src/core/cpu_interpreter_float.c b/GXRuntime/src/core/cpu_interpreter_float.c
+index a73f961..0c8e704 100644
+--- a/GXRuntime/src/core/cpu_interpreter_float.c
++++ b/GXRuntime/src/core/cpu_interpreter_float.c
+@@ -3,6 +3,7 @@
+ 
+ f64 ppc_approx_rsqrt(f64 value) {
+     u64 bits = f64_bits(value);
++    GX_OPAQUE_BITS(bits);
+     u64 mantissa = bits & 0x000FFFFFFFFFFFFFull;
+     u64 sign = bits & 0x8000000000000000ull;
+     s64 exponent = (s64)(bits & 0x7FF0000000000000ull);
+@@ -39,6 +40,7 @@ f64 ppc_approx_rsqrt(f64 value) {
+ 
+ f64 ppc_approx_reciprocal(f64 value) {
+     u64 bits = f64_bits(value);
++    GX_OPAQUE_BITS(bits);
+     u64 mantissa = bits & 0x000FFFFFFFFFFFFFull;
+     u64 sign = bits & 0x8000000000000000ull;
+     u64 exponent = bits & 0x7FF0000000000000ull;
+@@ -304,7 +306,7 @@ bool ppc_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single,
+                 result = f64_value(bits);
+             }
+         }
+-        result = (f64)(f32)result;
++        result = (f64)gx_to_single(result);
+     }
+ 
+     if (isnan(result)) {
+@@ -335,8 +337,10 @@ bool ppc_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single,
+         clear_fifr(cpu);
+     }
+ 
+-    if (negative && !isnan(result))
++    if (negative && !isnan(result)) {
++        GX_OPAQUE_F64(result);
+         result = -result;
++    }
+     set_fprf(cpu, single ? classify_f32((f32)result) : classify_f64(result));
+     *output = result;
+     return true;
+@@ -614,6 +618,7 @@ void ppc_fmadd_op(CPUState* cpu, u8 d, u8 a, u8 c, u8 b,
+         set_fprf(cpu, classify_f32(result));
+     } else {
+         f64 tmp = force_double(cpu, product.value);
++        GX_OPAQUE_F64(tmp);
+         f64 result = (negative && !isnan(tmp)) ? -tmp : tmp;
+         cpu->fpr[d] = result;
+         set_fprf(cpu, classify_f64(result));
