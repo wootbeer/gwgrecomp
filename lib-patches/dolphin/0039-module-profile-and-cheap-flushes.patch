@@ -1,0 +1,121 @@
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitCache.h b/Source/Core/Core/PowerPC/JitCommon/JitCache.h
+index b064a9f..f4f51c2 100644
+--- a/Source/Core/Core/PowerPC/JitCommon/JitCache.h
++++ b/Source/Core/Core/PowerPC/JitCommon/JitCache.h
+@@ -184,6 +184,11 @@ public:
+ 
+   void InvalidateICache(u32 address, u32 length, bool forced);
+   void InvalidateICacheLine(u32 address);
++  // Whether a block may have been compiled from this 32-byte line of memory.
++  bool LineMayHoldBlock(u32 physical_address) const
++  {
++    return valid_block.Test(physical_address / 32);
++  }
+   void ErasePhysicalRange(u32 address, u32 length);
+   void EraseSingleBlock(const JitBlock& block);
+ 
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
+index c9224d5..db14d9a 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
+@@ -122,6 +122,7 @@ private:
+   };
+ 
+   void OnICacheInvalidate(u32 address, u32 length);
++  bool LineHoldsNoCode(u32 address) const;
+   int ChunkIndexOf(u32 address);
+   bool IsForcedFallbackAddress(u32 address) const;
+   bool ChunkContainsHostCall(u32 index) const;
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
+index 6b14507..f4339f6 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
+@@ -355,9 +355,18 @@ void StaticRecompCore::HookSPRWrite(CPUState* cpu, u16 spr, u32 value, u32 cia)
+ void StaticRecompCore::HookCacheControl(CPUState* cpu, u8 operation, u32 ea, u32 cia)
+ {
+   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
++  auto& ppc = core->m_system.GetPPCState();
++  // Games flush their vertex and texture data in 32-byte steps, thousands a
++  // frame, and nothing below cares unless the line holds code.
++  if (operation != PPC_CACHE_ICBI && operation <= PPC_CACHE_DCBI && !ppc.m_enable_dcache &&
++      core->LineHoldsNoCode(ea))
++  {
++    if (core->m_lockstep_verifier->m_ls_journaling)
++      core->m_lockstep_verifier->m_ls_fallback_seen = true;
++    return;
++  }
+   ea = core->TranslateRelAddress(ea);
+   core->PropagateGuestMSR();
+-  auto& ppc = core->m_system.GetPPCState();
+   auto& mmu = core->m_system.GetMMU();
+ 
+   // As in HookInstructionFallback, where these ops used to go: a cache op's
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_SMC.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_SMC.cpp
+index 491c57e..5ec7405 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_SMC.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_SMC.cpp
+@@ -330,6 +330,32 @@ void StaticRecompCore::VerifyChunk(u32 index)
+   }
+ }
+ 
++// True when invalidating this 32-byte line would change nothing: no chunk of
++// the module covers it and the fallback JIT has compiled no block from it.
++bool StaticRecompCore::LineHoldsNoCode(u32 address) const
++{
++  if (!m_module_active || m_module->num_rel_modules != 0 || !m_fallback_jit ||
++      (m_guest.msr & 0x20) == 0)  // MSR[IR]
++  {
++    return false;
++  }
++  // As MMU::JitCache_TranslateAddress, for memory a BAT maps (all of a game's).
++  const u32 bat = m_mmu.GetIBATTable()[address >> PowerPC::BAT_INDEX_SHIFT];
++  if ((bat & PowerPC::BAT_MAPPED_BIT) == 0 ||
++      m_fallback_jit->GetBlockCache()->LineMayHoldBlock(
++          (bat & PowerPC::BAT_RESULT_MASK) | (address & (PowerPC::BAT_PAGE_SIZE - 1) & ~0x1fu)))
++  {
++    return false;
++  }
++  const int first = GetAddressLookupIndex(address & ~0x1fu);
++  if (first < 0 || static_cast<size_t>(first) + 8 > m_chunk_lookup_table.size())
++    return false;
++  int all = -1;
++  for (int i = 0; i < 8; ++i)
++    all &= m_chunk_lookup_table[first + i];
++  return all == -1;
++}
++
+ void StaticRecompCore::OnICacheInvalidate(u32 address, u32 length)
+ {
+   if (m_fallback_jit)
+diff --git a/module-template/CMakeLists.txt b/module-template/CMakeLists.txt
+index c8677ab..5e6e496 100644
+--- a/module-template/CMakeLists.txt
++++ b/module-template/CMakeLists.txt
+@@ -207,6 +207,27 @@ if(MSVC)
+ elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
+   target_compile_options(${MODULE_NAME} PRIVATE
+     -O${RECOMPCORE_MODULE_OPT_LEVEL} -ffp-contract=off -fno-fast-math)
++  # A profile of the game running (clang reads those of its own version and older):
++  # which paths of the generated code run, and how often. About a fifth less CPU
++  # for the game's thread. A function whose code has changed since is compiled
++  # without it.
++  set(RECOMPCORE_MODULE_PROFILE "" CACHE FILEPATH "Clang execution profile (.profdata) for the module")
++  if(RECOMPCORE_MODULE_PROFILE)
++    include(CheckCSourceCompiles)
++    set(CMAKE_REQUIRED_FLAGS "\"-fprofile-instr-use=${RECOMPCORE_MODULE_PROFILE}\"")
++    check_c_source_compiles("int main(void) { return 0; }" RECOMPCORE_MODULE_PROFILE_WORKS)
++    unset(CMAKE_REQUIRED_FLAGS)
++    if(RECOMPCORE_MODULE_PROFILE_WORKS)
++      target_compile_options(${MODULE_NAME} PRIVATE
++        "-fprofile-instr-use=${RECOMPCORE_MODULE_PROFILE}"
++        -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled)
++      set_property(SOURCE ${CHUNK_INPUTS} APPEND PROPERTY OBJECT_DEPENDS
++        "${RECOMPCORE_MODULE_PROFILE}")
++      message(STATUS "Module: compiled for the game's profile")
++    else()
++      message(WARNING "This clang can't read ${RECOMPCORE_MODULE_PROFILE}; building without it")
++    endif()
++  endif()
+ elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+   target_compile_options(${MODULE_NAME} PRIVATE
+     -O${RECOMPCORE_MODULE_OPT_LEVEL} -ffp-contract=off -fno-fast-math)

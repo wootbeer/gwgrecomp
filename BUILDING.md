@@ -41,6 +41,19 @@ make run
 - Options: `BACKEND=llvm` (needs LLVM 19/20), `TOOLCHAIN=gcc|clang`,
   `RUN_ARGS="--graphics OGL"`.
 
+### The module's profile
+
+`config/ModuleProfiles/RGLE7D.profdata` says which paths of the translated code
+run most (function names and counts, nothing from the game itself). Clang lays
+the code out for it, which takes about a fifth off the game's CPU use, and
+building takes no longer. Every build uses it when the compiler is clang: on
+Linux `make recompile` picks clang if it's installed, unless you pass
+`TOOLCHAIN=gcc`. GCC and MSVC can't read it.
+
+After a change to the recompiler that alters much of the generated code, record
+it again with `tools/module-profile.sh` (`build`, `play` a few times, `save`).
+Until then, functions that changed are built without it.
+
 ## Steam Deck
 
 In Desktop Mode, open Konsole, then:

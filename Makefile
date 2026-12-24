@@ -37,6 +37,8 @@ PORT_BIN     := $(MG_BUILD)/moderngekko-port
 DISC_TOOL    := $(MG_BUILD)/Binaries/dolphin-tool
 GAME_DIR     := game/$(GAME_ID)
 MODULES_DIR  := modules
+# Which paths of the game's code run most, for clang (BUILDING.md "Profile").
+PROFILE_ARGS := --module-profile config/ModuleProfiles/$(GAME_ID).profdata
 USER_DIR     ?= user
 
 .PHONY: help submodules android-submodules patches tools extract verify recompile user-settings run launch package clean-modules clean
@@ -103,7 +105,7 @@ verify:
 	 fi; echo "main.dol OK ($(GAME_ID))"
 
 recompile: verify
-	$(PORT_BIN) build $(GAME_DIR) --backend $(BACKEND) --toolchain $(TOOLCHAIN) --output $(MODULES_DIR)
+	$(PORT_BIN) build $(GAME_DIR) $(PROFILE_ARGS) --backend $(BACKEND) --toolchain $(TOOLCHAIN) --output $(MODULES_DIR)
 
 # Our default game settings (the Lambda unlock) and code list (the Hacks
 # page), unless the user has their own.
@@ -113,7 +115,7 @@ user-settings:
 	@[ -f $(USER_DIR)/Hacks/$(GAME_ID).txt ] || cp config/Hacks/$(GAME_ID).txt $(USER_DIR)/Hacks/
 
 run: verify user-settings
-	$(PORT_BIN) run $(GAME_DIR) --backend $(BACKEND) --toolchain $(TOOLCHAIN) --output $(MODULES_DIR) \
+	$(PORT_BIN) run $(GAME_DIR) $(PROFILE_ARGS) --backend $(BACKEND) --toolchain $(TOOLCHAIN) --output $(MODULES_DIR) \
 		-- --user-dir $(USER_DIR) $(RUN_ARGS)
 
 # The launcher keeps its settings in user/ beside it (portable mode), so it

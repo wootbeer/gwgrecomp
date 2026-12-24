@@ -843,3 +843,16 @@ first 10 seconds say how to open it. Also:
 Checked on Linux with software Vulkan: each kind of setting, 16:9, 21:9 and
 4:3 windows, touch rows, 3D, and online with one player changing settings.
 Not yet run on Windows (its window code is only compile-checked) or a phone.
+
+Less CPU for the game's thread (2026-12-24, ModernGekko/0067, dolphin/0039):
+- The module is built with a shipped clang profile (instrumented runs: title,
+  Drone Select, its morph, menus, levels 4 and 9). Game thread, ms a frame,
+  clang without / with it: title 10.75-11.7 / 8.6-9.7, level 4 15.8-17.7 /
+  13.4-14.2, level 9 18.7 / 14.9. Same build time. It has to be the binary form
+  (clang refuses the text one) and from the oldest clang in use, 18: newer ones
+  read it, older ones build without it.
+- Data-cache flushes (the game's vertex data, 32 bytes at a time) looked for code
+  to retire on every line: 7.5% of the thread, now 2%.
+- Checked: a player on the old GCC module and one on this one stay in step
+  online over 1800 controller reads. Not measured on a phone or on Windows.
+- Left: the grid's physics (0x80056A00), about 17% of the thread in play.

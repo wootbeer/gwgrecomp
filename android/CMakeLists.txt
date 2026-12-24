@@ -32,6 +32,8 @@ add_subdirectory("${_mg}" moderngekko)
 set(GAME_ID RGLE7D CACHE STRING "" FORCE)
 set(GENERATED_DIR "${GWG_GENERATED_DIR}" CACHE PATH "" FORCE)
 set(CHASSIS_ABI_DIR "${_mg}/vendor/dolphin/Source/Core/Core/PowerPC/StaticRecomp" CACHE PATH "" FORCE)
+get_filename_component(_profile "${_repo}/config/ModuleProfiles/RGLE7D.profdata" ABSOLUTE)
+set(RECOMPCORE_MODULE_PROFILE "${_profile}" CACHE FILEPATH "" FORCE)
 set(GXRUNTIME_DIR "${_mg}/vendor/dolphin/GXRuntime" CACHE PATH "" FORCE)
 add_subdirectory("${_mg}/vendor/dolphin/module-template" module)
 # Android installs only lib*.so from the APK.

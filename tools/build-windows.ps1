@@ -88,6 +88,8 @@ $DiscTool = @("$MgDir/Binary/x64/DolphinTool.exe", "$MgBuild/Binaries/DolphinToo
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $DiscTool) { $DiscTool = "$MgDir/Binary/x64/DolphinTool.exe" }
 $GameDir  = "game/$GameId"
+# Which paths of the game's code run most, for clang (BUILDING.md "Profile").
+$ModuleProfile = "config/ModuleProfiles/$GameId.profdata"
 $Modules  = 'modules'
 
 function Invoke-Checked([string]$exe, [string[]]$arguments) {
@@ -259,7 +261,7 @@ switch ($Step) {
     'recompile' {
         Build-Tools
         Test-Game
-        Invoke-Checked $PortBin @('build', $GameDir, '--backend', $Backend, '--toolchain', (Resolve-Toolchain), '--output', $Modules)
+        Invoke-Checked $PortBin @('build', $GameDir, '--module-profile', $ModuleProfile, '--backend', $Backend, '--toolchain', (Resolve-Toolchain), '--output', $Modules)
         # Files cl.exe failed on and how each was built in the end
         # (module-template/msvc_retry.py); /Od blocks run several times slower.
         $active = "$Modules/$GameId/active-module.txt"
@@ -282,7 +284,7 @@ switch ($Step) {
         Install-UserSettings $UserDir
         $extra = @('--user-dir', $UserDir)
         if ($RunArgs) { $extra += ($RunArgs -split ' ') }
-        Invoke-Checked $PortBin (@('run', $GameDir, '--backend', $Backend, '--toolchain', (Resolve-Toolchain), '--output', $Modules, '--') + $extra)
+        Invoke-Checked $PortBin (@('run', $GameDir, '--module-profile', $ModuleProfile, '--backend', $Backend, '--toolchain', (Resolve-Toolchain), '--output', $Modules, '--') + $extra)
     }
     'launch' {
         # The launcher keeps its settings in user\ beside it (portable mode).
