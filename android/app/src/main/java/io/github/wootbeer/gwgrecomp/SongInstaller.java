@@ -30,6 +30,17 @@ final class SongInstaller {
             throw new IOException("can't make " + folder);
         }
         File part = new File(folder, ".adding");
+        copy(context, uri, part, Long.MAX_VALUE);
+        if (!part.renameTo(new File(folder, name))) {
+            //noinspection ResultOfMethodCallIgnored
+            part.delete();
+            throw new IOException("can't save it");
+        }
+        return name;
+    }
+
+    /** Copies uri to part, or leaves nothing there and throws. */
+    static void copy(Context context, Uri uri, File part, long most) throws IOException {
         try (InputStream in = context.getContentResolver().openInputStream(uri);
                 OutputStream out = new FileOutputStream(part)) {
             if (in == null) {
@@ -38,6 +49,10 @@ final class SongInstaller {
             byte[] buffer = new byte[65536];
             int n;
             while ((n = in.read(buffer)) > 0) {
+                most -= n;
+                if (most < 0) {
+                    throw new IOException("it is too big");
+                }
                 out.write(buffer, 0, n);
             }
         } catch (IOException | RuntimeException e) {
@@ -45,11 +60,5 @@ final class SongInstaller {
             part.delete();
             throw e;
         }
-        if (!part.renameTo(new File(folder, name))) {
-            //noinspection ResultOfMethodCallIgnored
-            part.delete();
-            throw new IOException("can't save it");
-        }
-        return name;
     }
 }

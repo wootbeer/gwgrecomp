@@ -901,3 +901,13 @@ FPS counter, sticks, switching away (2026-12-24, ModernGekko/0072, dolphin/0042)
 - Checked with SDL's virtual gamepad, attached from gdb to the running game: a 27%
   push reads -0.21 in the game's controller data, 0 with a 30% dead zone; a full
   push reads -1 with both. Not tried with a real gamepad.
+
+Headphones, save backups (2026-12-24, ModernGekko/0073):
+- headphones.cpp: the Pro Logic II decoder's five channels through Brown and
+  Duda's structural head model (delay and one-pole shadow per ear). Measured with
+  the real decoder: noise on the left reaches the right ear 0.28 ms later and
+  11 dB down; the middle is 2 dB under plain stereo; in a level the loudness is
+  within 1 dB of stereo. 0.1% of a core.
+- tools/save_backup.cpp: Keep() at each start (moderngekko_run.cpp), List() and
+  Use() for the Gameplay page. A save is 5,568 bytes and starts with 7; anything
+  else is refused. A Wii's exported data.bin (encrypted) isn't read.

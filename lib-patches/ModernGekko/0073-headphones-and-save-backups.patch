@@ -1,0 +1,665 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 49ad774..14787fc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -508,7 +508,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     endif()
+     # The port's own sound output (src/runtime/native_audio.cpp) plays through SDL3 too.
+     # And the player's own music (custom_music.cpp); miniaudio.h comes with Dolphin's SFML.
+-    target_sources(moderngekko PRIVATE src/runtime/native_audio.cpp
++    target_sources(moderngekko PRIVATE src/runtime/native_audio.cpp src/runtime/headphones.cpp
+         src/runtime/custom_music.cpp src/runtime/music_decoders.c)
+     set_source_files_properties(src/runtime/custom_music.cpp src/runtime/music_decoders.c
+         PROPERTIES INCLUDE_DIRECTORIES
+@@ -588,14 +588,14 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         set_target_properties(moderngekko-run PROPERTIES OUTPUT_NAME main)
+         # The launcher's settings pages before the game (as the desktop launcher).
+         target_sources(moderngekko-run PRIVATE
+-            tools/launcher_android.cpp tools/settings_ui.cpp tools/leaderboard_view.cpp
++            tools/launcher_android.cpp tools/settings_ui.cpp tools/leaderboard_view.cpp tools/save_backup.cpp
+             tools/gpu_driver.cpp)
+         target_include_directories(moderngekko-run PRIVATE
+             "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Android")
+         target_link_libraries(moderngekko-run PRIVATE android log)
+     else()
+         # The launcher's look for the netplay lobby (settings_ui.cpp).
+-        target_sources(moderngekko-run PRIVATE tools/settings_ui.cpp tools/leaderboard_view.cpp)
++        target_sources(moderngekko-run PRIVATE tools/settings_ui.cpp tools/leaderboard_view.cpp tools/save_backup.cpp)
+         set_target_properties(moderngekko-run PROPERTIES
+             OUTPUT_NAME "${MODERNGEKKO_RUNNER_OUTPUT_NAME}")
+     endif()
+@@ -686,7 +686,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         tools/steam_shortcut.cpp
+         tools/frontend_config.cpp
+         tools/settings_ui.cpp
+-        tools/leaderboard_view.cpp
++        tools/leaderboard_view.cpp tools/save_backup.cpp
+         tools/netplay/http_get.cpp
+         tools/netplay/update_check.cpp
+         tools/dol_patch.cpp
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index ab05659..79bc0f4 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -104,6 +104,8 @@ struct AudioSettings
+   std::optional<int> sound_mode;
+   // Decode a game's Pro Logic II output to 5.1.
+   bool surround_decoder = false;
++  // Decode it for headphones: speakers around a model head (the native output only).
++  bool headphones = false;
+   // Play the sound through the port's own output (SDL3) instead of Dolphin's mixer and audio
+   // backends; falls back to Dolphin's if the device can't be opened. `backend` then names
+   // Dolphin's null backend, and `native_driver` the SDL driver in use.
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 3427d9d..55cc6a5 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1603,6 +1603,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+     options.music_volume = impl->config.audio.music_volume;
+     options.effects_volume = impl->config.audio.effects_volume;
+     options.surround = impl->config.audio.surround_decoder;
++    options.headphones = impl->config.audio.headphones;
+     std::string driver, error;
+     if (native_audio::Start(options, &driver, &error)) {
+       impl->config.audio.native_driver = driver.empty() ? "default" : driver;
+diff --git a/src/runtime/headphones.cpp b/src/runtime/headphones.cpp
+new file mode 100644
+index 0000000..4e8a733
+--- /dev/null
++++ b/src/runtime/headphones.cpp
+@@ -0,0 +1,72 @@
++#include "headphones.hpp"
++
++#include <cmath>
++#include <numbers>
++
++namespace moderngekko::native_audio
++{
++Headphones::Headphones(int rate)
++{
++  constexpr double kPi = std::numbers::pi;
++  constexpr double kHead = 0.0875, kSound = 343.0;  // its radius and the speed of sound, m and m/s
++  const double fs = rate;
++  // Degrees clockwise from ahead, as 5.1 speakers stand.
++  constexpr struct { int channel; double angle; } kPlaces[] = {
++      {0, -30}, {1, 30}, {2, 0}, {4, -110}, {5, 110}};
++  for (const auto& [channel, angle] : kPlaces)
++  {
++    // Both ears together add up to about what the two sides of plain stereo do.
++    Speaker speaker{channel, channel == 2 ? 0.80f : 0.92f, {}, {}};
++    for (int ear = 0; ear < 2; ++ear)
++    {
++      Path& path = speaker.ears[ear];
++      // The angle between the speaker and the way this ear points.
++      const double off = std::acos(std::cos((angle - (ear == 0 ? -90 : 90)) * kPi / 180));
++      // How much later than at the nearest point of the head.
++      const double late = off < kPi / 2 ? 1 - std::cos(off) : 1 + off - kPi / 2;
++      path.delay = static_cast<float>(late * kHead / kSound * fs);
++      // Highs: up to twice as loud facing the ear, a tenth at the head's far side.
++      // Over 0.87, or what is ahead (a game's most important sound) comes out dull.
++      const double alpha = (1.05 + 0.95 * std::cos(off * 180 / 150)) / 0.87;
++      const double w = 2 * kSound / kHead / (2 * fs);  // the pole, bilinear
++      path.b0 = static_cast<float>((alpha + w) / (1 + w));
++      path.b1 = static_cast<float>((w - alpha) / (1 + w));
++      path.a1 = static_cast<float>((w - 1) / (1 + w));
++      // The ear's own flap shades what is behind it.
++      if (std::abs(angle) > 90)
++        path.behind = static_cast<float>(1 - std::exp(-2 * kPi * 5000 / fs));
++    }
++    m_speakers.push_back(speaker);
++  }
++}
++
++void Headphones::Process(const float* surround, std::size_t frames, float* stereo)
++{
++  constexpr std::size_t kMask = std::tuple_size_v<decltype(Speaker::past)> - 1;
++  for (std::size_t i = 0; i < frames; ++i, surround += 6, stereo += 2)
++  {
++    // The low channel has no direction.
++    float out[2] = {surround[3] * 0.71f, surround[3] * 0.71f};
++    for (Speaker& speaker : m_speakers)
++    {
++      speaker.past[m_at & kMask] = surround[speaker.channel] * speaker.gain;
++      for (int ear = 0; ear < 2; ++ear)
++      {
++        Path& path = speaker.ears[ear];
++        const std::size_t whole = static_cast<std::size_t>(path.delay);
++        const float part = path.delay - static_cast<float>(whole);
++        const float in = speaker.past[(m_at - whole) & kMask] * (1 - part) +
++                         speaker.past[(m_at - whole - 1) & kMask] * part;
++        // The tiny constant keeps silence from turning into numbers too small to compute fast.
++        path.y = path.b0 * in + path.b1 * path.x - path.a1 * path.y + 1e-20f;
++        path.x = in;
++        path.smooth += path.behind * (path.y - path.smooth);
++        out[ear] += path.smooth;
++      }
++    }
++    ++m_at;
++    stereo[0] = out[0];
++    stereo[1] = out[1];
++  }
++}
++}  // namespace moderngekko::native_audio
+diff --git a/src/runtime/headphones.hpp b/src/runtime/headphones.hpp
+new file mode 100644
+index 0000000..2fecf28
+--- /dev/null
++++ b/src/runtime/headphones.hpp
+@@ -0,0 +1,37 @@
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <vector>
++
++namespace moderngekko::native_audio
++{
++// 5.1 for headphones: five speakers around a model head, each heard by both ears as a head would
++// let it through. The far ear hears it later (up to 0.65 ms) and duller, one behind duller still:
++// the model of Brown and Duda, "A Structural Model for Binaural Sound Synthesis" (1998).
++class Headphones
++{
++public:
++  explicit Headphones(int rate);
++  // Frames of 5.1 (left, right, centre, low, left behind, right behind) to stereo.
++  void Process(const float* surround, std::size_t frames, float* stereo);
++
++private:
++  struct Path  // one speaker to one ear
++  {
++    float delay = 0;                  // samples
++    float b0 = 1, b1 = 0, a1 = 0;     // the head's shadow, one pole and one zero
++    float x = 0, y = 0;               // its last input and output
++    float behind = 1, smooth = 0;     // a low-pass for what comes from behind the ear
++  };
++  struct Speaker
++  {
++    int channel;
++    float gain;
++    std::array<Path, 2> ears;
++    std::array<float, 128> past{};    // its last samples, a ring
++  };
++  std::vector<Speaker> m_speakers;
++  std::size_t m_at = 0;
++};
++}  // namespace moderngekko::native_audio
+diff --git a/src/runtime/native_audio.cpp b/src/runtime/native_audio.cpp
+index 6bb6ebf..39d8c48 100644
+--- a/src/runtime/native_audio.cpp
++++ b/src/runtime/native_audio.cpp
+@@ -1,4 +1,5 @@
+ #include "custom_music.hpp"
++#include "headphones.hpp"
+ #include "native_audio.hpp"
+ 
+ #include <SDL3/SDL.h>
+@@ -41,6 +42,7 @@ struct State
+   // Set from the in-game menu while the game plays (SetVolumes).
+   std::atomic<float> volume{1}, music{1}, effects{1};
+   std::unique_ptr<AudioCommon::SurroundDecoder> decoder;
++  std::unique_ptr<Headphones> headphones;  // the decoder's 5.1 to stereo
+   std::vector<s16> pending;     // stereo frames waiting for a full decoder block
+   std::vector<float> mixed;     // this frame, stereo
+   std::vector<float> song;      // its music
+@@ -230,11 +232,17 @@ void OnFrame(const float* effects, const float* game_music, int frames, int rate
+   for (float v : s.mixed)
+     s.pending.push_back(ToS16(v));
+   size_t used = 0;
++  s.mixed.resize(std::max<size_t>(s.mixed.size(), kSurroundBlock * 2));
+   while (s.pending.size() - used >= kSurroundBlock * 2)
+   {
+     s.decoder->PutFrames(s.pending.data() + used, kSurroundBlock);
+     s.decoded.resize(kSurroundBlock * 6);
+     s.decoder->ReceiveFrames(s.decoded.data(), kSurroundBlock);
++    if (s.headphones)
++    {
++      s.headphones->Process(s.decoded.data(), kSurroundBlock, s.mixed.data());
++      s.decoded.assign(s.mixed.begin(), s.mixed.begin() + kSurroundBlock * 2);
++    }
+     for (float& v : s.decoded)
+       v = SoftClip(v);
+     Queue(s, s.decoded.data(), s.decoded.size());
+@@ -257,9 +265,12 @@ bool Start(const Options& options, std::string* driver, std::string* error)
+   state->volume = Percent(options.volume);
+   state->music = Percent(options.music_volume);
+   state->effects = Percent(options.effects_volume);
+-  if (options.surround)
++  if (options.surround || options.headphones)
+   {
+-    state->channels = 6;
++    if (options.headphones)
++      state->headphones = std::make_unique<Headphones>(32000);
++    else
++      state->channels = 6;
+     state->decoder = std::make_unique<AudioCommon::SurroundDecoder>(32000, kSurroundBlock);
+   }
+   state->last_report = SDL_GetTicks();
+diff --git a/src/runtime/native_audio.hpp b/src/runtime/native_audio.hpp
+index 99820b0..dd907b9 100644
+--- a/src/runtime/native_audio.hpp
++++ b/src/runtime/native_audio.hpp
+@@ -15,6 +15,7 @@ struct Options
+   int music_volume = 100;    // percent, the music
+   int effects_volume = 100;  // percent, everything else
+   bool surround = false;     // decode Pro Logic II to 5.1
++  bool headphones = false;   // decode it, then play it as five speakers around a head would sound
+ };
+ 
+ // Opens the default output device and starts taking the game's sound. On success, `driver` is
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 0c83bda..9d31201 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -307,8 +307,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       config.skip_intro = value;
+     }
+     else if (key == "sound") {
+-      if (value != "stereo" && value != "surround" && value != "prologic")
+-        { error = "sound must be stereo, surround or prologic"; return false; }
++      if (value != "stereo" && value != "surround" && value != "headphones" &&
++          value != "prologic")
++        { error = "sound must be stereo, headphones, surround or prologic"; return false; }
+       config.sound = value;
+     }
+     else if (key == "audio_output") {
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 999044f..07129f9 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -12,6 +12,7 @@
+ #include "moderngekko/runtime.hpp"
+ #include "netplay_session.hpp"
+ #include "run_again.hpp"
++#include "save_backup.hpp"
+ #include "settings_ui.hpp"
+ 
+ #include "Common/FileUtil.h"
+@@ -150,7 +151,7 @@ void Usage() {
+                "[--controller <device>]...\n"
+                "       Settings for this run (config.ini is not changed):\n"
+                "       [--resolution <WxH>] [--fullscreen | --windowed]\n"
+-               "       [--aspect <auto|16:9|4:3|stretch|W:H>] [--sound <stereo|surround|prologic>]\n"
++               "       [--aspect <auto|16:9|4:3|stretch|W:H>] [--sound <stereo|headphones|surround|prologic>]\n"
+                "       [--audio-output <native|dolphin>] [--volume <0-100>]\n"
+                "       [--music-volume <0-100>] [--effects-volume <0-100>]\n"
+                "       [--vibration <0-100>] [--save-file <1-3>]\n"
+@@ -703,6 +704,7 @@ int RunMain(int argc, char **argv) {
+   SetGraphics(frontend_config, config.graphics);
+   config.audio.sound_mode = frontend_config.sound == "stereo" ? 1 : 2;
+   config.audio.surround_decoder = frontend_config.sound == "surround";
++  config.audio.headphones = frontend_config.sound == "headphones";
+   config.audio.native_output = frontend_config.audio_output == "native";
+   config.audio.volume = frontend_config.volume;
+   config.audio.music_volume = frontend_config.music_volume;
+@@ -724,6 +726,9 @@ int RunMain(int argc, char **argv) {
+     config.mod_directories.push_back(config.user_directory / "Mods");
+   }
+ 
++  if (!moderngekko::frontend::save_backup::Keep(config.user_directory, config.save_file))
++    std::cerr << "the save couldn't be backed up\n";
++
+ #ifdef MODERNGEKKO_WII_CLASSIC_CONTROLLERS
+   moderngekko::frontend::SetControlScheme(frontend_config.control_scheme);
+   if (!netplay_role)
+diff --git a/tools/save_backup.cpp b/tools/save_backup.cpp
+new file mode 100644
+index 0000000..3690e71
+--- /dev/null
++++ b/tools/save_backup.cpp
+@@ -0,0 +1,140 @@
++#include "save_backup.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <ctime>
++#include <fstream>
++#include <optional>
++
++namespace moderngekko::frontend::save_backup {
++namespace {
++namespace fs = std::filesystem;
++
++constexpr std::size_t kSaveSize = 5568; // always
++constexpr std::uint8_t kVersion[4] = {0, 0, 0, 7};
++constexpr std::size_t kKept = 20;
++
++using Bytes = std::vector<char>;
++
++std::optional<Bytes> Read(const fs::path &path) {
++  std::ifstream file(path, std::ios::binary);
++  Bytes bytes(kSaveSize + 1);
++  if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) && file.gcount() == 0)
++    return std::nullopt;
++  bytes.resize(static_cast<std::size_t>(file.gcount()));
++  if (bytes.size() != kSaveSize ||
++      !std::equal(std::begin(kVersion), std::end(kVersion), bytes.begin(),
++                  [](std::uint8_t a, char b) { return a == static_cast<std::uint8_t>(b); }))
++    return std::nullopt;
++  return bytes;
++}
++
++// Whole or not at all: under another name first.
++bool Write(const fs::path &path, const Bytes &bytes) {
++  std::error_code ec;
++  fs::create_directories(path.parent_path(), ec);
++  fs::path part = path;
++  part += ".part";
++  {
++    std::ofstream file(part, std::ios::binary | std::ios::trunc);
++    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
++    file.close();
++    if (!file) {
++      fs::remove(part, ec);
++      return false;
++    }
++  }
++  fs::rename(part, path, ec);
++  if (!ec)
++    return true;
++  std::error_code ignored;
++  fs::remove(part, ignored);
++  return false;
++}
++
++// "2026-12-24 213015.dat" as "2026-12-24 21:30"; "" for any other file, which
++// is the player's own and left alone.
++std::string When(const fs::path &path) {
++  const std::u8string wide = path.filename().u8string();
++  const std::string name(wide.begin(), wide.end());
++  constexpr std::string_view kShape = "0000-00-00 000000.dat";
++  if (name.size() != kShape.size())
++    return {};
++  for (std::size_t i = 0; i < name.size(); ++i)
++    if (kShape[i] == '0' ? name[i] < '0' || name[i] > '9' : name[i] != kShape[i])
++      return {};
++  return name.substr(0, 13) + ":" + name.substr(13, 2);
++}
++
++std::string Now() {
++  const std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
++  std::tm local{};
++#ifdef _WIN32
++  localtime_s(&local, &now);
++#else
++  localtime_r(&now, &local);
++#endif
++  char text[32];
++  std::strftime(text, sizeof(text), "%Y-%m-%d %H%M%S", &local);
++  return text;
++}
++} // namespace
++
++fs::path SavePath(const fs::path &user_directory, int save_file) {
++  return user_directory / (save_file > 1 ? "Wii-" + std::to_string(save_file) : "Wii") /
++         "title/00010000/52474c45/data/gwgsave.dat";
++}
++
++fs::path Folder(const fs::path &user_directory, int save_file) {
++  return user_directory / "SaveBackups" / std::to_string(save_file);
++}
++
++std::vector<Backup> List(const fs::path &user_directory, int save_file) {
++  std::vector<Backup> found;
++  std::error_code ec;
++  for (fs::directory_iterator it(Folder(user_directory, save_file), ec), end; !ec && it != end;
++       it.increment(ec))
++    if (std::string when = When(it->path()); !when.empty())
++      found.push_back({it->path(), std::move(when)});
++  std::ranges::sort(found, std::greater{}, &Backup::path);
++  return found;
++}
++
++bool Keep(const fs::path &user_directory, int save_file) {
++  const auto save = Read(SavePath(user_directory, save_file));
++  if (!save)
++    return true;
++  std::vector<Backup> have = List(user_directory, save_file);
++  if (!have.empty() && Read(have.front().path) == save)
++    return true;
++  if (!Write(Folder(user_directory, save_file) / (Now() + ".dat"), *save))
++    return false;
++  have = List(user_directory, save_file);
++  std::error_code ec;
++  for (std::size_t i = kKept; i < have.size(); ++i)
++    fs::remove(have[i].path, ec);
++  return true;
++}
++
++bool Use(const fs::path &user_directory, int save_file, const fs::path &source,
++         std::string *error) {
++  // Read before Keep, which may remove the oldest copy: this one, perhaps.
++  const auto save = Read(source);
++  if (!save) {
++    *error = "that isn't a Geometry Wars: Galaxies save (gwgsave.dat, USA)";
++    return false;
++  }
++  if (!Keep(user_directory, save_file)) {
++    *error = "couldn't keep a copy of the save in use, so it wasn't replaced";
++    return false;
++  }
++  if (!Write(SavePath(user_directory, save_file), *save)) {
++    *error = "couldn't write the save";
++    return false;
++  }
++  return true;
++}
++
++} // namespace moderngekko::frontend::save_backup
+diff --git a/tools/save_backup.hpp b/tools/save_backup.hpp
+new file mode 100644
+index 0000000..4b8bead
+--- /dev/null
++++ b/tools/save_backup.hpp
+@@ -0,0 +1,34 @@
++#pragma once
++
++#include <filesystem>
++#include <string>
++#include <vector>
++
++// Copies of the game's save, one made each time the game starts and the save
++// has changed: <user>/SaveBackups/<save file>/<date and time>.dat.
++namespace moderngekko::frontend::save_backup {
++
++struct Backup {
++  std::filesystem::path path;
++  std::string when; // "2026-12-24 21:30"
++};
++
++// save_file is the setting of that name, 1 to 3.
++std::filesystem::path SavePath(const std::filesystem::path &user_directory, int save_file);
++std::filesystem::path Folder(const std::filesystem::path &user_directory, int save_file);
++
++// Keeps a copy of the save, unless there is none, it isn't one the game makes
++// or it is the newest copy already. The oldest go past 20. False when a copy
++// was due and couldn't be made.
++bool Keep(const std::filesystem::path &user_directory, int save_file);
++
++// Newest first.
++std::vector<Backup> List(const std::filesystem::path &user_directory, int save_file);
++
++// Puts a save in place of the one in use, after keeping a copy of that. False
++// and why when it isn't Geometry Wars: Galaxies' save or can't be written; the
++// one in use is then as it was.
++bool Use(const std::filesystem::path &user_directory, int save_file,
++         const std::filesystem::path &source, std::string *error);
++
++} // namespace moderngekko::frontend::save_backup
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 9ead087..28c5e69 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -4,6 +4,8 @@
+ #include "leaderboard_view.hpp"
+ #include "moderngekko/menu.hpp"
+ 
++#include "save_backup.hpp"
++
+ #include <imgui.h>
+ #include <imgui_internal.h>
+ 
+@@ -47,7 +49,7 @@ struct Choice {
+ struct Setting {
+   enum class Kind {
+     Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend, GpuDriver, Look, Quality, Songs,
+-    Textures
++    Textures, Saves
+   };
+   Kind kind;
+   const char *label;
+@@ -297,9 +299,11 @@ const std::vector<Setting> &PageSettings(Page page) {
+        "MP3, OGG, FLAC or WAV files, copied into the Music folder. They play in a random order."},
+       AtStart(Pick("Speakers", &C::sound,
+            {{"stereo", "Stereo"},
++            {"headphones", "Headphones (surround)"},
+             {"surround", "Surround (5.1)"},
+             {"prologic", "Pro Logic II (for a receiver)"}},
+-           "Surround decodes the game's Pro Logic II mix to 5.1.")),
++           "Surround decodes the game's Pro Logic II mix to 5.1. Headphones puts those speakers "
++           "around your head (with the port's own sound output).")),
+       AtStart(Pick("Sound output", &C::audio_output,
+            {{"native", "The port's own"}, {"dolphin", "Dolphin's mixer"}},
+            "The port's own has the music and effects volumes.")),
+@@ -328,6 +332,10 @@ const std::vector<Setting> &PageSettings(Page page) {
+       AtStart(PickNumber("Save file", &C::save_file, {{"1", "1"}, {"2", "2"}, {"3", "3"}},
+                          "Three separate saves, each with its own progress, scores and save "
+                          "states. The first is the one you had.")),
++      {Setting::Kind::Saves, "Save backups",
++       "The save is copied each time the game starts with new progress; the last 20 are kept. "
++       "You can also bring one from Dolphin: gwgsave.dat, in its Wii folder under "
++       "title/00010000/52474c45/data."},
+       Pick("When you switch away", &C::background,
+            {{"play", "Keep playing"}, {"mute", "Mute"}, {"pause", "Pause"}},
+            "While another window is in front. An online game never pauses.", kDesktop),
+@@ -564,7 +572,8 @@ bool DrawControl(const Setting &setting, ConfigResult &config) {
+   case Setting::Kind::GpuDriver:
+   case Setting::Kind::Songs:
+   case Setting::Kind::Textures:
+-    return false; // DrawGpuDriver, DrawSongs, DrawTextures, which need the page's state
++  case Setting::Kind::Saves:
++    return false; // DrawGpuDriver, DrawSongs, DrawTextures, DrawSaves, which need the page's state
+   }
+   return false;
+ }
+@@ -870,6 +879,83 @@ void DrawTextures(SettingsState &state, const fs::path &user_directory) {
+     ImGui::TextWrapped("%s", state.textures_message.c_str());
+ }
+ 
++// The save backups row (save_backup.cpp): going back to one, or using a file.
++std::mutex g_save_mutex;
++std::string g_picked_save;
++
++void SDLCALL OnSavePicked(void *, const char *const *files, int) {
++  if (files && files[0]) {
++    std::lock_guard lock(g_save_mutex);
++    g_picked_save = files[0];
++  }
++}
++
++void DrawSaves(SettingsState &state, const ConfigResult &config, const fs::path &user_directory) {
++  const auto use = [&](const fs::path &source, const std::string &done) {
++    std::string error;
++    state.saves_message = save_backup::Use(user_directory, config.save_file, source, &error)
++                              ? done + " The one you had is kept here too."
++                              : "Not changed: " + error + ".";
++    state.saves_of = 0;
++  };
++  std::string picked;
++  {
++    std::lock_guard lock(g_save_mutex);
++    picked.swap(g_picked_save);
++  }
++  if (!picked.empty()) {
++#ifdef __ANDROID__
++    // A content:// address: the app's Java side copies it here first.
++    const fs::path folder = user_directory / "SaveBackups";
++    std::string name, error;
++    std::error_code ec;
++    fs::create_directories(folder, ec);
++    if (gpu_driver::CopyPicked("saveCopy", folder, picked, &name, &error)) {
++      use(folder / name, "Now using that save.");
++      fs::remove(folder / name, ec);
++    } else {
++      state.saves_message = "Couldn't read it: " + error;
++    }
++#else
++    use(fs::path(std::u8string(picked.begin(), picked.end())), "Now using that save.");
++#endif
++  }
++  if (state.saves_of != config.save_file || ImGui::GetTime() - state.saves_read_at > 5) {
++    if (state.saves_of != config.save_file)
++      state.save_chosen = 0;
++    state.saves_of = config.save_file;
++    state.saves_read_at = ImGui::GetTime();
++    state.saves.clear();
++    for (auto &backup : save_backup::List(user_directory, config.save_file))
++      state.saves.emplace_back(std::move(backup.path), std::move(backup.when));
++    if (state.save_chosen >= state.saves.size())
++      state.save_chosen = 0;
++  }
++  if (state.saves.empty()) {
++    ImGui::AlignTextToFramePadding();
++    ImGui::TextUnformatted("None yet");
++  } else {
++    if (ImGui::BeginCombo("##value", state.saves[state.save_chosen].second.c_str())) {
++      for (std::size_t i = 0; i < state.saves.size(); ++i) {
++        ImGui::PushID(static_cast<int>(i));
++        if (ImGui::Selectable(state.saves[i].second.c_str(), i == state.save_chosen))
++          state.save_chosen = i;
++        ImGui::PopID();
++      }
++      ImGui::EndCombo();
++    }
++    if (ImGui::Button("Go back to this one")) {
++      const auto [path, when] = state.saves[state.save_chosen];
++      use(path, "Back to the save of " + when + ".");
++    }
++    SameLineIfFits("Use a save file...");
++  }
++  if (ImGui::Button("Use a save file..."))
++    SDL_ShowOpenFileDialog(OnSavePicked, nullptr, nullptr, nullptr, 0, nullptr, false);
++  if (!state.saves_message.empty())
++    ImGui::TextWrapped("%s", state.saves_message.c_str());
++}
++
+ } // namespace
+ 
+ bool BeginRows(const char *id) {
+@@ -1085,6 +1171,8 @@ void DrawSettings(SettingsState &state, ConfigResult &config, const fs::path &us
+       DrawSongs(state, user_directory);
+     if (setting.kind == Setting::Kind::Textures)
+       DrawTextures(state, user_directory);
++    if (setting.kind == Setting::Kind::Saves)
++      DrawSaves(state, config, user_directory);
+     if (DrawControl(setting, config))
+       Save(state, user_directory, config);
+     RowHelp(setting.help);
+@@ -1755,7 +1843,8 @@ void InstallGameMenu(const ConfigResult &config, const std::filesystem::path &us
+       // Typed ones, and Android's own dialogs (drivers, touch controls).
+       if (!Offered(setting) || setting.kind == Setting::Kind::Path ||
+           setting.kind == Setting::Kind::GpuDriver || setting.kind == Setting::Kind::Songs ||
+-          setting.kind == Setting::Kind::Textures || (setting.on & kDesktop) == 0)
++          setting.kind == Setting::Kind::Textures || setting.kind == Setting::Kind::Saves ||
++          (setting.on & kDesktop) == 0)
+         continue;
+       // The host's choice online.
+       if (online && (setting.text == &C::aspect || setting.text == &C::skip_intro))
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+index 47d62de..ffca1f4 100644
+--- a/tools/settings_ui.hpp
++++ b/tools/settings_ui.hpp
+@@ -53,6 +53,12 @@ struct SettingsState {
+   double textures_read_at = 0;
+   int textures = 0;
+   std::string textures_message;
++  // The save backups row, the same way; for one save file.
++  int saves_of = 0;
++  double saves_read_at = 0;
++  std::vector<std::pair<std::filesystem::path, std::string>> saves;
++  std::size_t save_chosen = 0;
++  std::string saves_message;
+   // Netplay page: the text fields, filled from config once.
+   bool netplay_loaded = false;
+   std::array<char, 31> netplay_nickname{};

@@ -16,7 +16,7 @@ Status: early work. Plays on Windows and Linux (built from source); the Android 
 - Picture options: MSAA/SSAA, FXAA, anisotropic and forced texture filtering, upscaling filters, VSync, a smooth neon glow, sharpening, scanlines, a curved screen, an LCD grid, color correction and a CRT look, with one-press looks (done)
 - Lossless Scaling frame generation (2x to 4x, 120 to 240 fps) with your own copy of Lossless Scaling (PC, Vulkan) (done)
 - Stereoscopic 3D with depth by layer (stars behind, playfield on the screen, HUD in front): side by side for 3D TVs, full side by side for VR headsets and viewers, top and bottom, red/cyan, passive
-- Native sound output (SDL3, float) with separate music and effects volume, and 5.1 from the game's surround mix (done)
+- Native sound output (SDL3, float) with separate music and effects volume, and the game's surround mix as 5.1 or for headphones (done)
 - Your own music in place of the game's: MP3, OGG, FLAC or WAV files in the `Music` folder, for the levels, the menus or single tracks
 - Gamepad twin-stick, keyboard and mouse, Wii Remote pointer, touch controls on Android
 - In-game menu (the controller's Guide button, F10 or Android's Back; gamepad, keyboard, mouse or touch) with the launcher's settings: display, picture, 3D, sound, hacks and more, changed while the game runs where they can be; Play online to host or find a game, and online a Netplay page with the players, their ping, the input delay and the chat
@@ -32,6 +32,7 @@ Status: early work. Plays on Windows and Linux (built from source); the Android 
 - Portable by default: settings and saves next to the program (done)
 - Button and key remapping in the in-game menu, stick dead zone and swapped sticks (done)
 - Pauses when a gamepad disconnects, and if you like when you switch to another window (or just mutes); an FPS counter in the picture (done)
+- Save backups to go back to, and saves brought over from Dolphin (done)
 - Hacks page with Gecko codes to toggle (infinite lives, infinite bombs, weapon modifier, all galaxies open, plenty of Geoms, or your own) (done)
 - Up to 4 players on one PC, each with a gamepad or one on the keyboard, set on the launcher's Controls page
 - A launcher in the game's neon-on-black look, with big text for a TV across the room that grows with the window, laid out for 4:3, 16:9, ultrawide and phones; an About page with the version, an update check and links (done)

@@ -88,6 +88,26 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         }
     }
 
+    /**
+     * Called by the launcher with a save the player picked (Gameplay > Save backups): copies it
+     * into folder, where the launcher checks it. Answers "ok:NAME" or "error:WHY".
+     */
+    public static String saveCopy(String folder, String uri) {
+        try {
+            if (mSingleton == null) {
+                return "error:the app is not ready";
+            }
+            File copy = new File(folder, "picked.tmp");
+            // The game's save is 5568 bytes.
+            SongInstaller.copy(mSingleton, android.net.Uri.parse(uri), copy, 1 << 20);
+            return "ok:" + copy.getName();
+        } catch (Exception e) {
+            android.util.Log.w("gwgrecomp", "save not copied", e);
+            String why = e.getMessage();
+            return "error:" + (why != null ? why : e.toString());
+        }
+    }
+
     /** Called by the runner once the game has closed: "Restart the game" in the menu. */
     public static void restartGame() {
         if (mSingleton != null) {

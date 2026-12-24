@@ -324,6 +324,7 @@ to Surround. Set it with `sound=` under `[Audio]`:
 | `sound=` | |
 |-|-|
 | `stereo` (default) | Stereo. |
+| `headphones` | The game's surround mix, decoded and played as speakers around your head. For any headphones; needs the port's own sound output. |
 | `surround` | The game's surround mix, decoded to 5.1 for 5.1 speakers or headsets. |
 | `prologic` | Surround encoded in stereo, for an AV receiver that decodes Pro Logic II. |
 
@@ -427,6 +428,10 @@ hacks) is left out.
   the program may refuse old ones: the game's own save is the one to rely on.
 - **Screenshots:** F9 or the menu, into `user/ScreenShots` (the picture
   without menus or notices, at the resolution setting's size).
+- **Save backups:** each time the game starts with new progress, its save is
+  copied to `SaveBackups` in the user folder; the last 20 are kept. Gameplay >
+  Save backups goes back to one, or uses a save from Dolphin (`gwgsave.dat`).
+  The save it replaces is kept there too.
 - **Save files:** Gameplay > Save file picks one of three saves, from the next
   Play. File 1 is `user/Wii` and `user/StateSaves`, file 2 `user/Wii-2` and
   `user/StateSaves-2`, and so on. A hosted online game uses the host's

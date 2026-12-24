@@ -47,7 +47,7 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--stereo-depth <n>` | `stereo_depth` | `0` to `100`, default `20` |
 | `--stereo-convergence <n>` | `stereo_convergence` | `0` to `200`, default `100` |
 | `--stereo-swap` | `stereo_swap` | `true`, `false` |
-| `--sound <mode>` | `sound` | `stereo` (default), `surround`, `prologic` |
+| `--sound <mode>` | `sound` | `stereo` (default), `headphones`, `surround`, `prologic` |
 | `--audio-output <output>` | `audio_output` | `native` (default), `dolphin` |
 | `--volume <n>` | `volume` | `0` to `100`, default `100` |
 | `--own-music`, `--no-own-music` | `own_music` | your own songs from the `Music` folder in place of the game's; default on |
