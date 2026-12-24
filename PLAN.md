@@ -177,8 +177,10 @@ To do (Android unless noted):
   Windows, and the Windows script clones the submodules without CRLF
   conversion (falling back to whitespace-tolerant `git apply` for older
   clones).
-- To do: release packaging should ship `RGLE7D.ini` (Lambda) and `icon.png`
-  next to the program; Android icon sizes from `icons/app-512.png`.
+- **Release packaging** (2026-12-24, `tools/package.py`): the launcher, game
+  program and translated module in one folder, with the default settings
+  (`defaults/`, installed at the first start) and `icon.png`; players only
+  pick their disc. To do: Android icon sizes from `icons/app-512.png`.
 
 ## Hacks (2026-12-14)
 

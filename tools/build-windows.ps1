@@ -7,6 +7,7 @@
 #   tools\build-windows.ps1 extract -Rom "C:\path\to\Geometry Wars - Galaxies (USA).rvz"
 #   tools\build-windows.ps1 run
 #   tools\build-windows.ps1 launch      (the launcher: settings, Hacks page, netplay)
+#   tools\build-windows.ps1 package     (a zip for players, in dist\; recompile first)
 #
 # -Backend c|llvm (default c), -RunArgs "--graphics D3D12"
 # -Toolchain auto|clang|msvc: the compiler for the game module. auto (the
@@ -14,7 +15,7 @@
 # Compiler for Windows" component, or LLVM): minutes, where MSVC takes an hour.
 param(
     [Parameter(Position = 0, Mandatory = $true)]
-    [ValidateSet('submodules', 'patches', 'tools', 'extract', 'verify', 'recompile', 'run', 'launch')]
+    [ValidateSet('submodules', 'patches', 'tools', 'extract', 'verify', 'recompile', 'run', 'launch', 'package')]
     [string]$Step,
     [string]$Rom = '',
     [string]$Backend = 'c',
@@ -33,7 +34,7 @@ $ErrorActionPreference = 'Stop'
 # without cl.exe the script sets up Visual Studio's x64 developer shell itself
 # (vswhere finds it; needs "Desktop development with C++", whose "C++ CMake
 # tools for Windows" brings CMake and Ninja).
-$Compiles = $Step -in 'tools', 'recompile', 'run', 'launch'
+$Compiles = $Step -in 'tools', 'recompile', 'run', 'launch', 'package'
 # A "Developer PowerShell for VS" window defaults to the 32-bit compiler
 # (Hostx86\x86): it runs out of memory on the game code and builds a module the
 # 64-bit game can't load, so anything but Hostx64\x64 gets the x64 shell too.
@@ -77,6 +78,7 @@ if ((Test-Path $cache) -and -not (Select-String -Quiet -Path $cache -Pattern '^C
 
 $GameId   = 'RGLE7D'
 $DolSha1  = 'a09042346f63a1569fe51b5a6da8b65e2c4f31db'
+$DolSha256 = '58649fdf286dd9cfa04dc7f9c8b7e0f8faae0cdf62f03d11167312db815d0592'
 $MgDir    = 'lib/ModernGekko'
 $MgBuild  = 'build/moderngekko'
 $PortBin  = "$MgBuild/moderngekko-port.exe"
@@ -204,6 +206,7 @@ function Build-Tools {
         '-DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp',
         '-DMODERNGEKKO_FRONTEND_NAME=Geometry Wars: Galaxies',
         '-DMODERNGEKKO_DEFAULT_WINDOW_TITLE=Geometry Wars: Galaxies',
+        "-DMODERNGEKKO_REQUIRED_DISC_ID=$GameId", "-DMODERNGEKKO_REQUIRED_DOL_SHA256=$DolSha256",
         "-DMODERNGEKKO_LEADERBOARD_URL=$LeaderboardUrl",
         "-DMODERNGEKKO_MATCHMAKER_URL=$MatchmakerUrl",
         "-DMODERNGEKKO_APP_VERSION=$((Get-Content VERSION -Raw).Trim())",
@@ -220,6 +223,9 @@ function Build-Tools {
         # The .exe and window icon (tools/make-icon.py makes icons/app.res).
         "-DMODERNGEKKO_APP_ICON_RES=$((Resolve-Path 'icons/app.res').Path -replace '\\', '/')")
     Invoke-Checked cmake @('--build', $MgBuild, '--target', 'moderngekko-port', 'moderngekko-run', 'moderngekko-launcher', 'dolphin-tool')
+    # The game's settings, put in the user folder at the first start.
+    New-Item -ItemType Directory -Force "$MgBuild/defaults" | Out-Null
+    Copy-Item -Recurse -Force 'config/GameSettings', 'config/Hacks' "$MgBuild/defaults/"
     # The programs under their old names, from builds before the rename.
     Remove-Item -Force -ErrorAction SilentlyContinue "$MgBuild/moderngekko-run.exe", "$MgBuild/moderngekko-run.pdb", "$MgBuild/ModernGekko.exe"
 }
@@ -292,5 +298,11 @@ switch ($Step) {
         if (-not $module -or -not (Test-Path $module)) { throw 'No module yet; run: tools\build-windows.ps1 recompile' }
         $env:STATICRECOMP_MODULE = (Resolve-Path $module).Path
         Invoke-Checked "$MgBuild/gwgrecomp.exe" @()
+    }
+    'package' {
+        Build-Tools
+        $python = Get-Command py, python -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $python) { throw 'Python 3 was not found.' }
+        Invoke-Checked $python.Source @('tools/package.py')
     }
 }

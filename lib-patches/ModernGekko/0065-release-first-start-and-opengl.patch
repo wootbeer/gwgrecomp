@@ -1,0 +1,214 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 191c883..e7c1f1c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -151,7 +151,12 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     set(ENABLE_HWDB OFF CACHE BOOL "" FORCE)
+     set(ENABLE_EVDEV OFF CACHE BOOL "" FORCE)
+     set(ENABLE_WAYLAND ON CACHE BOOL "" FORCE)
+-    set(ENABLE_EGL OFF CACHE BOOL "" FORCE)
++    # OpenGL windows on Linux go through EGL (Dolphin has no GLX any more).
++    if(APPLE OR WIN32)
++        set(ENABLE_EGL OFF CACHE BOOL "" FORCE)
++    else()
++        set(ENABLE_EGL ON CACHE BOOL "" FORCE)
++    endif()
+     set(USE_SYSTEM_SDL3 OFF CACHE BOOL "" FORCE)
+     if(ANDROID)
+         # Dolphin's core hosted in our own SDL app, not Dolphin's Java app:
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 7f6d2ab..ee92079 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -231,7 +231,11 @@ const std::vector<ResolutionOption> &SupportedResolutions() {
+ const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends() {
+   static const std::vector<GraphicsBackendOption> backends = {
+       {"Vulkan", "Vulkan"},
++#ifdef __ANDROID__
++      {"OpenGL ES", "OGL"},
++#else
+       {"OpenGL", "OGL"},
++#endif
+ #if defined(_WIN32) && defined(_MSC_VER)
+       {"Direct3D 11", "D3D"},
+       {"Direct3D 12", "D3D12"},
+@@ -1046,6 +1050,21 @@ std::filesystem::path ChooseUserDirectory(const std::filesystem::path &executabl
+   return profile_directory;
+ }
+ 
++void InstallDefaults(const std::filesystem::path &executable_directory,
++                     const std::filesystem::path &user_directory) {
++  for (const char *folder : {"GameSettings", "Hacks"}) {
++    std::error_code ec;
++    const std::filesystem::path to = user_directory / folder;
++    for (std::filesystem::directory_iterator it(executable_directory / "defaults" / folder, ec), end;
++         !ec && it != end; it.increment(ec)) {
++      std::error_code copy_error;
++      std::filesystem::create_directories(to, copy_error);
++      std::filesystem::copy_file(it->path(), to / it->path().filename(),
++                                 std::filesystem::copy_options::skip_existing, copy_error);
++    }
++  }
++}
++
+ double WideAspect(const std::string &aspect) {
+   if (aspect == "auto")
+     return -1;
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index b1a7449..3de29b8 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -171,6 +171,12 @@ std::filesystem::path ChooseUserDirectory(const std::filesystem::path &executabl
+                                           const std::filesystem::path &profile_directory,
+                                           bool force_portable);
+ 
++// First run: puts the port's own settings for the game (GameSettings and Hacks,
++// from the defaults folder beside the program) in the user folder. Files that
++// are there already are left alone.
++void InstallDefaults(const std::filesystem::path &executable_directory,
++                     const std::filesystem::path &user_directory);
++
+ // The leaderboard server: config.leaderboard_url, or the one built in
+ // (MODERNGEKKO_LEADERBOARD_URL; none by default). Empty: no server.
+ std::string LeaderboardUrl(const ConfigResult &config);
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index 2c7bdd3..c17f96d 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -91,7 +91,7 @@ std::string RequiredGameError(const moderngekko::GameMetadata& metadata)
+ #endif
+ #ifdef MODERNGEKKO_REQUIRED_DOL_SHA256
+   if (metadata.dol_sha256 != MODERNGEKKO_REQUIRED_DOL_SHA256)
+-    return "main DOL does not match the pinned release";
++    return "this copy of the game was changed or is another version; use an unmodified disc image";
+ #endif
+ #ifdef MODERNGEKKO_REQUIRED_REL_SHA256
+   if (metadata.rel_sha256 != MODERNGEKKO_REQUIRED_REL_SHA256)
+@@ -252,13 +252,29 @@ bool WriteDefaultGame(const fs::path& user_directory, const fs::path& release_di
+   return true;
+ }
+ 
+-std::vector<fs::path> FindDiscImages()
++// The player's disc images: beside the program first, then in Documents.
++std::vector<fs::path> FindDiscImages(const fs::path& release_directory)
+ {
+-  std::vector<fs::path> images;
++  const auto is_image = [](const fs::path& path)
++  {
++    std::string extension = path.extension().string();
++    std::ranges::transform(extension, extension.begin(),
++                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++    return extension == ".wbfs" || extension == ".iso" || extension == ".rvz";
++  };
++  std::vector<fs::path> beside, images;
+   std::error_code ec;
++  for (fs::directory_iterator it(release_directory, ec), last; !ec && it != last; it.increment(ec))
++  {
++    std::error_code file_error;
++    if (it->is_regular_file(file_error) && is_image(it->path()))
++      beside.push_back(it->path());
++  }
++  std::ranges::sort(beside);
++  ec.clear();
+   const fs::path documents = DocumentsDirectory();
+   if (!fs::is_directory(documents, ec))
+-    return images;
++    return beside;
+   fs::recursive_directory_iterator iterator(documents,
+                                             fs::directory_options::skip_permission_denied, ec);
+   const fs::recursive_directory_iterator end;
+@@ -266,20 +282,15 @@ std::vector<fs::path> FindDiscImages()
+   {
+     if (iterator.depth() > 4)
+       iterator.disable_recursion_pending();
+-    if (iterator->is_regular_file(ec))
+-    {
+-      std::string extension = iterator->path().extension().string();
+-      std::ranges::transform(extension, extension.begin(),
+-                             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+-      if (extension == ".wbfs" || extension == ".iso" || extension == ".rvz")
+-        images.push_back(iterator->path());
+-    }
++    if (iterator->is_regular_file(ec) && is_image(iterator->path()))
++      images.push_back(iterator->path());
+     iterator.increment(ec);
+     if (ec)
+       ec.clear();
+   }
+   std::ranges::sort(images);
+-  return images;
++  beside.insert(beside.end(), images.begin(), images.end());
++  return beside;
+ }
+ 
+ std::optional<fs::path> PrepareDisc(const fs::path& image, const fs::path& user_directory,
+@@ -379,8 +390,8 @@ bool ExtractDisc(const fs::path& image, const fs::path& user_directory,
+     return fail("the selected image has an invalid disc ID");
+ #ifdef MODERNGEKKO_REQUIRED_DISC_ID
+   if (disc_id != MODERNGEKKO_REQUIRED_DISC_ID)
+-    return fail("this frontend requires disc ID " MODERNGEKKO_REQUIRED_DISC_ID "; selected " +
+-                disc_id);
++    return fail("This disc is " + disc_id + ". The game needed is " MODERNGEKKO_FRONTEND_NAME
++                " with disc ID " MODERNGEKKO_REQUIRED_DISC_ID ".");
+ #endif
+ #ifdef MODERNGEKKO_PORTABLE_DEFAULT_GAME
+   const fs::path games_directory = release_directory;
+@@ -534,6 +545,7 @@ int main(int argc, char** argv)
+     return success ? 0 : 1;
+   }
+ 
++  moderngekko::frontend::InstallDefaults(release_directory, user_directory);
+   auto config = moderngekko::frontend::LoadConfig(user_directory, true);
+   if (!config)
+   {
+@@ -583,7 +595,7 @@ int main(int argc, char** argv)
+   ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+   ImGui_ImplSDLRenderer3_Init(renderer);
+ 
+-  std::vector<fs::path> images = FindDiscImages();
++  std::vector<fs::path> images = FindDiscImages(release_directory);
+   std::optional<fs::path> selected_image = images.empty() ? std::nullopt : std::optional(images[0]);
+   fs::path current_game = ReadDefaultGame(user_directory, release_directory);
+   bool current_dol_changed = false;
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 3199554..86f7a3a 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -616,6 +616,7 @@ int RunMain(int argc, char **argv) {
+     config.user_directory =
+         ChooseUserDirectory(executable_directory, force_portable);
+   moderngekko::frontend::crash_report::SetUserDirectory(config.user_directory);
++  moderngekko::frontend::InstallDefaults(executable_directory, config.user_directory);
+   if (config.game_root.empty())
+     config.game_root =
+         ReadDefaultGame(config.user_directory, executable_directory);
+@@ -980,8 +981,8 @@ int RunMain(int argc, char **argv) {
+     std::cerr << "runtime failed: " << result.error->message << '\n';
+ #ifdef __ANDROID__
+     const char *const advice = "If you chose a GPU driver on the Advanced page, the next start goes "
+-                               "back to the phone's own. Otherwise this GPU may be missing something "
+-                               "the game needs.";
++                               "back to the phone's own. Otherwise try the other Graphics backend "
++                               "there.";
+ #else
+     const char *const advice = "Update your graphics driver, or choose another Graphics backend on "
+                                "the launcher's Advanced page.";
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index f4d4e0a..17f5660 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -272,7 +272,13 @@ const std::vector<Setting> &PageSettings(Page page) {
+   };
+   static const std::vector<Setting> advanced = {
+       AtStart({Setting::Kind::Backend, "Graphics backend",
+-               "Try Direct3D 11 on older Intel graphics.", kDesktop}),
++#if defined(__ANDROID__)
++               "Try OpenGL ES if the game doesn't start or draws wrongly."}),
++#elif defined(_WIN32)
++               "Try Direct3D 11 on older Intel graphics."}),
++#else
++               "Try OpenGL if Vulkan doesn't start or draws wrongly."}),
++#endif
+       AtStart(Pick("Frame generation", &C::framegen,
+            {{"off", "Off"}, {"2x", "2x"}, {"3x", "3x"}, {"4x", "4x"}},
+            "Lossless Scaling's, with your own Lossless.dll. Vulkan only.", kDesktop)),

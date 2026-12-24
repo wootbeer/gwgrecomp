@@ -36,6 +36,11 @@ You need your own disc image of Geometry Wars: Galaxies (USA), RGLE7D
 (ISO, RVZ or WBFS). Its `main.dol` has SHA-1
 `a09042346f63a1569fe51b5a6da8b65e2c4f31db`.
 
+## Installing a release
+Unpack it, start `gwgrecomp` and pick your disc image. Its files are unpacked
+once, then Play starts the game. There is nothing to compile. (No release is
+out yet.)
+
 ## Building
 See [BUILDING.md](BUILDING.md).
 

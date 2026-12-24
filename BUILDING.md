@@ -9,7 +9,7 @@ this repository.
 ```bash
 sudo apt-get install -y git ninja-build build-essential pkg-config cmake \
   libevdev-dev libudev-dev libsystemd-dev libbluetooth-dev libasound2-dev \
-  libpulse-dev libgl1-mesa-dev libxrandr-dev libxi-dev libx11-dev libxext-dev \
+  libpulse-dev libgl1-mesa-dev libegl-dev libxrandr-dev libxi-dev libx11-dev libxext-dev \
   libxcursor-dev libxss-dev libxtst-dev libdbus-1-dev libgtk-3-dev \
   wayland-protocols libwayland-dev libxkbcommon-dev libdecor-0-dev libvulkan-dev
 ```
@@ -423,10 +423,29 @@ The server is a small Cloudflare Worker in `leaderboard/`, which anyone can
 deploy on Cloudflare's free plan; its README has the steps and the API.
 **Open the leaderboards** on the Online page shows the boards in a browser.
 
+## Packing a release for players
+
+Players don't build anything. After the recompile step, this packs the
+launcher, the game program and the translated game code:
+
+```powershell
+.\tools\build-windows.ps1 package
+```
+
+or `make package` on Linux. It writes `dist/gwgrecomp-v<version>-windows-x64.zip`
+(or `-linux-x86_64.tar.gz`). The player unpacks it, starts `gwgrecomp` and
+picks their own disc image; its files are unpacked once, then Play starts the
+game. The disc's files are never packed, but the game's program code is in
+there in translated form, as in other recompilations' releases. A Linux
+package needs at least the glibc of the system that built it.
+
+`VERSION` names the release; the launcher's update check expects the GitHub
+release's tag to be `v<VERSION>`.
+
 ## Lambda without a DS
 
-Lambda opens when you sync with the DS game. `make run` (and
-`build-windows.ps1 run`) put `user/GameSettings/RGLE7D.ini` in place, which
+Lambda opens when you sync with the DS game. The first start (the launcher's
+or the game's) puts `user/GameSettings/RGLE7D.ini` in place, which
 marks the sync as done, so Lambda is open on the galaxy map. To keep it
 locked, delete the line under `[OnFrame_Enabled]` in that file before the
 game saves (once saved, it stays unlocked in that save).

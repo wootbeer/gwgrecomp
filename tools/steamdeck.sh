@@ -62,7 +62,7 @@ inbox sudo apt-get update -q
 inbox sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
   git python3 ninja-build build-essential pkg-config cmake \
   libevdev-dev libudev-dev libsystemd-dev libbluetooth-dev libasound2-dev \
-  libpulse-dev libgl1-mesa-dev libxrandr-dev libxi-dev libx11-dev libxext-dev \
+  libpulse-dev libgl1-mesa-dev libegl-dev libxrandr-dev libxi-dev libx11-dev libxext-dev \
   libxcursor-dev libxss-dev libxtst-dev libdbus-1-dev libgtk-3-dev \
   wayland-protocols libwayland-dev libxkbcommon-dev libdecor-0-dev libvulkan-dev
 
@@ -91,7 +91,9 @@ for kind in game launcher; do
 # or in the $BOX distrobox if this SteamOS is too old for the build.
 ROOT="$ROOT"
 BUILD="\$ROOT/build/moderngekko"
-MODULE=\$(ls "\$ROOT"/modules/$GAME_ID/*/g${GAME_ID}_recomp.so 2>/dev/null | head -1)
+MODULE=\$(head -1 "\$ROOT/modules/$GAME_ID/active-module.txt" 2>/dev/null)
+case "\$MODULE" in ""|/*) ;; *) MODULE="\$ROOT/\$MODULE" ;; esac
+[ -f "\$MODULE" ] || MODULE=\$(ls -t "\$ROOT"/modules/$GAME_ID/*/g${GAME_ID}_recomp.so 2>/dev/null | head -1)
 [ -n "\$MODULE" ] || { echo "no recompiled module; run tools/steamdeck.sh" >&2; exit 1; }
 export STATICRECOMP_MODULE="\$MODULE"
 WRAP=()

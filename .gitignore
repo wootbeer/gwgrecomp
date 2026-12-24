@@ -22,6 +22,7 @@ modules/
 # Build output
 build/
 build-*/
+dist/
 out/
 *.o
 *.obj

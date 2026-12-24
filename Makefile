@@ -9,6 +9,8 @@
 # BACKEND=c|llvm (default c), TOOLCHAIN=auto|gcc|clang, RUN_ARGS="--graphics Vulkan"
 
 GAME_ID      := RGLE7D
+# main.dol of the only version the recompiled code is made from.
+DOL_SHA256 := 58649fdf286dd9cfa04dc7f9c8b7e0f8faae0cdf62f03d11167312db815d0592
 DOL_SHA1     := a09042346f63a1569fe51b5a6da8b65e2c4f31db
 
 BUILD_TYPE   ?= Release
@@ -37,7 +39,7 @@ GAME_DIR     := game/$(GAME_ID)
 MODULES_DIR  := modules
 USER_DIR     ?= user
 
-.PHONY: help submodules android-submodules patches tools extract verify recompile user-settings run launch clean-modules clean
+.PHONY: help submodules android-submodules patches tools extract verify recompile user-settings run launch package clean-modules clean
 
 help:
 	@sed -n '2,10p' Makefile | sed 's/^# \{0,1\}//'
@@ -67,6 +69,7 @@ tools: patches
 		-DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON \
 		-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON -DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp \
 		-DMODERNGEKKO_FRONTEND_NAME="$(GAME_NAME)" -DMODERNGEKKO_DEFAULT_WINDOW_TITLE="$(GAME_NAME)" \
+		-DMODERNGEKKO_REQUIRED_DISC_ID=$(GAME_ID) -DMODERNGEKKO_REQUIRED_DOL_SHA256=$(DOL_SHA256) \
 		-DMODERNGEKKO_LEADERBOARD_URL="$(LEADERBOARD_URL)" \
 		-DMODERNGEKKO_MATCHMAKER_URL="$(MATCHMAKER_URL)" \
 		-DMODERNGEKKO_APP_VERSION="$(APP_VERSION)" -DMODERNGEKKO_RELEASES_REPO="$(RELEASES_REPO)" \
@@ -75,6 +78,8 @@ tools: patches
 	cmake --build $(MG_BUILD) --target moderngekko-port moderngekko-run moderngekko-launcher dolphin-tool -j$(JOBS)
 	@# The window icon (X11 reads icon.png beside the program).
 	cp icons/app.png $(MG_BUILD)/icon.png
+	@# The game's settings, put in the user folder at the first start.
+	mkdir -p $(MG_BUILD)/defaults && cp -r config/GameSettings config/Hacks $(MG_BUILD)/defaults/
 
 extract: | $(DISC_TOOL)
 	@if [ -z "$(ROM)" ]; then echo "error: pass ROM=/path/to/your/disc (ISO, RVZ, WBFS...)" >&2; exit 1; fi
@@ -125,3 +130,8 @@ clean-modules:
 
 clean: clean-modules
 	rm -rf build
+
+# A release for players: the translated game included, nothing to compile.
+# See tools/package.py for what is in it.
+package: tools
+	python3 tools/package.py
