@@ -70,6 +70,31 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         }
     }
 
+    /**
+     * Called by the launcher with a texture pack the player picked (Display > Textures): unpacks
+     * it into folder. Answers "ok:NAME" or "error:WHY".
+     */
+    public static String texturePackInstall(String folder, String uri) {
+        try {
+            if (mSingleton == null) {
+                return "error:the app is not ready";
+            }
+            return "ok:" + TexturePackInstaller.install(mSingleton, new File(folder),
+                    android.net.Uri.parse(uri));
+        } catch (Exception e) {
+            android.util.Log.w("gwgrecomp", "texture pack not added", e);
+            String why = e.getMessage();
+            return "error:" + (why != null ? why : e.toString());
+        }
+    }
+
+    /** Called by the runner once the game has closed: "Restart the game" in the menu. */
+    public static void restartGame() {
+        if (mSingleton != null) {
+            RelaunchActivity.restart(mSingleton);
+        }
+    }
+
     /** SDL is linked into libmain.so, so that is the only library to load. */
     @Override
     protected String[] getLibraries() {
@@ -81,7 +106,10 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
     protected String[] getArguments() {
         File files = getFilesDir();
         String libs = getApplicationInfo().nativeLibraryDir;
-        return new String[] {
+        // Restarted from the in-game menu: straight to the game.
+        boolean play = getIntent() != null
+                && getIntent().getBooleanExtra(RelaunchActivity.EXTRA_PLAY, false);
+        String[] arguments = {
             "--sys-dir", new File(files, "Sys").getPath(),
             "--game", new File(files, "game/RGLE7D").getPath(),
             "--module", new File(libs, "libgRGLE7D_recomp.so").getPath(),
@@ -89,6 +117,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             "--fullscreen",
             "--launcher",
         };
+        return play ? java.util.Arrays.copyOf(arguments, arguments.length - 1) : arguments;
     }
 
     @Override

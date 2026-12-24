@@ -417,6 +417,15 @@ hacks) is left out.
   Play. File 1 is `user/Wii` and `user/StateSaves`, file 2 `user/Wii-2` and
   `user/StateSaves-2`, and so on. A hosted online game uses the host's
   current file.
+- **Restart the game:** in the in-game menu, for the settings that need it.
+- **Texture packs:** unpack one into `user/Textures`, in a folder of any name
+  (Android: Display > Textures > Add a pack, a zip). Dolphin's format: PNG or
+  DDS files named `tex1_...`. Display > Texture pack turns them off and on, also
+  while playing. To make one, Advanced > Save the game's textures writes each
+  texture the game shows to `user/Dump/Textures`; change the picture and keep
+  the name.
+- **Android logs:** long-press the app icon > Share log. After a crash the app
+  offers it at the next start. IP addresses are left out.
 - **Vibration:** Controls > Vibration, 0 (off) to 100.
 - **Add to Steam** (launcher, Windows and Linux; shown when Steam is
   installed): adds the launcher as a non-Steam game with our own artwork

@@ -26,6 +26,8 @@ Status: early work. Plays on Windows and Linux (built from source); the Android 
 - True widescreen and ultrawide (more of the playfield, nothing stretched), and 4:3 (done)
 - Skip the safety and logo screens with a button press, or automatically (done)
 - Save states in the in-game menu (F5 / F8), screenshots (F9), three save files, vibration strength (done)
+- Texture packs, with an option to save the game's textures for making one (done)
+- Restart from the in-game menu; Android can share its log for bug reports (done)
 - Add to Steam from the launcher, with our own artwork (done)
 - Portable by default: settings and saves next to the program (done)
 - Button and key remapping in the in-game menu (done)

@@ -18,6 +18,8 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--aspect <shape>` | `aspect` | `auto` (default: true widescreen at the window's shape), `21:9` or any shape of 16:9 or wider, `16:9`, `4:3`, `stretch` |
 | `--scale <1-12>` | `resolution` | the internal resolution as a multiple of the Wii's 640x528 |
 | `--antialiasing <mode>` | `antialiasing` | `off`, `msaa2`, `msaa4` (default), `msaa8`, `ssaa2`, `ssaa4`, `ssaa8` |
+| `--texture-pack`, `--no-texture-pack` | `texture_pack` | texture packs in the `Textures` folder, default on |
+| `--dump-textures`, `--no-dump-textures` | `dump_textures` | saves the game's textures to `Dump/Textures`, default off |
 | `--fxaa`, `--no-fxaa` | `fxaa` | `true`, `false` |
 | `--frame-rate <n>` | `frame_rate` | `60` (default), `30`: every other frame is drawn, the game's speed is the same |
 | `--shader-compile <mode>` | `shader_compile` | `ubershaders` (default), `background` (new effects are left out until their shader is ready), `wait` |

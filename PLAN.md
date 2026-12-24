@@ -869,3 +869,12 @@ ModernGekko/0069, dolphin/0040):
   the host's bests as their own; joiners send nothing now.
 - tools/steam_shortcut.cpp from our Worms Armageddon port. Checked against a made
   up Steam folder only, not a real Steam.
+
+Restart, texture packs, Android logs (2026-12-24, ModernGekko/0070,
+dolphin/0041):
+- Restart the game in the menu: run_again.cpp on a PC; on Android
+  RelaunchActivity, which waits for the game's process to end (from ortarecomp).
+- Texture packs: Dolphin's custom textures, any folder in user/Textures. Checked
+  with the game's own textures dumped, recoloured and loaded back.
+- Android: Share log and the offer after a crash (from ortarecomp). Builds; not
+  tried on a phone.

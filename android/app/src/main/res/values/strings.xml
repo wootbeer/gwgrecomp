@@ -8,4 +8,8 @@
     <string name="setup_preparing">Preparing…</string>
     <string name="setup_wrong_disc">This is not Geometry Wars: Galaxies (USA, RGLE7D): its main.dol does not match.</string>
     <string name="setup_failed">Could not read the disc image: %1$s</string>
+    <string name="share_log">Share log</string>
+    <string name="crash_title">The game closed unexpectedly</string>
+    <string name="crash_text">Share its log to help fix the problem? It has your device\'s model, its graphics driver and the game\'s messages.\n\nYou can share it later too: long-press the app icon, then Share log.</string>
+    <string name="crash_not_now">Not now</string>
 </resources>

@@ -1,0 +1,417 @@
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+index 5a37d78..4cba294 100644
+--- a/include/moderngekko/menu.hpp
++++ b/include/moderngekko/menu.hpp
+@@ -47,6 +47,8 @@ SettingsPage ButtonsPage(bool mouse);
+ // only; the game closes right after it, and the front end goes on from
+ // there). Empty: no such page.
+ void SetPlayOnline(std::vector<Setting> rows);
++// "Restart the game", when played alone: the same, the game closes right after.
++void SetRestart(std::function<void()> restart);
+ 
+ // Netplay: its page in the menu. `draw` fills the page above its buttons
+ // (Dear ImGui, on the video thread: the players, their connections, the
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index 48e8a22..f7a1ac3 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -45,6 +45,8 @@ struct GraphicsSettings
+   // Dolphin's picture settings; unset keeps Dolphin's own.
+   std::optional<int> msaa;               // samples: 1, 2, 4, 8
+   std::optional<bool> ssaa;              // the samples shaded each (supersampling)
++  std::optional<bool> custom_textures;   // texture packs in <user>/Textures
++  std::optional<bool> dump_textures;     // the game's, to <user>/Dump/Textures
+   std::optional<int> anisotropy;         // AnisotropicFilteringMode: 0 (1x) to 4 (16x)
+   std::optional<int> texture_filter;     // TextureFilteringMode: 0 game's, 1 nearest, 2 linear
+   std::optional<int> output_resampling;  // OutputResamplingMode
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 61990fc..ebaa0de 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -874,6 +874,10 @@ void SetPicture(const GraphicsSettings& g)
+     Config::SetBase(Config::GFX_MSAA, static_cast<u32>(*g.msaa));
+   if (g.ssaa)
+     Config::SetBase(Config::GFX_SSAA, *g.ssaa);
++  if (g.custom_textures)
++    Config::SetBase(Config::GFX_HIRES_TEXTURES, *g.custom_textures);
++  if (g.dump_textures)
++    Config::SetBase(Config::GFX_DUMP_TEXTURES, *g.dump_textures);
+   if (g.anisotropy)
+     Config::SetBase(Config::GFX_ENHANCE_MAX_ANISOTROPY,
+                     static_cast<AnisotropicFilteringMode>(*g.anisotropy));
+@@ -1403,6 +1407,9 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+     // fails and each run rebuilds every shader, which stutters as effects
+     // first appear (worst on slow graphics chips).
+     File::CreateFullPath(File::GetUserPath(D_SHADERCACHE_IDX));
++    // Texture packs: next to Music, not in Dolphin's Load/Textures.
++    File::SetUserPath(D_HIRESTEXTURES_IDX, File::GetUserPath(D_USER_IDX) + "Textures/");
++    File::CreateFullPath(File::GetUserPath(D_HIRESTEXTURES_IDX));
+     if (impl->config.save_file > 1)
+     {
+       const std::string user = File::GetUserPath(D_USER_IDX);
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index 3a37123..9939df9 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -65,6 +65,13 @@ void SetSettingsPages(std::vector<SettingsPage> pages, std::function<void()> app
+   g_apply = std::move(apply);
+ }
+ 
++std::function<void()> g_restart;  // set before the game runs, like the rows
++
++void SetRestart(std::function<void()> restart)
++{
++  g_restart = std::move(restart);
++}
++
+ void SetPlayOnline(std::vector<Setting> rows)
+ {
+   std::lock_guard lock(g_hooks_mutex);
+@@ -116,6 +123,7 @@ struct State
+   clock::time_point closed_at{};
+   bool holding = false;    // buttons still held back after closing
+   clock::time_point quit_asked{};  // the first press of Quit, to confirm
++  clock::time_point restart_asked{};
+   bool changed = false;            // settings to apply, once they rest
+   clock::time_point changed_at{};
+   bool tapped = false;             // a tap to handle (Poll)
+@@ -203,6 +211,7 @@ void Open(State& s)
+   s.page = kMain;
+   s.selected = 0;
+   s.quit_asked = {};
++  s.restart_asked = {};
+   s.tapped = false;
+   g_shown = {};
+   HoldButtons(s.port, true);
+@@ -270,7 +279,7 @@ std::vector<Item> Items(const State& s)
+         item.value = setting.value();
+         item.help = setting.help;
+         if (setting.next_start && setting.next_start())
+-          item.help = "Restart the game to see this change.";
++          item.help = "Restart the game (in the first page) to see this change.";
+         if (setting.choose)
+         {
+           item.choose = [choose = setting.choose](State&) { choose(); };
+@@ -316,6 +325,22 @@ std::vector<Item> Items(const State& s)
+       items.push_back({"Touch controls", "", nullptr, [](State&) {
+                          g_request = moderngekko::menu::HostRequest::TouchSettings;
+                        }});
++    if (!s.online && moderngekko::menu::g_restart)
++    {
++      const bool sure = clock::now() - s.restart_asked < std::chrono::seconds(3);
++      items.push_back({sure ? "Restart the game: press again" : "Restart the game", "", nullptr,
++                       [sure](State& st) {
++                         if (!sure)
++                         {
++                           st.restart_asked = clock::now();
++                           return;
++                         }
++                         moderngekko::menu::g_restart();
++                         Close(st);
++                         if (st.context.quit)
++                           st.context.quit();
++                       }});
++    }
+     const bool confirming = clock::now() - s.quit_asked < std::chrono::seconds(3);
+     std::string quit = s.online ? "Leave the game" : "Quit the game";
+     if (confirming)
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 7933b47..a3549f1 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -369,6 +369,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       if (value != "ubershaders" && value != "background" && value != "wait")
+         { error = "shader_compile must be ubershaders, background or wait"; return false; }
+       config.shader_compile = value;
++    } else if (key == "texture_pack" || key == "dump_textures") {
++      if (!ParseBoolean(value, key == "texture_pack" ? &config.texture_pack : &config.dump_textures))
++        { error = key + " must be true or false"; return false; }
+     } else if (key == "fxaa") {
+       if (!ParseBoolean(value, &config.fxaa))
+         { error = "fxaa must be true or false"; return false; }
+@@ -633,6 +636,8 @@ std::string PictureLines(const ConfigResult &config) {
+   };
+   text("antialiasing", config.antialiasing, defaults.antialiasing);
+   flag("fxaa", config.fxaa, defaults.fxaa);
++  flag("texture_pack", config.texture_pack, defaults.texture_pack);
++  flag("dump_textures", config.dump_textures, defaults.dump_textures);
+   if (config.frame_rate != defaults.frame_rate)
+     out << "frame_rate=" << config.frame_rate << '\n';
+   text("shader_compile", config.shader_compile, defaults.shader_compile);
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index 39f9340..c46f380 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -58,6 +58,8 @@ struct ConfigResult {
+   // "msaa4", "msaa8", "ssaa2", "ssaa4" or "ssaa8".
+   std::string antialiasing = "msaa4";
+   bool fxaa = false;
++  bool texture_pack = true;    // packs in <user>/Textures
++  bool dump_textures = false;  // for making one
+   int frame_rate = 60;                    // 60, or 30: every other frame drawn, the same game speed
+   // While an effect's shader is made: "ubershaders", "background" or "wait"
+   // (GraphicsSettings::shader_compile).
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 589496c..b3363eb 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -21,6 +21,7 @@
+ #include <SDL3/SDL_messagebox.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cerrno>
+ #include <charconv>
+ #include <chrono>
+@@ -42,7 +43,9 @@
+ // SDLActivity calls SDL_main; SDL_main.h renames main to it.
+ #include <SDL3/SDL_main.h>
+ #include <SDL3/SDL_messagebox.h>
++#include <SDL3/SDL_system.h>
+ #include <android/log.h>
++#include <jni.h>
+ #include <unistd.h>
+ #endif
+ 
+@@ -77,6 +80,10 @@ bool TellNotStarted(const std::string &why) {
+ 
+ void HandleStopSignal(int) { s_stop_requested = 1; }
+ 
++// "Restart the game" in the in-game menu, on Android: main asks the app, once
++// this run has ended.
++std::atomic<bool> g_restart{false};
++
+ #ifndef __ANDROID__
+ // "Play online" in the in-game menu, and back: this program again with other
+ // arguments, once this run has ended (main). Empty: no.
+@@ -153,6 +160,7 @@ void Usage() {
+                "       [--leaderboard-name <name>]\n"
+                "       [--scale <1-12>] [--antialiasing <off|msaa2|msaa4|msaa8|ssaa2|ssaa4|ssaa8>]\n"
+                "       [--frame-rate <60|30>] [--shader-compile <ubershaders|background|wait>]\n"
++               "       [--texture-pack | --no-texture-pack] [--dump-textures | --no-dump-textures]\n"
+                "       [--fxaa | --no-fxaa] [--anisotropy <1|2|4|8|16>]\n"
+                "       [--texture-filter <game|smooth|sharp>] [--upscale-filter <filter>]\n"
+                "       [--vsync | --no-vsync] [--bloom <game|low|medium|high>] [--crt | --no-crt]\n"
+@@ -290,6 +298,8 @@ void SetGraphics(const moderngekko::frontend::ConfigResult &config,
+       g.output_resampling = i;
+   g.vsync = config.vsync;
+   g.fxaa = config.fxaa;
++  g.custom_textures = config.texture_pack;
++  g.dump_textures = config.dump_textures;
+   g.half_frame_rate = config.frame_rate == 30;
+   g.shader_compile = config.shader_compile;
+   g.bloom = config.bloom == "high"     ? 3
+@@ -461,6 +471,14 @@ int RunMain(int argc, char **argv) {
+       overrides.emplace_back("frame_rate", value("--frame-rate"));
+     else if (arg == "--shader-compile")
+       overrides.emplace_back("shader_compile", value("--shader-compile"));
++    else if (arg == "--texture-pack")
++      overrides.emplace_back("texture_pack", "true");
++    else if (arg == "--no-texture-pack")
++      overrides.emplace_back("texture_pack", "false");
++    else if (arg == "--dump-textures")
++      overrides.emplace_back("dump_textures", "true");
++    else if (arg == "--no-dump-textures")
++      overrides.emplace_back("dump_textures", "false");
+     else if (arg == "--fxaa")
+       overrides.emplace_back("fxaa", "true");
+     else if (arg == "--no-fxaa")
+@@ -964,6 +982,9 @@ int RunMain(int argc, char **argv) {
+   }
+ #ifndef __ANDROID__
+   InstallPlayOnline(argc, argv);
++  moderngekko::menu::SetRestart([argc, argv] { g_run_again = ArgumentsAlone(argc, argv); });
++#else
++  moderngekko::menu::SetRestart([] { g_restart = true; });
+ #endif
+ 
+   // Not with nobody there to close a message.
+@@ -1093,6 +1114,22 @@ void PinProcessToLargestCache(int argc, char **argv) {
+ namespace {
+ // The runner (and Dolphin) print to stdout and stderr, which Android drops:
+ // send both, a line at a time, to logcat under the tag "moderngekko".
++// GameActivity.restartGame(): the game in a new process, without the launcher.
++void RestartApp() {
++  std::cout << std::flush;
++  JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
++  jobject activity = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
++  if (!activity)
++    return;
++  jclass cls = env->GetObjectClass(activity);
++  if (const jmethodID method = env->GetStaticMethodID(cls, "restartGame", "()V"))
++    env->CallStaticVoidMethod(cls, method);
++  if (env->ExceptionCheck())
++    env->ExceptionClear();
++  env->DeleteLocalRef(cls);
++  env->DeleteLocalRef(activity);
++}
++
+ void RedirectOutputToLogcat() {
+   static int pipe_fds[2];
+   if (pipe(pipe_fds) != 0)
+@@ -1141,6 +1178,9 @@ int main(int argc, char **argv) {
+ #ifndef __ANDROID__
+     if (g_run_again)
+       return moderngekko::frontend::RunAgain(std::move(*g_run_again));
++#else
++    if (g_restart)
++      RestartApp();
+ #endif
+     return result;
+   } catch (const std::exception &error) {
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 1850ca3..80fea5b 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -45,7 +45,8 @@ struct Choice {
+ // how it is chosen, its label and a line of help.
+ struct Setting {
+   enum class Kind {
+-    Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend, GpuDriver, Look, Quality, Songs
++    Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend, GpuDriver, Look, Quality, Songs,
++    Textures
+   };
+   Kind kind;
+   const char *label;
+@@ -227,6 +228,9 @@ const std::vector<Setting> &PageSettings(Page page) {
+       Pick("Texture filtering", &C::texture_filter,
+            {{"game", "As the game sets it"}, {"smooth", "Smooth"}, {"sharp", "Sharp"}},
+            "Force smooth or sharp texture filtering."),
++      Toggle("Texture pack", &C::texture_pack, "Uses the textures below in place of the game's."),
++      {Setting::Kind::Textures, "Textures",
++       "Packs made for Dolphin: PNG or DDS files whose names start with tex1_."},
+       Pick("Scaling filter", &C::upscale_filter,
+            {{"default", "Default"},
+             {"bilinear", "Bilinear"},
+@@ -313,6 +317,9 @@ const std::vector<Setting> &PageSettings(Page page) {
+                          "states. The first is the one you had.")),
+   };
+   static const std::vector<Setting> advanced = {
++      Toggle("Save the game's textures", &C::dump_textures,
++             "For making a texture pack: each one the game shows is saved in "
++             "Dump/Textures in your user folder. Slower.", kDesktop),
+       AtStart({Setting::Kind::Backend, "Graphics backend",
+ #if defined(__ANDROID__)
+                "Try OpenGL ES if the game doesn't start or draws wrongly."}),
+@@ -540,7 +547,8 @@ bool DrawControl(const Setting &setting, ConfigResult &config) {
+   }
+   case Setting::Kind::GpuDriver:
+   case Setting::Kind::Songs:
+-    return false; // DrawGpuDriver, DrawSongs, which need the page's state
++  case Setting::Kind::Textures:
++    return false; // DrawGpuDriver, DrawSongs, DrawTextures, which need the page's state
+   }
+   return false;
+ }
+@@ -776,6 +784,76 @@ void DrawSongs(SettingsState &state, const fs::path &user_directory) {
+     ImGui::TextWrapped("%s", state.songs_message.c_str());
+ }
+ 
++// The textures row: how many files of texture packs there are, and more.
++#ifdef __ANDROID__
++std::mutex g_pack_mutex;
++std::string g_picked_pack;
++
++void SDLCALL OnPackPicked(void *, const char *const *files, int) {
++  if (files && files[0]) {
++    std::lock_guard lock(g_pack_mutex);
++    g_picked_pack = files[0];
++  }
++}
++#endif
++
++void DrawTextures(SettingsState &state, const fs::path &user_directory) {
++  const fs::path folder = user_directory / "Textures";
++  std::error_code ec;
++#ifdef __ANDROID__
++  std::string picked;
++  {
++    std::lock_guard lock(g_pack_mutex);
++    picked.swap(g_picked_pack);
++  }
++  if (!picked.empty()) {
++    std::string name, error;
++    state.textures_message = gpu_driver::CopyPicked("texturePackInstall", folder, picked, &name, &error)
++                                 ? "Added " + name + "."
++                                 : "Couldn't add it: " + error;
++    state.textures_read = false;
++  }
++#endif
++  if (!state.textures_read || ImGui::GetTime() - state.textures_read_at > 5) {
++    state.textures_read = true;
++    state.textures_read_at = ImGui::GetTime();
++    state.textures = 0;
++    for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
++      const std::string extension = Lower(PathText(it->path().extension()));
++      if ((extension == ".png" || extension == ".dds") &&
++          PathText(it->path().filename()).starts_with("tex1_"))
++        ++state.textures;
++    }
++  }
++  ImGui::AlignTextToFramePadding();
++  if (state.textures == 0)
++    ImGui::TextUnformatted("None yet");
++  else
++    ImGui::Text("%d texture%s", state.textures, state.textures == 1 ? "" : "s");
++#ifdef __ANDROID__
++  if (ImGui::Button("Add a pack (.zip)..."))
++    SDL_ShowOpenFileDialog(OnPackPicked, nullptr, nullptr, nullptr, 0, nullptr, false);
++  if (state.textures != 0) {
++    SameLineIfFits("Remove all");
++    if (ImGui::Button("Remove all")) {
++      // Copies only this app can reach.
++      fs::remove_all(folder, ec);
++      state.textures_message.clear();
++      state.textures_read = false;
++    }
++  }
++#else
++  if (ImGui::Button("Open the folder")) {
++    fs::create_directories(folder, ec);
++    if (!SDL_OpenURL(PathText(fs::absolute(folder, ec)).c_str()))
++      state.textures_message = "It is " + PathText(fs::absolute(folder, ec));
++    state.textures_read = false;
++  }
++#endif
++  if (!state.textures_message.empty())
++    ImGui::TextWrapped("%s", state.textures_message.c_str());
++}
++
+ } // namespace
+ 
+ bool BeginRows(const char *id) {
+@@ -989,6 +1067,8 @@ void DrawSettings(SettingsState &state, ConfigResult &config, const fs::path &us
+ #endif
+     if (setting.kind == Setting::Kind::Songs)
+       DrawSongs(state, user_directory);
++    if (setting.kind == Setting::Kind::Textures)
++      DrawTextures(state, user_directory);
+     if (DrawControl(setting, config))
+       Save(state, user_directory, config);
+     RowHelp(setting.help);
+@@ -1654,7 +1734,8 @@ void InstallGameMenu(const ConfigResult &config, const std::filesystem::path &us
+       using C = ConfigResult;
+       // Typed ones, and Android's own dialogs (drivers, touch controls).
+       if (!Offered(setting) || setting.kind == Setting::Kind::Path ||
+-          setting.kind == Setting::Kind::GpuDriver || setting.kind == Setting::Kind::Songs || (setting.on & kDesktop) == 0)
++          setting.kind == Setting::Kind::GpuDriver || setting.kind == Setting::Kind::Songs ||
++          setting.kind == Setting::Kind::Textures || (setting.on & kDesktop) == 0)
+         continue;
+       // The host's choice online.
+       if (online && (setting.text == &C::aspect || setting.text == &C::skip_intro))
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+index 6390df2..47d62de 100644
+--- a/tools/settings_ui.hpp
++++ b/tools/settings_ui.hpp
+@@ -48,6 +48,11 @@ struct SettingsState {
+   double songs_read_at = 0;
+   std::vector<std::filesystem::path> songs;
+   std::string songs_message;
++  // The texture packs row, the same way.
++  bool textures_read = false;
++  double textures_read_at = 0;
++  int textures = 0;
++  std::string textures_message;
+   // Netplay page: the text fields, filled from config once.
+   bool netplay_loaded = false;
+   std::array<char, 31> netplay_nickname{};

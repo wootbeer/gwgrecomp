@@ -169,7 +169,7 @@ public final class GpuDriverInstaller {
         }
     }
 
-    private static void deleteTree(File f) {
+    static void deleteTree(File f) {
         File[] kids = f.listFiles();
         if (kids != null) {
             for (File k : kids) {

@@ -1,6 +1,7 @@
 package io.github.wootbeer.gwgrecomp;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.AssetManager;
 import android.net.Uri;
@@ -41,10 +42,48 @@ public class SetupActivity extends Activity {
 
     private TextView text;
     private Button choose;
+    private boolean sharing;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (LogFiles.newCrash(this)) {
+            offerLogAfterCrash();
+        } else {
+            begin();
+        }
+    }
+
+    /** Before the game starts again, so one that crashes at once can still be reported. */
+    private void offerLogAfterCrash() {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(R.string.crash_title)
+                .setMessage(R.string.crash_text)
+                .setPositiveButton(R.string.share_log, (dialog, which) -> {
+                    Intent share = LogFiles.shareIntent(this);
+                    if (share == null) {
+                        begin();
+                        return;
+                    }
+                    sharing = true;
+                    startActivity(share);
+                })
+                .setNegativeButton(R.string.crash_not_now, (dialog, which) -> begin())
+                .setOnCancelListener(dialog -> begin())
+                .show();
+    }
+
+    /** Back from the share sheet: on to the game. */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (sharing) {
+            sharing = false;
+            begin();
+        }
+    }
+
+    private void begin() {
         if (gameReady() && assetsCurrent()) {
             startGame();
             return;

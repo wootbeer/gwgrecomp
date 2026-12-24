@@ -1,0 +1,17 @@
+diff --git a/Source/Core/VideoCommon/HiresTextures.cpp b/Source/Core/VideoCommon/HiresTextures.cpp
+index 869671e..349a9e3 100644
+--- a/Source/Core/VideoCommon/HiresTextures.cpp
++++ b/Source/Core/VideoCommon/HiresTextures.cpp
+@@ -84,9 +84,9 @@ void HiresTexture::Update()
+     return;
+   }
+ 
+-  const std::string& game_id = SConfig::GetInstance().GetGameID();
+-  const std::set<std::string> texture_directories =
+-      GetTextureDirectoriesWithGameId(File::GetUserPath(D_HIRESTEXTURES_IDX), game_id);
++  // ModernGekko runs one game: every pack in the folder is for it, whatever
++  // its folder is called.
++  const std::set<std::string> texture_directories{File::GetUserPath(D_HIRESTEXTURES_IDX)};
+   constexpr auto extensions = std::to_array<std::string_view>({".png", ".dds"});
+ 
+   for (const auto& texture_directory : texture_directories)
