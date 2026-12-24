@@ -1,0 +1,451 @@
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index 4653386..50def64 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -52,7 +52,10 @@ struct GraphicsSettings
+   // The runtime's own post-processing pass (written to <user>/Shaders), run
+   // only when one of these differs from its default.
+   bool fxaa = false;
+-  int bloom = 0;  // extra glow over the game's own: 0 none, 1 low, 2 high
++  int bloom = 0;  // glow over the game's own: 0 none, 1 low, 2 medium, 3 high
++  double glow_spread = 0.5;  // how far it reaches, 0 to 0.95 (VideoCommon/Glow.h)
++  int sharpen = 0;            // percent
++  bool scanlines = false;
+   double brightness = 1, contrast = 1, saturation = 1, gamma = 1;
+   bool crt = false;  // a CRT's darker midtones
+   // Lossless Scaling frame generation (Vulkan): pictures per game frame,
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 429fff2..eefe3dd 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -58,6 +58,7 @@
+ #include "VideoCommon/Present.h"
+ #include "picture_shader.hpp"
+ #include "VideoCommon/FrameGeneration.h"
++#include "VideoCommon/Glow.h"
+ #include "VideoCommon/VideoEvents.h"
+ #include "VideoCommon/Statistics.h"
+ #include "VideoCommon/VideoBackendBase.h"
+@@ -901,12 +902,15 @@ void SetPicture(const GraphicsSettings& g)
+     }
+     post_shader = name();
+   }
++  const bool glow = g.bloom != 0 && !post_shader.empty();
++  Glow::g_settings.spread = static_cast<float>(g.glow_spread);
+   // Anaglyph and passive 3D combine the eyes in a post-processing shader of their own, which
+   // Dolphin loads from Shaders/Anaglyph or Shaders/Passive; the picture shader can't run there.
+   if (static_cast<StereoMode>(g.stereo_mode) == StereoMode::Anaglyph)
+     post_shader = "dubois";
+   else if (static_cast<StereoMode>(g.stereo_mode) == StereoMode::Passive)
+     post_shader = "horizontal";
++  Glow::g_settings.on = glow && post_shader != "dubois" && post_shader != "horizontal";
+   Config::SetBase(Config::GFX_ENHANCE_POST_SHADER, post_shader);
+ 
+   // Stereoscopic 3D: each eye drawn by the game's own camera.
+@@ -1816,10 +1820,12 @@ RuntimeRunResult Runtime::Run() {
+             g_ActiveConfig.iAdapter < static_cast<int>(g_backend_info.Adapters.size()))
+           adapter = g_backend_info.Adapters[g_ActiveConfig.iAdapter];
+         std::cout << fmt::format(
+-                         "graphics: {} on {}, internal resolution {}x, {}",
++                         "graphics: {} on {}, internal resolution {}, {}",
+                          g_video_backend->GetDisplayName(),
+                          adapter.empty() ? "the default GPU" : adapter,
+-                         Config::Get(Config::GFX_EFB_SCALE),
++                         Config::Get(Config::GFX_EFB_SCALE) == 0 ?
++                             std::string("matching the window") :
++                             fmt::format("{}x", Config::Get(Config::GFX_EFB_SCALE)),
+                          system.IsDualCoreMode() ? "dual core (GPU on its own thread)"
+                                                  : "single core")
+                   << std::endl;
+diff --git a/src/runtime/picture_shader.hpp b/src/runtime/picture_shader.hpp
+index 1891694..0fa30bb 100644
+--- a/src/runtime/picture_shader.hpp
++++ b/src/runtime/picture_shader.hpp
+@@ -14,7 +14,7 @@ inline constexpr const char* kPictureShaderName = "moderngekko-picture";
+ 
+ inline bool Wanted(const GraphicsSettings& g)
+ {
+-  return g.fxaa || g.bloom != 0 || g.brightness != 1 || g.contrast != 1 ||
++  return g.fxaa || g.bloom != 0 || g.sharpen != 0 || g.scanlines || g.brightness != 1 || g.contrast != 1 ||
+          g.saturation != 1 || g.gamma != 1 || g.crt;
+ }
+ 
+@@ -31,7 +31,12 @@ inline std::string ShaderSource(const GraphicsSettings& g)
+       "// Written by the runtime from its picture settings: changes here are\n"
+       "// overwritten at the next start.\n";
+   s += "#define PIC_FXAA " + std::string(g.fxaa ? "1" : "0") + "\n";
+-  s += "#define PIC_BLOOM " + number(g.bloom == 2 ? 0.55 : g.bloom == 1 ? 0.3 : 0.0) + "\n";
++  s += "#define PIC_BLOOM " + number(g.bloom == 3   ? 1.7 :
++                                           g.bloom == 2 ? 1.0 :
++                                           g.bloom == 1 ? 0.5 :
++                                                          0.0) + "\n";
++  s += "#define PIC_SHARPEN " + number(g.sharpen / 100.0) + "\n";
++  s += "#define PIC_SCANLINES " + std::string(g.scanlines ? "1" : "0") + "\n";
+   s += "#define PIC_BRIGHTNESS " + number(g.brightness) + "\n";
+   s += "#define PIC_CONTRAST " + number(g.contrast) + "\n";
+   s += "#define PIC_SATURATION " + number(g.saturation) + "\n";
+@@ -71,25 +76,21 @@ float3 PicSmooth(float2 px)
+   return (l_wide < lo || l_wide > hi) ? near_pair : wide;
+ }
+ 
+-// Extra glow: the bright parts of three rings of samples around the pixel,
+-// fading outwards, sized by the picture's height so it looks the same at any
+-// resolution.
+-float3 PicGlow(float2 px)
++// Sharper edges: away from the average of the neighbours, more where there is
++// room left to black and white (as AMD's CAS), so thin lines gain an edge
++// without dark rings.
++float3 PicSharpen(float2 px, float3 m)
+ {
+-  float r = GetResolution().y / 528.0;
+-  float3 sum = float3(0.0, 0.0, 0.0);
+-  for (int ring = 0; ring < 3; ++ring)
+-  {
+-    float radius = r * (ring == 0 ? 2.5 : ring == 1 ? 5.5 : 10.0);
+-    float weight = ring == 0 ? 1.0 : ring == 1 ? 0.7 : 0.45;
+-    for (int i = 0; i < 12; ++i)
+-    {
+-      float a = float(i) * 0.523599 + float(ring) * 0.174533;
+-      float3 c = PicFetch(px + float2(cos(a), sin(a)) * radius);
+-      sum += max(c - float3(0.3, 0.3, 0.3), float3(0.0, 0.0, 0.0)) * weight;
+-    }
+-  }
+-  return sum / 25.8;
++  float3 n = PicFetch(px + float2(0.0, -1.0));
++  float3 e = PicFetch(px + float2(1.0, 0.0));
++  float3 s = PicFetch(px + float2(0.0, 1.0));
++  float3 w = PicFetch(px + float2(-1.0, 0.0));
++  float3 lo = min(m, min(min(n, e), min(s, w)));
++  float3 hi = max(m, max(max(n, e), max(s, w)));
++  float3 room = sqrt(clamp(min(lo + 0.08, 1.0 - hi + 0.25) / max(hi, 0.05), 0.0, 1.0));
++  float3 k = -room * (0.22 * PIC_SHARPEN);
++  float3 c = (m + (n + e + s + w) * k) / (1.0 + 4.0 * k);
++  return clamp(c, lo * 0.7, hi * 1.15);
+ }
+ 
+ void main()
+@@ -101,8 +102,18 @@ void main()
+ #else
+   float3 c = original.rgb;
+ #endif
++  if (PIC_SHARPEN > 0.0)
++    c = PicSharpen(px, c);
+   if (PIC_BLOOM > 0.0)
+-    c += PicGlow(px) * (PIC_BLOOM * 2.0);
++  {
++    // Added as light. What doesn't fit in a colour goes to the others, so the
++    // brightest lines burn white in the middle and keep their colour around.
++    float3 light = pow(max(c, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
++    light += SampleGlow().rgb * PIC_BLOOM;
++    float3 over = max(light - 1.0, float3(0.0, 0.0, 0.0));
++    light += (over.r + over.g + over.b) * 0.06;
++    c = pow(min(light, float3(1.0, 1.0, 1.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
++  }
+   c = (c - 0.5) * PIC_CONTRAST + 0.5;
+   c *= PIC_BRIGHTNESS;
+   c = mix(float3(PicLuma(c), PicLuma(c), PicLuma(c)), c, PIC_SATURATION);
+@@ -111,6 +122,15 @@ void main()
+ #if PIC_CRT
+   c = pow(c, float3(2.5 / 2.2, 2.5 / 2.2, 2.5 / 2.2));
+ #endif
++#if PIC_SCANLINES
++  // The dark gaps between a TV's 480 lines; bright ones spill into them.
++  float row = GetCoordinates().y * 480.0;
++  float gap = 0.5 + 0.5 * cos((fract(row) - 0.5) * 6.2832);
++  c *= mix(mix(0.55, 0.85, PicLuma(c)), 1.12, gap);
++#endif
++  // A grain finer than one step of colour: no bands in the glow's long fades.
++  float2 at = GetCoordinates() * GetTargetResolution();
++  c += (fract(52.9829189 * fract(dot(floor(at), float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+   SetOutput(float4(clamp(c, 0.0, 1.0), original.a));
+ }
+ )glsl";
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index bc08eda..daedb86 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -221,6 +221,7 @@ const std::vector<ResolutionOption> &SupportedResolutions() {
+   // These are the output-resolution labels used by Dolphin's integer EFB
+   // scales.
+   static const std::vector<ResolutionOption> resolutions = {
++      {"auto", 0}, // the window's size (Dolphin's own choice)
+       {"640x528", 1},   {"1280x720", 2},  {"1920x1080", 3},  {"2560x1440", 4},
+       {"3840x2160", 6}, {"5120x2880", 8}, {"7680x4320", 12},
+   };
+@@ -246,7 +247,13 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+   const fs::path path = user_directory / "config.ini";
+   if (!fs::exists(path) && create_if_missing) {
+     std::string error;
+-    if (!SaveConfig(user_directory, "1920x1080", true, {}, &error))
++    // The window's own size; a phone's many pixels are more than it needs.
++#ifdef __ANDROID__
++    constexpr std::string_view resolution = "1920x1080";
++#else
++    constexpr std::string_view resolution = "auto";
++#endif
++    if (!SaveConfig(user_directory, resolution, true, {}, &error))
+       return {.error = std::move(error)};
+   }
+ 
+@@ -355,9 +362,23 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       if (!ParseBoolean(value, &config.vsync))
+         { error = "vsync must be true or false"; return false; }
+     } else if (key == "bloom") {
+-      if (value != "game" && value != "low" && value != "high")
+-        { error = "bloom must be game, low or high"; return false; }
++      if (value != "game" && value != "low" && value != "medium" && value != "high")
++        { error = "bloom must be game, low, medium or high"; return false; }
+       config.bloom = value;
++    } else if (key == "glow_size") {
++      if (value != "small" && value != "medium" && value != "large")
++        { error = "glow_size must be small, medium or large"; return false; }
++      config.glow_size = value;
++    } else if (key == "sharpen") {
++      int number = -1;
++      const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
++      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || number < 0 ||
++          number > 100)
++        { error = "sharpen must be from 0 to 100"; return false; }
++      config.sharpen = number;
++    } else if (key == "scanlines") {
++      if (!ParseBoolean(value, &config.scanlines))
++        { error = "scanlines must be true or false"; return false; }
+     } else if (key == "brightness" || key == "contrast" || key == "saturation" ||
+                key == "gamma") {
+       double number = 0;
+@@ -589,6 +610,9 @@ std::string PictureLines(const ConfigResult &config) {
+   number("contrast", config.contrast);
+   number("saturation", config.saturation);
+   number("gamma", config.gamma);
++  text("glow_size", config.glow_size, defaults.glow_size);
++  text("sharpen", std::to_string(config.sharpen), std::to_string(defaults.sharpen));
++  flag("scanlines", config.scanlines, defaults.scanlines);
+   flag("crt", config.crt, defaults.crt);
+   text("stereo", config.stereo, defaults.stereo);
+   if (config.stereo_depth != defaults.stereo_depth)
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index caed5b0..6f4fd42 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -59,7 +59,10 @@ struct ConfigResult {
+   std::string texture_filter = "game";    // "game", "smooth", "sharp"
+   std::string upscale_filter = "default"; // "default", "bilinear", "bicubic", "sharp", "area"...
+   bool vsync = true;
+-  std::string bloom = "game";             // "game" (its own glow), "low", "high" (more)
++  std::string bloom = "medium";           // "game" (only its own glow), "low", "medium", "high"
++  std::string glow_size = "medium";       // "small", "medium", "large"
++  int sharpen = 40;                       // 0 to 100
++  bool scanlines = false;
+   double brightness = 1, contrast = 1, saturation = 1, gamma = 1;
+   bool crt = false;
+   // Lossless Scaling frame generation: "off", "2x", "3x", "4x"; its mode
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index dce3cce..1947cba 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -86,7 +86,9 @@ void Usage() {
+                "       [--scale <1-12>] [--antialiasing <off|msaa2|msaa4|msaa8|ssaa2|ssaa4|ssaa8>]\n"
+                "       [--fxaa | --no-fxaa] [--anisotropy <1|2|4|8|16>]\n"
+                "       [--texture-filter <game|smooth|sharp>] [--upscale-filter <filter>]\n"
+-               "       [--vsync | --no-vsync] [--bloom <game|low|high>] [--crt | --no-crt]\n"
++               "       [--vsync | --no-vsync] [--bloom <game|low|medium|high>] [--crt | --no-crt]\n"
++               "       [--glow-size <small|medium|large>] [--sharpen <0-100>]\n"
++               "       [--scanlines | --no-scanlines]\n"
+                "       [--brightness|--contrast|--saturation|--gamma <number>]\n"
+                "       [--framegen <off|2x|3x|4x>] [--framegen-mode <quality|performance>]\n"
+                "       [--lossless-dll <file>]\n"
+@@ -219,7 +221,13 @@ void SetGraphics(const moderngekko::frontend::ConfigResult &config,
+       g.output_resampling = i;
+   g.vsync = config.vsync;
+   g.fxaa = config.fxaa;
+-  g.bloom = config.bloom == "high" ? 2 : config.bloom == "low" ? 1 : 0;
++  g.bloom = config.bloom == "high"     ? 3
++            : config.bloom == "medium" ? 2
++            : config.bloom == "low"    ? 1
++                                       : 0;
++  g.glow_spread = config.glow_size == "small" ? 0.35 : config.glow_size == "large" ? 0.66 : 0.5;
++  g.sharpen = config.sharpen;
++  g.scanlines = config.scanlines;
+   g.brightness = config.brightness;
+   g.contrast = config.contrast;
+   g.saturation = config.saturation;
+@@ -389,6 +397,14 @@ int RunMain(int argc, char **argv) {
+       overrides.emplace_back("vsync", "false");
+     else if (arg == "--bloom")
+       overrides.emplace_back("bloom", value("--bloom"));
++    else if (arg == "--glow-size")
++      overrides.emplace_back("glow_size", value("--glow-size"));
++    else if (arg == "--sharpen")
++      overrides.emplace_back("sharpen", value("--sharpen"));
++    else if (arg == "--scanlines")
++      overrides.emplace_back("scanlines", "true");
++    else if (arg == "--no-scanlines")
++      overrides.emplace_back("scanlines", "false");
+     else if (arg == "--brightness" || arg == "--contrast" || arg == "--saturation" ||
+              arg == "--gamma")
+       overrides.emplace_back(arg.substr(2), value(arg.c_str()));
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index fb6ce13..4586a0e 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -45,7 +45,7 @@ struct Choice {
+ // how it is chosen, its label and a line of help.
+ struct Setting {
+   enum class Kind {
+-    Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend, GpuDriver
++    Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend, GpuDriver, Look
+   };
+   Kind kind;
+   const char *label;
+@@ -62,6 +62,50 @@ struct Setting {
+   // Read when the game starts: in the in-game menu it waits for the next one.
+   bool at_start = false;
+ };
++// The Picture page's settings, all at once.
++struct Look {
++  const char *name;
++  const char *bloom;
++  const char *glow_size;
++  int sharpen;
++  bool scanlines, crt;
++  double brightness = 1, contrast = 1, saturation = 1, gamma = 1;
++};
++constexpr Look kLooks[] = {
++    {"Neon", "medium", "medium", 40, false, false},
++    {"Neon, full glow", "high", "large", 50, false, false, 1, 1, 1.1},
++    {"Arcade monitor", "medium", "small", 0, true, true, 1.1},
++    {"The Wii's picture", "game", "medium", 0, false, false},
++};
++int LookOf(const ConfigResult &c) {
++  for (int i = 0; i < static_cast<int>(std::size(kLooks)); ++i) {
++    const Look &l = kLooks[i];
++    if (c.bloom == l.bloom && (c.bloom == "game" || c.glow_size == l.glow_size) &&
++        c.sharpen == l.sharpen && c.scanlines == l.scanlines && c.crt == l.crt &&
++        c.brightness == l.brightness && c.contrast == l.contrast &&
++        c.saturation == l.saturation && c.gamma == l.gamma)
++      return i;
++  }
++  return -1;
++}
++void SetLook(ConfigResult &c, const Look &l) {
++  c.bloom = l.bloom;
++  c.glow_size = l.glow_size;
++  c.sharpen = l.sharpen;
++  c.scanlines = l.scanlines;
++  c.crt = l.crt;
++  c.brightness = l.brightness;
++  c.contrast = l.contrast;
++  c.saturation = l.saturation;
++  c.gamma = l.gamma;
++}
++constexpr const char *kOwnLook = "Your own";
++
++// A resolution's name.
++std::string ResolutionText(const std::string &value) {
++  return value == "auto" ? "Match the window" : value;
++}
++
+ Setting AtStart(Setting setting) {
+   setting.at_start = true;
+   return setting;
+@@ -157,9 +201,18 @@ const std::vector<Setting> &PageSettings(Page page) {
+       Toggle("Show FPS in window title", &C::show_fps_in_title, "", kDesktop),
+   };
+   static const std::vector<Setting> picture = {
+-      Pick("Bloom", &C::bloom,
+-           {{"game", "The game's own glow"}, {"low", "More glow"}, {"high", "Most glow"}},
+-           "The game's glow works at every resolution; more adds to it."),
++      {Setting::Kind::Look, "Look", "Sets everything below. Change any of it to make your own."},
++      Pick("Glow", &C::bloom,
++           {{"game", "Only the game's own"},
++            {"low", "Soft"},
++            {"medium", "Neon"},
++            {"high", "Intense"}},
++           "Light spreading from bright lines, on top of the game's own glow."),
++      Pick("Glow size", &C::glow_size,
++           {{"small", "Tight"}, {"medium", "Medium"}, {"large", "Wide"}},
++           "How far the glow reaches."),
++      Slide("Sharpness", &C::sharpen, 0, 100, "%d%%", "Crisper edges on lines and text."),
++      Toggle("Scanlines", &C::scanlines, "The dark gaps between an old TV's lines."),
+       Amount("Brightness", &C::brightness, 0.5, 2.0, ""),
+       Amount("Contrast", &C::contrast, 0.5, 2.0, ""),
+       Amount("Gamma", &C::gamma, 0.5, 2.0, ""),
+@@ -373,7 +426,9 @@ bool DrawControl(const Setting &setting, ConfigResult &config) {
+   case Setting::Kind::Resolution: {
+     std::vector<Choice> choices;
+     for (const ResolutionOption &option : SupportedResolutions())
+-      choices.push_back({option.text, option.text});
++      choices.push_back({option.text, std::string_view(option.text) == "auto"
++                                          ? "Match the window"
++                                          : option.text});
+     if (!ChoiceCombo(choices, config.resolution))
+       return false;
+     for (const ResolutionOption &option : SupportedResolutions())
+@@ -381,6 +436,19 @@ bool DrawControl(const Setting &setting, ConfigResult &config) {
+         config.dolphin_scale = option.dolphin_scale;
+     return true;
+   }
++  case Setting::Kind::Look: {
++    const int now = LookOf(config);
++    bool changed = false;
++    if (ImGui::BeginCombo("##value", now < 0 ? kOwnLook : kLooks[now].name)) {
++      for (int i = 0; i < static_cast<int>(std::size(kLooks)); ++i)
++        if (ImGui::Selectable(kLooks[i].name, i == now)) {
++          SetLook(config, kLooks[i]);
++          changed = true;
++        }
++      ImGui::EndCombo();
++    }
++    return changed;
++  }
+   case Setting::Kind::Backend: {
+     // Matched in lower case; config.ini keeps Dolphin's name.
+     const auto &backends = SupportedGraphicsBackends();
+@@ -700,13 +768,7 @@ void DrawSettings(SettingsState &state, ConfigResult &config, const fs::path &us
+   EndRows();
+   if (state.page == Page::Picture) {
+     if (ImGui::Button("Reset picture", ImVec2(0, 0))) {
+-      const ConfigResult defaults;
+-      config.bloom = defaults.bloom;
+-      config.brightness = defaults.brightness;
+-      config.contrast = defaults.contrast;
+-      config.gamma = defaults.gamma;
+-      config.saturation = defaults.saturation;
+-      config.crt = defaults.crt;
++      SetLook(config, kLooks[0]);
+       Save(state, user_directory, config);
+     }
+   }
+@@ -1153,7 +1215,11 @@ std::string MenuValue(const Setting &setting) {
+     std::snprintf(text, sizeof(text), "%.2f", config.*setting.number);
+     return text;
+   case Setting::Kind::Resolution:
+-    return config.resolution;
++    return ResolutionText(config.resolution);
++  case Setting::Kind::Look: {
++    const int look = LookOf(config);
++    return look < 0 ? kOwnLook : kLooks[look].name;
++  }
+   case Setting::Kind::Backend: {
+     const auto &backends = SupportedGraphicsBackends();
+     const int index = IndexOf(backends, config.graphics_backend,
+@@ -1197,6 +1263,9 @@ void MenuChange(const Setting &setting, int direction) {
+         std::clamp(std::round((config.*setting.number + direction * 0.05) * 100.0) / 100.0,
+                    setting.number_low, setting.number_high);
+     break;
++  case Setting::Kind::Look:
++    SetLook(config, kLooks[Around(LookOf(config), direction, std::size(kLooks))]);
++    break;
+   case Setting::Kind::Resolution: {
+     // Not around: from the smallest to 8K in one press.
+     const auto &resolutions = SupportedResolutions();
+@@ -1227,6 +1296,9 @@ void CopySetting(const Setting &setting, const ConfigResult &from, ConfigResult
+   if (setting.kind == Setting::Kind::Resolution) {
+     to.resolution = from.resolution;
+     to.dolphin_scale = from.dolphin_scale;
++  } else if (setting.kind == Setting::Kind::Look) {
++    SetLook(to, {"", from.bloom.c_str(), from.glow_size.c_str(), from.sharpen, from.scanlines,
++                 from.crt, from.brightness, from.contrast, from.saturation, from.gamma});
+   } else if (setting.kind == Setting::Kind::Backend) {
+     to.graphics_backend = from.graphics_backend;
+   } else if (setting.text) {

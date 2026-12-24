@@ -13,7 +13,7 @@ Status: early work. Plays on Linux (built from source); Windows builds in CI but
 ## Planned features
 - Windows, Linux and Steam Deck (one-script setup, adds itself to Steam); Android in progress (builds, first device test to come)
 - Bloom/glow and anti-aliasing matching the console, plus higher resolutions and widescreen
-- Picture options: MSAA/SSAA, FXAA, anisotropic and forced texture filtering, upscaling filters, VSync, extra bloom, color correction and a CRT look (done)
+- Picture options: MSAA/SSAA, FXAA, anisotropic and forced texture filtering, upscaling filters, VSync, a smooth neon glow, sharpening, scanlines, color correction and a CRT look, with one-press looks (done)
 - Lossless Scaling frame generation (2x to 4x, 120 to 240 fps) with your own copy of Lossless Scaling (PC, Vulkan) (done)
 - Stereoscopic 3D with depth by layer (stars behind, playfield on the screen, HUD in front): side by side for 3D TVs, full side by side for VR headsets and viewers, top and bottom, red/cyan, passive
 - Native sound output (SDL3, float) with separate music and effects volume, and 5.1 from the game's surround mix (done)

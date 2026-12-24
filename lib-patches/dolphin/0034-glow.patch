@@ -1,0 +1,413 @@
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index 69a0968..42b0d65 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -142,6 +142,8 @@ add_library(videocommon
+   PixelShaderGen.h
+   PixelShaderManager.cpp
+   PixelShaderManager.h
++  Glow.cpp
++  Glow.h
+   PostProcessing.cpp
+   PostProcessing.h
+   Present.cpp
+diff --git a/Source/Core/VideoCommon/Glow.cpp b/Source/Core/VideoCommon/Glow.cpp
+new file mode 100644
+index 0000000..9e70bd4
+--- /dev/null
++++ b/Source/Core/VideoCommon/Glow.cpp
+@@ -0,0 +1,241 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "VideoCommon/Glow.h"
++
++#include <algorithm>
++#include <string>
++
++#include "Common/Logging/Log.h"
++#include "VideoCommon/AbstractFramebuffer.h"
++#include "VideoCommon/AbstractGfx.h"
++#include "VideoCommon/AbstractPipeline.h"
++#include "VideoCommon/AbstractShader.h"
++#include "VideoCommon/AbstractTexture.h"
++#include "VideoCommon/RenderState.h"
++#include "VideoCommon/TextureConfig.h"
++#include "VideoCommon/VertexManagerBase.h"
++#include "VideoCommon/VideoConfig.h"
++
++namespace Glow
++{
++namespace
++{
++struct Uniforms
++{
++  std::array<float, 4> src_rect;
++  std::array<float, 4> texel;  // of the first texture, then of the second
++  std::array<float, 4> parameter;
++};
++
++constexpr const char* BLOCK = R"(
++UBO_BINDING(std140, 1) uniform PSBlock {
++  float4 src_rect;
++  float4 texel;
++  float4 parameter;
++};
++)";
++
++constexpr const char* PIXEL = R"(
++SAMPLER_BINDING(0) uniform sampler2DArray samp0;
++SAMPLER_BINDING(1) uniform sampler2DArray samp1;
++VARYING_LOCATION(0) in float3 v_tex0;
++FRAGMENT_OUTPUT_LOCATION(0) out float4 ocol0;
++
++float3 A(float x, float y)
++{
++  return texture(samp0, float3(v_tex0.xy + float2(x, y) * texel.xy, v_tex0.z)).rgb;
++}
++float3 B(float x, float y)
++{
++  return texture(samp1, float3(v_tex0.xy + float2(x, y) * texel.zw, 0.0)).rgb;
++}
++)";
++
++// Half the size, over a 6x6 area, so nothing shimmers as it moves.
++constexpr const char* HALVE = R"(
++#ifdef FIRST
++// Linear light. The dimmest part gives none: the space between things stays
++// black, and the grid doesn't fog the field.
++float3 Light(float3 c)
++{
++  float top = max(c.r, max(c.g, c.b));
++  float seen = dot(c, float3(0.35, 0.45, 0.20));
++  return pow(max(c, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2)) *
++         smoothstep(0.08, 0.45, seen + top * 0.15);
++}
++#define TAP(x, y) Light(A(x, y))
++#else
++#define TAP(x, y) A(x, y)
++#endif
++void main()
++{
++  float3 c = TAP(0.0, 0.0) * 0.125;
++  c += (TAP(-1.0, -1.0) + TAP(1.0, -1.0) + TAP(-1.0, 1.0) + TAP(1.0, 1.0)) * 0.125;
++  c += (TAP(-2.0, 0.0) + TAP(2.0, 0.0) + TAP(0.0, -2.0) + TAP(0.0, 2.0)) * 0.0625;
++  c += (TAP(-2.0, -2.0) + TAP(2.0, -2.0) + TAP(-2.0, 2.0) + TAP(2.0, 2.0)) * 0.03125;
++  ocol0 = float4(c, 1.0);
++}
++)";
++
++// This size and the larger, blurrier one (a 3x3 tent) together.
++constexpr const char* JOIN = R"(
++void main()
++{
++  float3 wide = B(0.0, 0.0) * 4.0;
++  wide += (B(-1.0, 0.0) + B(1.0, 0.0) + B(0.0, -1.0) + B(0.0, 1.0)) * 2.0;
++  wide += B(-1.0, -1.0) + B(1.0, -1.0) + B(-1.0, 1.0) + B(1.0, 1.0);
++  ocol0 = float4(mix(A(0.0, 0.0), wide / 16.0, parameter.x), 1.0);
++}
++)";
++
++std::string VertexShader()
++{
++  std::string s = BLOCK;
++  s += "VARYING_LOCATION(0) out float3 v_tex0;\n"
++       "#define id gl_VertexID\n"
++       "#define opos gl_Position\n"
++       "void main() {\n"
++       "  float2 at = float2(float((id << 1) & 2), float(id & 2));\n"
++       "  opos = float4(at * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);\n"
++       "  v_tex0 = float3(src_rect.xy + src_rect.zw * at, parameter.y);\n";
++  // As PostProcessing's passes that aren't the last.
++  if (g_backend_info.api_type == APIType::Vulkan || g_backend_info.api_type == APIType::OpenGL)
++    s += "  opos.y = -opos.y;\n";
++  return s + "}\n";
++}
++}  // namespace
++
++Renderer::Renderer() = default;
++Renderer::~Renderer() = default;
++
++bool Renderer::CreatePipelines()
++{
++  if (m_up_pipeline)
++    return true;
++  if (m_failed)
++    return false;
++  m_failed = true;
++  const std::string head = std::string(BLOCK) + PIXEL;
++  m_vertex = g_gfx->CreateShaderFromSource(ShaderStage::Vertex, VertexShader(), nullptr,
++                                           "Glow vertex shader");
++  m_first = g_gfx->CreateShaderFromSource(ShaderStage::Pixel, "#define FIRST 1\n" + head + HALVE,
++                                          nullptr, "Glow first pixel shader");
++  m_down = g_gfx->CreateShaderFromSource(ShaderStage::Pixel, head + HALVE, nullptr,
++                                         "Glow halving pixel shader");
++  m_up = g_gfx->CreateShaderFromSource(ShaderStage::Pixel, head + JOIN, nullptr,
++                                       "Glow joining pixel shader");
++  if (!m_vertex || !m_first || !m_down || !m_up)
++  {
++    ERROR_LOG_FMT(VIDEO, "Glow: its shaders didn't compile");
++    return false;
++  }
++  AbstractPipelineConfig config = {};
++  config.vertex_shader = m_vertex.get();
++  config.rasterization_state = RenderState::GetNoCullRasterizationState(PrimitiveType::Triangles);
++  config.depth_state = RenderState::GetNoDepthTestingDepthState();
++  config.blending_state = RenderState::GetNoBlendingBlendState();
++  config.framebuffer_state = RenderState::GetColorFramebufferState(AbstractTextureFormat::RGBA16F);
++  config.usage = AbstractPipelineUsage::Utility;
++  config.pixel_shader = m_first.get();
++  m_first_pipeline = g_gfx->CreatePipeline(config);
++  config.pixel_shader = m_down.get();
++  m_down_pipeline = g_gfx->CreatePipeline(config);
++  config.pixel_shader = m_up.get();
++  m_up_pipeline = g_gfx->CreatePipeline(config);
++  if (!m_first_pipeline || !m_down_pipeline || !m_up_pipeline)
++  {
++    ERROR_LOG_FMT(VIDEO, "Glow: no pipelines");
++    m_up_pipeline.reset();
++    return false;
++  }
++  m_failed = false;
++  return true;
++}
++
++bool Renderer::CreateTextures(u32 width, u32 height)
++{
++  if (m_count != 0 && width == m_width && height == m_height)
++    return true;
++  m_width = width;
++  m_height = height;
++  m_count = 0;
++  for (Level& level : m_levels)
++    level = {};
++  for (Level& level : m_levels)
++  {
++    width = std::max(width / 2, 1u);
++    height = std::max(height / 2, 1u);
++    if (std::min(width, height) < 4)
++      break;
++    const TextureConfig config(width, height, 1, 1, 1, AbstractTextureFormat::RGBA16F,
++                               AbstractTextureFlag_RenderTarget,
++                               AbstractTextureType::Texture_2DArray);
++    level.down = g_gfx->CreateTexture(config, "Glow");
++    level.up = g_gfx->CreateTexture(config, "Glow, joined");
++    if (level.down)
++      level.down_fb = g_gfx->CreateFramebuffer(level.down.get(), nullptr);
++    if (level.up)
++      level.up_fb = g_gfx->CreateFramebuffer(level.up.get(), nullptr);
++    if (!level.down_fb || !level.up_fb)
++      break;
++    ++m_count;
++  }
++  return m_count >= 2;
++}
++
++void Renderer::Pass(const AbstractPipeline* pipeline, AbstractTexture* target,
++                    AbstractFramebuffer* fb, const AbstractTexture* a, const AbstractTexture* b,
++                    const std::array<float, 4>& src_rect, int layer, float parameter)
++{
++  g_gfx->SetAndDiscardFramebuffer(fb);
++  Uniforms uniforms;
++  uniforms.src_rect = src_rect;
++  // The samples are spaced by the target's size: right however large the
++  // first pass's source is (its pixels aren't square on the screen).
++  if (b)
++  {
++    uniforms.texel = {1.0f / a->GetWidth(), 1.0f / a->GetHeight(), 1.0f / b->GetWidth(),
++                      1.0f / b->GetHeight()};
++  }
++  else
++  {
++    uniforms.texel = {src_rect[2] * 0.5f / target->GetWidth(),
++                      src_rect[3] * 0.5f / target->GetHeight(), 0.0f, 0.0f};
++  }
++  uniforms.parameter = {parameter, static_cast<float>(layer), 0.0f, 0.0f};
++  g_vertex_manager->UploadUtilityUniforms(&uniforms, sizeof(uniforms));
++  g_gfx->SetSamplerState(0, RenderState::GetLinearSamplerState());
++  g_gfx->SetSamplerState(1, RenderState::GetLinearSamplerState());
++  g_gfx->SetTexture(0, a);
++  g_gfx->SetTexture(1, b ? b : a);
++  g_gfx->SetViewportAndScissor(g_gfx->ConvertFramebufferRectangle(target->GetRect(), fb));
++  g_gfx->SetPipeline(pipeline);
++  g_gfx->Draw(0, 3);
++  target->FinishedRendering();
++}
++
++const AbstractTexture* Renderer::Render(const AbstractTexture* src,
++                                        const MathUtil::Rectangle<int>& rect, int layer, u32 width,
++                                        u32 height)
++{
++  if (!CreatePipelines() || !CreateTextures(width, height))
++    return nullptr;
++  const float w = static_cast<float>(src->GetWidth()), h = static_cast<float>(src->GetHeight());
++  Pass(m_first_pipeline.get(), m_levels[0].down.get(), m_levels[0].down_fb.get(), src, nullptr,
++       {rect.left / w, rect.top / h, rect.GetWidth() / w, rect.GetHeight() / h}, layer, 0.0f);
++  constexpr std::array<float, 4> whole = {0.0f, 0.0f, 1.0f, 1.0f};
++  for (u32 i = 1; i < m_count; i++)
++  {
++    Pass(m_down_pipeline.get(), m_levels[i].down.get(), m_levels[i].down_fb.get(),
++         m_levels[i - 1].down.get(), nullptr, whole, 0, 0.0f);
++  }
++  const float spread = std::clamp(g_settings.spread.load(), 0.0f, 0.95f);
++  const AbstractTexture* wider = m_levels[m_count - 1].down.get();
++  for (u32 i = m_count - 1; i-- > 0;)
++  {
++    Pass(m_up_pipeline.get(), m_levels[i].up.get(), m_levels[i].up_fb.get(),
++         m_levels[i].down.get(), wider, whole, 0, spread);
++    wider = m_levels[i].up.get();
++  }
++  return wider;
++}
++}  // namespace Glow
+diff --git a/Source/Core/VideoCommon/Glow.h b/Source/Core/VideoCommon/Glow.h
+new file mode 100644
+index 0000000..462c7f9
+--- /dev/null
++++ b/Source/Core/VideoCommon/Glow.h
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <memory>
++
++#include "Common/CommonTypes.h"
++#include "Common/MathUtil.h"
++
++class AbstractFramebuffer;
++class AbstractPipeline;
++class AbstractShader;
++class AbstractTexture;
++
++// A picture-wide glow for post-processing shaders: the picture in linear
++// light, halved several times and blended back up, so light spreads both
++// tightly and far without a visible edge. Made before the user shader runs
++// when g_settings asks for it; the shader reads it with SampleGlow().
++namespace Glow
++{
++struct Settings
++{
++  std::atomic<bool> on{false};
++  // How far it spreads: each size's share against the next larger one, 0 to 1.
++  std::atomic<float> spread{0.6f};
++};
++inline Settings g_settings;
++
++class Renderer
++{
++public:
++  Renderer();
++  ~Renderer();
++
++  // The glow of `src` (one layer of it), for a picture shown at width x height;
++  // null when it can't be made. Leaves another framebuffer bound.
++  const AbstractTexture* Render(const AbstractTexture* src, const MathUtil::Rectangle<int>& rect,
++                                int layer, u32 width, u32 height);
++
++private:
++  static constexpr u32 LEVELS = 7;
++  struct Level
++  {
++    std::unique_ptr<AbstractTexture> down, up;
++    std::unique_ptr<AbstractFramebuffer> down_fb, up_fb;
++  };
++
++  bool CreatePipelines();
++  bool CreateTextures(u32 width, u32 height);
++  void Pass(const AbstractPipeline* pipeline, AbstractTexture* target, AbstractFramebuffer* fb,
++            const AbstractTexture* a, const AbstractTexture* b,
++            const std::array<float, 4>& src_rect, int layer, float parameter);
++
++  std::unique_ptr<AbstractShader> m_vertex, m_first, m_down, m_up;
++  std::unique_ptr<AbstractPipeline> m_first_pipeline, m_down_pipeline, m_up_pipeline;
++  std::array<Level, LEVELS> m_levels;
++  u32 m_count = 0;
++  u32 m_width = 0;
++  u32 m_height = 0;
++  bool m_failed = false;
++};
++}  // namespace Glow
+diff --git a/Source/Core/VideoCommon/PostProcessing.cpp b/Source/Core/VideoCommon/PostProcessing.cpp
+index 92f7c1f..ac02940 100644
+--- a/Source/Core/VideoCommon/PostProcessing.cpp
++++ b/Source/Core/VideoCommon/PostProcessing.cpp
+@@ -25,6 +25,7 @@
+ #include "VideoCommon/AbstractShader.h"
+ #include "VideoCommon/AbstractTexture.h"
+ #include "VideoCommon/Present.h"
++#include "VideoCommon/RenderState.h"
+ #include "VideoCommon/ShaderCache.h"
+ #include "VideoCommon/ShaderCompileUtils.h"
+ #include "VideoCommon/VertexManagerBase.h"
+@@ -485,6 +486,24 @@ void PostProcessing::BlitFromTexture(const MathUtil::Rectangle<int>& dst,
+   src_layer = std::max(src_layer, 0);
+ 
+   MathUtil::Rectangle<int> src_rect = src;
++  // The glow, for shaders that use it (SampleGlow).
++  const AbstractTexture* glow = src_tex;
++  if (Glow::g_settings.on.load(std::memory_order_relaxed) && dst.GetWidth() > 0 &&
++      dst.GetHeight() > 0)
++  {
++    AbstractFramebuffer* const previous_framebuffer = g_gfx->GetCurrentFramebuffer();
++    // The last frame's glow is about to be drawn over: not while it is bound.
++    g_gfx->SetTexture(2, src_tex);
++    if (const AbstractTexture* made =
++            m_glow.Render(src_tex, src_rect, src_layer, static_cast<u32>(dst.GetWidth()),
++                          static_cast<u32>(dst.GetHeight())))
++    {
++      glow = made;
++    }
++    g_gfx->SetFramebuffer(previous_framebuffer);
++  }
++  g_gfx->SetSamplerState(2, RenderState::GetLinearSamplerState());
++  g_gfx->SetTexture(2, glow);
+   g_gfx->SetSamplerState(0, RenderState::GetLinearSamplerState());
+   g_gfx->SetSamplerState(1, RenderState::GetPointSamplerState());
+   g_gfx->SetTexture(0, src_tex);
+@@ -687,6 +706,8 @@ std::string PostProcessing::GetHeader(bool user_post_process) const
+   ss << GetUniformBufferHeader(user_post_process);
+   ss << "SAMPLER_BINDING(0) uniform sampler2DArray samp0;\n";
+   ss << "SAMPLER_BINDING(1) uniform sampler2DArray samp1;\n";
++  if (user_post_process)
++    ss << "SAMPLER_BINDING(2) uniform sampler2DArray samp2;\n";
+ 
+   if (g_backend_info.bSupportsGeometryShaders)
+   {
+@@ -762,6 +783,17 @@ void SetOutput(float4 color)
+ #define OptionDisabled(x) ((x) == 0)
+ 
+ )";
++  if (user_post_process)
++  {
++    ss << R"(
++// The glow in linear light (Glow.h), when it is on.
++float4 SampleGlow()
++{
++  return texture(samp2, float3((v_tex0.xy - src_rect.xy) / src_rect.zw, 0.0));
++}
++
++)";
++  }
+   return ss.str();
+ }
+ 
+diff --git a/Source/Core/VideoCommon/PostProcessing.h b/Source/Core/VideoCommon/PostProcessing.h
+index 30a0cac..5703016 100644
+--- a/Source/Core/VideoCommon/PostProcessing.h
++++ b/Source/Core/VideoCommon/PostProcessing.h
+@@ -11,6 +11,7 @@
+ #include "Common/CommonTypes.h"
+ #include "Common/MathUtil.h"
+ #include "Common/Timer.h"
++#include "VideoCommon/Glow.h"
+ #include "VideoCommon/TextureConfig.h"
+ 
+ class AbstractPipeline;
+@@ -148,6 +149,7 @@ protected:
+   std::unique_ptr<AbstractShader> m_pixel_shader;
+   std::unique_ptr<AbstractPipeline> m_pipeline;
+   std::vector<u8> m_uniform_staging_buffer;
++  Glow::Renderer m_glow;
+ 
+   AbstractTextureFormat m_framebuffer_format = AbstractTextureFormat::Undefined;
+ };

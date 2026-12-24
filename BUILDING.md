@@ -173,21 +173,30 @@ Under `[Video]` in `config.ini`, or on the command line (see
 
 | Key | Values | |
 |-|-|-|
-| `resolution` | `1920x1080` (default), `2560x1440`, `3840x2160`... | The internal render size (Dolphin's integer scales of the Wii's 640x528). `--scale 1`-`12` sets the multiple directly. |
+| `resolution` | `auto` (default: matches the window; phones start at `1920x1080`), `1920x1080`, `2560x1440`, `3840x2160`... | The internal render size (Dolphin's integer scales of the Wii's 640x528). `--scale 1`-`12` sets the multiple directly. |
 | `antialiasing` | `off`, `msaa2`, `msaa4` (default), `msaa8`, `ssaa2`, `ssaa4`, `ssaa8` | Smooths the game's thin vector lines. SSAA also shades every sample: sharper, much heavier. |
 | `fxaa` | `false` (default), `true` | Edge smoothing on the finished picture, for weak GPUs instead of MSAA. |
 | `anisotropy` | `1`, `2`, `4`, `8`, `16` (default) | Anisotropic texture filtering. |
 | `texture_filter` | `game` (default), `smooth`, `sharp` | Force smooth (linear) or sharp (nearest) texture filtering. |
 | `upscale_filter` | `default`, `bilinear`, `bicubic`, `bspline`, `mitchell`, `sharp`, `area` | How the picture is scaled to the window. `area` is the sharpest downscale from a render larger than the window; `sharp` keeps pixels crisp at low resolutions. |
 | `vsync` | `true` (default), `false` | Wait for the display; off can tear. |
-| `bloom` | `game` (default), `low`, `high` | `game` is the game's own glow, exactly as it draws it (it works at every resolution). `low` and `high` add more glow on top. |
+| `bloom` | `game`, `low`, `medium` (default), `high` | `game` is only the game's own glow, exactly as it draws it. The others add light that spreads smoothly from bright lines, on top of it. |
+| `glow_size` | `small`, `medium` (default), `large` | How far the added glow reaches. |
+| `sharpen` | `0` to `100` (default `40`) | Crisper edges on lines and text. |
+| `scanlines` | `false` (default), `true` | The dark gaps between an old TV's lines. |
 | `brightness`, `contrast`, `gamma` | `0.5` to `2` (default `1`) | Color correction. |
 | `saturation` | `0` to `2` (default `1`) | `0` is black and white. |
 | `crt` | `false` (default), `true` | A CRT's darker midtones. |
 
-`fxaa`, the extra bloom and the color settings run as one post-processing
+In the launcher and the in-game menu, **Look** on the Picture page sets all of
+these at once: Neon (the default), Neon with full glow, Arcade monitor, or The
+Wii's picture (nothing added).
+
+`fxaa`, the glow, sharpening and the color settings run as one post-processing
 pass, which the program writes to `user/Shaders/moderngekko-picture.glsl` at
-start; with them all at their defaults it doesn't run.
+start; with The Wii's picture it doesn't run. The glow is made just before it
+(`VideoCommon/Glow.cpp`): the picture in linear light, halved up to seven times
+and blended back up.
 
 ```ini
 [Video]

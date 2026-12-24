@@ -12,7 +12,7 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 
 | Option | `config.ini` key | Values |
 |-|-|-|
-| `--resolution <W>x<H>` | `resolution` | Dolphin's internal render size, e.g. `1920x1080` |
+| `--resolution <W>x<H>` | `resolution` | the internal render size: `auto` (default: the window's) or e.g. `1920x1080` |
 | `--fullscreen`, `--windowed` | `fullscreen` | `true`, `false` |
 | `--graphics <backend>` | `backend` | `Vulkan`, `OGL`; on Windows also `D3D11`, `D3D12` |
 | `--aspect <shape>` | `aspect` | `auto` (default: true widescreen at the window's shape), `21:9` or any shape of 16:9 or wider, `16:9`, `4:3`, `stretch` |
@@ -23,7 +23,10 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--texture-filter <mode>` | `texture_filter` | `game` (default), `smooth`, `sharp` |
 | `--upscale-filter <filter>` | `upscale_filter` | `default`, `bilinear`, `bicubic`, `bspline`, `mitchell`, `sharp`, `area` |
 | `--vsync`, `--no-vsync` | `vsync` | `true` (default), `false` |
-| `--bloom <level>` | `bloom` | `game` (default: the game's own glow), `low`, `high` (more glow) |
+| `--bloom <level>` | `bloom` | `game` (only the game's own glow), `low`, `medium` (default), `high` |
+| `--glow-size <size>` | `glow_size` | `small`, `medium` (default), `large` |
+| `--sharpen <n>` | `sharpen` | `0` to `100`, default `40` |
+| `--scanlines`, `--no-scanlines` | `scanlines` | `true`, `false` (default) |
 | `--brightness`, `--contrast`, `--gamma <n>` | `brightness`, `contrast`, `gamma` | `0.5` to `2`, default `1` |
 | `--saturation <n>` | `saturation` | `0` to `2`, default `1` |
 | `--crt`, `--no-crt` | `crt` | `true`, `false` |
