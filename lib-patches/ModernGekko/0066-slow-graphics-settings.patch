@@ -1,0 +1,328 @@
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index 5cd38e5..f68af27 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -52,6 +52,12 @@ struct GraphicsSettings
+   // The runtime's own post-processing pass (written to <user>/Shaders), run
+   // only when one of these differs from its default.
+   bool fxaa = false;
++  // Draw and show every other frame; the game still runs at full speed.
++  bool half_frame_rate = false;
++  // What is drawn while an effect's shader is still being made: "ubershaders"
++  // (the effect, by one big slow shader), "background" (nothing, for a
++  // moment) or "wait" (the picture waits for it).
++  std::string shader_compile = "ubershaders";
+   int bloom = 0;  // glow over the game's own: 0 none, 1 low, 2 medium, 3 high
+   double glow_spread = 0.5;  // how far it reaches, 0 to 0.95 (VideoCommon/Glow.h)
+   int sharpen = 0;            // percent
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 7522471..da0ad3e 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -58,6 +58,7 @@
+ #include "UICommon/UICommon.h"
+ #include "VideoCommon/DriverInfo.h"
+ #include "VideoCommon/FrameDumper.h"
++#include "VideoCommon/HalfFrameRate.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+ #include "VideoCommon/Present.h"
+ #include "picture_shader.hpp"
+@@ -865,6 +866,7 @@ void FrameHook(const Core::CPUThreadGuard& guard)
+ // as at the start.
+ void SetPicture(const GraphicsSettings& g)
+ {
++  HalfFrameRate::g_wanted = g.half_frame_rate;
+   if (g.internal_resolution_scale)
+     Config::SetBase(Config::GFX_EFB_SCALE, *g.internal_resolution_scale);
+   if (g.msaa)
+@@ -1530,8 +1532,11 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+                     static_cast<u32>(*impl->config.audio.sound_mode));
+   Config::SetBase(Config::MAIN_DPL2_DECODER, impl->config.audio.surround_decoder);
+   Config::SetBase(Config::GFX_SHADER_CACHE, true);
++  const std::string& shader_compile = impl->config.graphics.shader_compile;
+   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
+-                  ShaderCompilationMode::AsynchronousUberShaders);
++                  shader_compile == "background" ? ShaderCompilationMode::AsynchronousSkipRendering :
++                  shader_compile == "wait"       ? ShaderCompilationMode::Synchronous :
++                                                   ShaderCompilationMode::AsynchronousUberShaders);
+   Config::SetBase(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, true);
+   // The game's files come off the PC's disk, not a Wii's DVD drive: no
+   // emulated seek and read times (the boot to the safety screen took ~18 s).
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index ee92079..39c4e1c 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -251,13 +251,19 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+   const fs::path path = user_directory / "config.ini";
+   if (!fs::exists(path) && create_if_missing) {
+     std::string error;
+-    // The window's own size; a phone's many pixels are more than it needs.
++    ConfigResult fresh;
++    fresh.resolution = "auto"; // the window's own size
+ #ifdef __ANDROID__
+-    constexpr std::string_view resolution = "1920x1080";
+-#else
+-    constexpr std::string_view resolution = "auto";
++    // Light on the phone's GPU to start with; the settings go higher. The
++    // ubershaders are the heaviest: some phones' drivers take many seconds
++    // over each or can't make them at all (Adreno 619, Turnip).
++    fresh.resolution = "1280x720";
++    fresh.antialiasing = "off";
++    fresh.fxaa = true;
++    fresh.anisotropy = 4;
++    fresh.shader_compile = "background";
+ #endif
+-    if (!SaveConfig(user_directory, resolution, true, {}, &error))
++    if (!SaveConfig(user_directory, fresh, &error))
+       return {.error = std::move(error)};
+   }
+ 
+@@ -346,6 +352,14 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       if (!std::ranges::contains(modes, value))
+         { error = "antialiasing must be off, msaa2, msaa4, msaa8, ssaa2, ssaa4 or ssaa8"; return false; }
+       config.antialiasing = value;
++    } else if (key == "frame_rate") {
++      if (value != "30" && value != "60")
++        { error = "frame_rate must be 30 or 60"; return false; }
++      config.frame_rate = value == "30" ? 30 : 60;
++    } else if (key == "shader_compile") {
++      if (value != "ubershaders" && value != "background" && value != "wait")
++        { error = "shader_compile must be ubershaders, background or wait"; return false; }
++      config.shader_compile = value;
+     } else if (key == "fxaa") {
+       if (!ParseBoolean(value, &config.fxaa))
+         { error = "fxaa must be true or false"; return false; }
+@@ -610,6 +624,9 @@ std::string PictureLines(const ConfigResult &config) {
+   };
+   text("antialiasing", config.antialiasing, defaults.antialiasing);
+   flag("fxaa", config.fxaa, defaults.fxaa);
++  if (config.frame_rate != defaults.frame_rate)
++    out << "frame_rate=" << config.frame_rate << '\n';
++  text("shader_compile", config.shader_compile, defaults.shader_compile);
+   if (config.anisotropy != defaults.anisotropy)
+     out << "anisotropy=" << config.anisotropy << '\n';
+   text("texture_filter", config.texture_filter, defaults.texture_filter);
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index 3de29b8..f558de1 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -56,6 +56,10 @@ struct ConfigResult {
+   // "msaa4", "msaa8", "ssaa2", "ssaa4" or "ssaa8".
+   std::string antialiasing = "msaa4";
+   bool fxaa = false;
++  int frame_rate = 60;                    // 60, or 30: every other frame drawn, the same game speed
++  // While an effect's shader is made: "ubershaders", "background" or "wait"
++  // (GraphicsSettings::shader_compile).
++  std::string shader_compile = "ubershaders";
+   int anisotropy = 16;                    // 1, 2, 4, 8, 16
+   std::string texture_filter = "game";    // "game", "smooth", "sharp"
+   std::string upscale_filter = "default"; // "default", "bilinear", "bicubic", "sharp", "area"...
+diff --git a/tools/gpu_driver.cpp b/tools/gpu_driver.cpp
+index 5aacbe4..6a5af9e 100644
+--- a/tools/gpu_driver.cpp
++++ b/tools/gpu_driver.cpp
+@@ -39,7 +39,9 @@ bool SafeName(const std::string &name) {
+ 
+ bool Supported() {
+ #ifdef __ANDROID__
+-  return android_get_device_api_level() >= 28 && access("/dev/kgsl-3d0", F_OK) == 0;
++  // Not only on Adreno: libadrenotools puts any Vulkan driver in the place of
++  // the phone's, and there are such builds for Mali and Samsung's Xclipse now.
++  return android_get_device_api_level() >= 28;
+ #else
+   return false;
+ #endif
+diff --git a/tools/gpu_driver.hpp b/tools/gpu_driver.hpp
+index 8a1cada..3d3d6de 100644
+--- a/tools/gpu_driver.hpp
++++ b/tools/gpu_driver.hpp
+@@ -1,9 +1,9 @@
+ #pragma once
+ 
+-// Android: custom Vulkan drivers (Turnip and other Adreno builds) the player
++// Android: custom Vulkan drivers (Turnip, or builds for Mali and Xclipse) the player
+ // adds in the launcher (Advanced > GPU driver), loaded by Dolphin through
+-// libadrenotools in place of the phone's own. Adreno only: libadrenotools
+-// needs Qualcomm's kernel driver (/dev/kgsl-3d0) and Android 9 or newer.
++// libadrenotools in place of the phone's own. Needs Android 9 or newer; only
++// Turnip on Adreno is well tried.
+ //
+ // Each driver is a folder of <user>/GpuDrivers in Dolphin's layout:
+ //   <name>/Extracted/   the driver's files (from its zip, or a lone .so)
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 86f7a3a..587e361 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -151,6 +151,7 @@ void Usage() {
+                "       [--leaderboard | --no-leaderboard] [--leaderboard-url <url>]\n"
+                "       [--leaderboard-name <name>]\n"
+                "       [--scale <1-12>] [--antialiasing <off|msaa2|msaa4|msaa8|ssaa2|ssaa4|ssaa8>]\n"
++               "       [--frame-rate <60|30>] [--shader-compile <ubershaders|background|wait>]\n"
+                "       [--fxaa | --no-fxaa] [--anisotropy <1|2|4|8|16>]\n"
+                "       [--texture-filter <game|smooth|sharp>] [--upscale-filter <filter>]\n"
+                "       [--vsync | --no-vsync] [--bloom <game|low|medium|high>] [--crt | --no-crt]\n"
+@@ -288,6 +289,8 @@ void SetGraphics(const moderngekko::frontend::ConfigResult &config,
+       g.output_resampling = i;
+   g.vsync = config.vsync;
+   g.fxaa = config.fxaa;
++  g.half_frame_rate = config.frame_rate == 30;
++  g.shader_compile = config.shader_compile;
+   g.bloom = config.bloom == "high"     ? 3
+             : config.bloom == "medium" ? 2
+             : config.bloom == "low"    ? 1
+@@ -449,6 +452,10 @@ int RunMain(int argc, char **argv) {
+       overrides.emplace_back("scheme", value("--scheme"));
+     else if (arg == "--antialiasing" || arg == "--aa")
+       overrides.emplace_back("antialiasing", value("--antialiasing"));
++    else if (arg == "--frame-rate")
++      overrides.emplace_back("frame_rate", value("--frame-rate"));
++    else if (arg == "--shader-compile")
++      overrides.emplace_back("shader_compile", value("--shader-compile"));
+     else if (arg == "--fxaa")
+       overrides.emplace_back("fxaa", "true");
+     else if (arg == "--no-fxaa")
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 17f5660..b3b42fa 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -45,7 +45,7 @@ struct Choice {
+ // how it is chosen, its label and a line of help.
+ struct Setting {
+   enum class Kind {
+-    Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend, GpuDriver, Look, Songs
++    Choice, IntChoice, Flag, Slider, Number, Path, Resolution, Backend, GpuDriver, Look, Quality, Songs
+   };
+   Kind kind;
+   const char *label;
+@@ -101,6 +101,40 @@ void SetLook(ConfigResult &c, const Look &l) {
+ }
+ constexpr const char *kOwnLook = "Your own";
+ 
++// How much work the picture is for the graphics chip, in one setting.
++struct Quality {
++  const char *name;
++  const char *resolution;
++  int dolphin_scale;
++  const char *antialiasing;
++  bool fxaa;
++  int anisotropy;
++  int frame_rate;
++};
++constexpr Quality kQualities[] = {
++    {"Lightest (30 fps)", "1280x720", 2, "off", true, 1, 30},
++    {"Light (phones, old laptops)", "1280x720", 2, "off", true, 4, 60},
++    {"Balanced (handhelds)", "1920x1080", 3, "msaa2", false, 8, 60},
++    {"Full", "auto", 0, "msaa4", false, 16, 60},
++};
++int QualityOf(const ConfigResult &c) {
++  for (int i = 0; i < static_cast<int>(std::size(kQualities)); ++i) {
++    const Quality &q = kQualities[i];
++    if (c.resolution == q.resolution && c.antialiasing == q.antialiasing && c.fxaa == q.fxaa &&
++        c.anisotropy == q.anisotropy && c.frame_rate == q.frame_rate)
++      return i;
++  }
++  return -1;
++}
++void SetQuality(ConfigResult &c, const Quality &q) {
++  c.resolution = q.resolution;
++  c.dolphin_scale = q.dolphin_scale;
++  c.antialiasing = q.antialiasing;
++  c.fxaa = q.fxaa;
++  c.anisotropy = q.anisotropy;
++  c.frame_rate = q.frame_rate;
++}
++
+ // A resolution's name.
+ std::string ResolutionText(const std::string &value) {
+   return value == "auto" ? "Match the window" : value;
+@@ -161,6 +195,8 @@ Setting FilePath(const char *label, std::string ConfigResult::*member, const cha
+ const std::vector<Setting> &PageSettings(Page page) {
+   using C = ConfigResult;
+   static const std::vector<Setting> display = {
++      {Setting::Kind::Quality, "Quality",
++       "Sets resolution, anti-aliasing, filtering and frame rate for your graphics chip."},
+       {Setting::Kind::Resolution, "Internal resolution",
+        "Render size. Higher is sharper and heavier."},
+       Pick("Screen shape", &C::aspect,
+@@ -172,6 +208,8 @@ const std::vector<Setting> &PageSettings(Page page) {
+             {"stretch", "16:9 stretched to fill"}},
+            "Auto shows more of the playfield on screens wider than 16:9."),
+       Toggle("Fullscreen", &C::fullscreen, "Kept for the next start. Alt+Enter switches too.", kDesktop),
++      PickNumber("Frame rate", &C::frame_rate, {{"60", "60"}, {"30", "30 (half the work)"}},
++                 "30 is steadier on a slow graphics chip. The game's speed is the same."),
+       Toggle("VSync", &C::vsync, "Wait for the display. Off can tear."),
+       Pick("Anti-aliasing", &C::antialiasing,
+            {{"off", "Off"},
+@@ -279,6 +317,11 @@ const std::vector<Setting> &PageSettings(Page page) {
+ #else
+                "Try OpenGL if Vulkan doesn't start or draws wrongly."}),
+ #endif
++      AtStart(Pick("New effects", &C::shader_compile,
++           {{"ubershaders", "Draw them at once (fast graphics)"},
++            {"background", "Leave them out until ready (slow graphics)"},
++            {"wait", "Wait for them (short stops)"}},
++           "The first time an effect appears, its shader has to be made.")),
+       AtStart(Pick("Frame generation", &C::framegen,
+            {{"off", "Off"}, {"2x", "2x"}, {"3x", "3x"}, {"4x", "4x"}},
+            "Lossless Scaling's, with your own Lossless.dll. Vulkan only.", kDesktop)),
+@@ -288,7 +331,8 @@ const std::vector<Setting> &PageSettings(Page page) {
+       FilePath("Lossless.dll", &C::lossless_dll,
+                "Empty: found in Steam or a lossless_scaling folder.", kDesktop),
+       {Setting::Kind::GpuDriver, "GPU driver",
+-       "Turnip and other Adreno Vulkan drivers, as a .zip or .so. Used from the next game "
++       "Another Vulkan driver, as a .zip or .so: Turnip on Snapdragon phones; there are some "
++       "for Mali and Samsung's Xclipse too. Used from the next game "
+        "start; if one fails, the phone's own comes back.",
+        kAndroid},
+   };
+@@ -460,6 +504,19 @@ bool DrawControl(const Setting &setting, ConfigResult &config) {
+     }
+     return changed;
+   }
++  case Setting::Kind::Quality: {
++    const int now = QualityOf(config);
++    bool changed = false;
++    if (ImGui::BeginCombo("##value", now < 0 ? kOwnLook : kQualities[now].name)) {
++      for (int i = 0; i < static_cast<int>(std::size(kQualities)); ++i)
++        if (ImGui::Selectable(kQualities[i].name, i == now)) {
++          SetQuality(config, kQualities[i]);
++          changed = true;
++        }
++      ImGui::EndCombo();
++    }
++    return changed;
++  }
+   case Setting::Kind::Backend: {
+     // Matched in lower case; config.ini keeps Dolphin's name.
+     const auto &backends = SupportedGraphicsBackends();
+@@ -1388,6 +1445,10 @@ std::string MenuValue(const Setting &setting) {
+     const int look = LookOf(config);
+     return look < 0 ? kOwnLook : kLooks[look].name;
+   }
++  case Setting::Kind::Quality: {
++    const int quality = QualityOf(config);
++    return quality < 0 ? kOwnLook : kQualities[quality].name;
++  }
+   case Setting::Kind::Backend: {
+     const auto &backends = SupportedGraphicsBackends();
+     const int index = IndexOf(backends, config.graphics_backend,
+@@ -1434,6 +1495,9 @@ void MenuChange(const Setting &setting, int direction) {
+   case Setting::Kind::Look:
+     SetLook(config, kLooks[Around(LookOf(config), direction, std::size(kLooks))]);
+     break;
++  case Setting::Kind::Quality:
++    SetQuality(config, kQualities[Around(QualityOf(config), direction, std::size(kQualities))]);
++    break;
+   case Setting::Kind::Resolution: {
+     // Not around: from the smallest to 8K in one press.
+     const auto &resolutions = SupportedResolutions();
+@@ -1464,6 +1528,9 @@ void CopySetting(const Setting &setting, const ConfigResult &from, ConfigResult
+   if (setting.kind == Setting::Kind::Resolution) {
+     to.resolution = from.resolution;
+     to.dolphin_scale = from.dolphin_scale;
++  } else if (setting.kind == Setting::Kind::Quality) {
++    SetQuality(to, {"", from.resolution.c_str(), from.dolphin_scale, from.antialiasing.c_str(),
++                    from.fxaa, from.anisotropy, from.frame_rate});
+   } else if (setting.kind == Setting::Kind::Look) {
+     SetLook(to, {"", from.bloom.c_str(), from.glow_size.c_str(), from.sharpen, from.scanlines,
+                  from.crt, from.brightness, from.contrast, from.saturation, from.gamma});

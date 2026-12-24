@@ -41,6 +41,16 @@ Unpack it, start `gwgrecomp` and pick your disc image. Its files are unpacked
 once, then Play starts the game. There is nothing to compile. (No release is
 out yet.)
 
+### Slow phone or PC
+- Settings > Display > **Quality**: Light, or Lightest for a steady 30 fps at
+  half the work (the game's speed stays the same). Phones start at Light.
+- Settings > Picture > **Glow** at "Only the game's own" is the lightest.
+- Android: Settings > Advanced > **GPU driver** takes another Vulkan driver,
+  as the .zip it comes in. On Snapdragon phones Turnip is often faster. If a
+  driver fails, the phone's own is back at the next start.
+- If the picture is wrong or missing, try another **Graphics backend** in
+  Advanced: OpenGL ES on a phone, Direct3D 11 on older Intel graphics.
+
 ## Building
 See [BUILDING.md](BUILDING.md).
 

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ (and Samsung's Game Booster, which uses it): no shrinking of the
+     picture or capping of the frame rate behind the game's back. A capped game
+     would wait for the screen and run slow; its own settings do both properly. -->
+<game-mode-config xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsBatteryGameMode="false"
+    android:supportsPerformanceGameMode="false"
+    android:allowGameDownscaling="false"
+    android:allowGameFpsOverride="false" />

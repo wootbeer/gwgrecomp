@@ -179,9 +179,11 @@ Under `[Video]` in `config.ini`, or on the command line (see
 
 | Key | Values | |
 |-|-|-|
-| `resolution` | `auto` (default: matches the window; phones start at `1920x1080`), `1920x1080`, `2560x1440`, `3840x2160`... | The internal render size (Dolphin's integer scales of the Wii's 640x528). `--scale 1`-`12` sets the multiple directly. |
+| `resolution` | `auto` (default: matches the window; phones start at `1280x720`), `1920x1080`, `2560x1440`, `3840x2160`... | The internal render size (Dolphin's integer scales of the Wii's 640x528). `--scale 1`-`12` sets the multiple directly. |
 | `antialiasing` | `off`, `msaa2`, `msaa4` (default), `msaa8`, `ssaa2`, `ssaa4`, `ssaa8` | Smooths the game's thin vector lines. SSAA also shades every sample: sharper, much heavier. |
 | `fxaa` | `false` (default), `true` | Edge smoothing on the finished picture, for weak GPUs instead of MSAA. |
+| `frame_rate` | `60` (default), `30` | `30` draws and shows every other frame: about half the work for the graphics chip, and steadier on a slow one than a rate that keeps dropping from 60. The game's speed is the same. |
+| `shader_compile` | `ubershaders` (default), `background` (phones start with it), `wait` | What is drawn while a new effect's shader is being made: the effect, by one big shader that is slow on weak chips; nothing, for a moment; or the picture waits. Advanced > New effects. |
 | `anisotropy` | `1`, `2`, `4`, `8`, `16` (default) | Anisotropic texture filtering. |
 | `texture_filter` | `game` (default), `smooth`, `sharp` | Force smooth (linear) or sharp (nearest) texture filtering. |
 | `upscale_filter` | `default`, `bilinear`, `bicubic`, `bspline`, `mitchell`, `sharp`, `area` | How the picture is scaled to the window. `area` is the sharpest downscale from a render larger than the window; `sharp` keeps pixels crisp at low resolutions. |
@@ -193,6 +195,12 @@ Under `[Video]` in `config.ini`, or on the command line (see
 | `brightness`, `contrast`, `gamma` | `0.5` to `2` (default `1`) | Color correction. |
 | `saturation` | `0` to `2` (default `1`) | `0` is black and white. |
 | `crt` | `false` (default), `true` | A CRT's darker midtones. |
+
+**Quality** on the Display page sets the resolution, anti-aliasing, filtering
+and frame rate at once: Lightest (30 fps), Light (where phones start),
+Balanced or Full (where PCs start). On a slow graphics chip also try **Glow**
+at "Only the game's own" and Advanced > New effects at "Leave them out until
+ready".
 
 In the launcher and the in-game menu, **Look** on the Picture page sets all of
 these at once: Neon (the default), Neon with full glow, Arcade monitor, or The

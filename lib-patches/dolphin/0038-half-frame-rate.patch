@@ -1,0 +1,204 @@
+diff --git a/Source/Core/Common/Timer.cpp b/Source/Core/Common/Timer.cpp
+index fcbbd7b..b3014d4 100644
+--- a/Source/Core/Common/Timer.cpp
++++ b/Source/Core/Common/Timer.cpp
+@@ -154,8 +154,14 @@ PrecisionTimer::~PrecisionTimer()
+ 
+ void PrecisionTimer::SleepUntil(Clock::time_point target)
+ {
++#if defined(_WIN32)
+   constexpr auto SPIN_TIME =
+       std::chrono::milliseconds{TIMER_RESOLUTION_MS} + std::chrono::microseconds{20};
++#else
++  // Linux and Android wake within about 0.1 ms of the time asked for: a whole
++  // millisecond of spinning at each wait kept a core busy (heat and battery).
++  constexpr auto SPIN_TIME = std::chrono::microseconds{200};
++#endif
+ 
+ #if defined(_WIN32)
+   while (true)
+diff --git a/Source/Core/VideoCommon/BPStructs.cpp b/Source/Core/VideoCommon/BPStructs.cpp
+index 180bc86..9bc3783 100644
+--- a/Source/Core/VideoCommon/BPStructs.cpp
++++ b/Source/Core/VideoCommon/BPStructs.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "VideoCommon/BPStructs.h"
+ 
++#include "VideoCommon/HalfFrameRate.h"
++
+ #include <algorithm>
+ #include <cstring>
+ #include <string>
+@@ -306,7 +308,9 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+         // bpmem.zcontrol.pixel_format to PixelFormat::Z24 is when the game wants to copy from
+         // ZBuffer (Zbuffer uses 24-bit Format)
+         bool is_depth_copy = bpmem.zcontrol.pixel_format == PixelFormat::Z24;
+-        g_texture_cache->CopyRenderTargetToTexture(
++        // In a frame left out there is nothing to copy: the last frame's copy stays.
++        if (!HalfFrameRate::g_leaving_out)
++          g_texture_cache->CopyRenderTargetToTexture(
+             destAddr, PE_copy.tp_realFormat(), copy_width, copy_height, destStride, is_depth_copy,
+             srcRect, PE_copy.intensity_fmt && PE_copy.auto_conv, PE_copy.half_scale, 1.0f,
+             s_gammaLUT[PE_copy.gamma], bpmem.triggerEFBCopy.clamp_top,
+@@ -340,6 +344,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+             destAddr, EFBCopyFormat::XFB, copy_width, height, destStride, is_depth_copy, srcRect,
+             false, false, yScale, s_gammaLUT[PE_copy.gamma], bpmem.triggerEFBCopy.clamp_top,
+             bpmem.triggerEFBCopy.clamp_bottom, bpmem.copyfilter.GetCoefficients());
++        HalfFrameRate::OnFrameDrawn();
+ 
+         auto& system = Core::System::GetInstance();
+ 
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index 7266aed..6b429d1 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -145,6 +145,7 @@ add_library(videocommon
+   PixelShaderManager.h
+   Glow.cpp
+   Glow.h
++  HalfFrameRate.h
+   PostProcessing.cpp
+   PostProcessing.h
+   Present.cpp
+diff --git a/Source/Core/VideoCommon/HalfFrameRate.h b/Source/Core/VideoCommon/HalfFrameRate.h
+new file mode 100644
+index 0000000..b88342e
+--- /dev/null
++++ b/Source/Core/VideoCommon/HalfFrameRate.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <atomic>
++
++// Draws and shows every other frame, for graphics chips that can't keep up
++// with 60 a second. The game runs on as always: a frame left out has its draws
++// and its copies to textures skipped, and its picture isn't shown.
++namespace HalfFrameRate
++{
++inline std::atomic<bool> g_wanted{false};
++
++// GPU thread only. The frame being drawn now is left out.
++inline bool g_leaving_out = false;
++inline int g_fields = 0;
++inline int g_frames = 0;
++inline bool g_game_is_slow = false;
++
++// The TV's next field (60 a second) is due.
++inline void OnField()
++{
++  ++g_fields;
++}
++
++// The game's frame is finished (copied to the XFB).
++inline void OnFrameDrawn()
++{
++  // A part of the game that draws only 30 a second itself keeps them all.
++  if (++g_frames >= 16)
++  {
++    g_game_is_slow = g_fields >= 24;
++    g_frames = g_fields = 0;
++  }
++  g_leaving_out = !g_leaving_out && g_wanted && !g_game_is_slow;
++}
++}  // namespace HalfFrameRate
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 7c62730..900ce75 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "VideoCommon/Present.h"
+ 
++#include "VideoCommon/HalfFrameRate.h"
++
+ #include "Common/ChunkFile.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+@@ -150,8 +152,17 @@ bool Presenter::FetchXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_heigh
+   }
+   else
+   {
+-    m_xfb_entry =
+-        g_texture_cache->GetXFBTexture(xfb_addr, fb_width, fb_height, fb_stride, &m_xfb_rect);
++    MathUtil::Rectangle<int> xfb_rect;
++    auto entry =
++        g_texture_cache->GetXFBTexture(xfb_addr, fb_width, fb_height, fb_stride, &xfb_rect);
++    if (entry->is_left_out_frame && m_xfb_entry)
++    {
++      // Nothing was drawn for this one (HalfFrameRate): the last picture stays.
++      m_xfb_entry->AcquireContentLock();
++      return true;
++    }
++    m_xfb_entry = std::move(entry);
++    m_xfb_rect = xfb_rect;
+     m_last_xfb_id = m_xfb_entry->id;
+ 
+     m_xfb_entry->AcquireContentLock();
+@@ -168,6 +179,7 @@ bool Presenter::FetchXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_heigh
+ void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks,
+                        TimePoint presentation_time)
+ {
++  HalfFrameRate::OnField();
+   bool is_duplicate = FetchXFB(xfb_addr, fb_width, fb_stride, fb_height, ticks);
+ 
+   PresentInfo present_info{
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.cpp b/Source/Core/VideoCommon/TextureCacheBase.cpp
+index c5d6096..8385ca8 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.cpp
++++ b/Source/Core/VideoCommon/TextureCacheBase.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "VideoCommon/TextureCacheBase.h"
+ 
++#include "VideoCommon/HalfFrameRate.h"
++
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
+@@ -2317,6 +2319,7 @@ void TextureCacheBase::CopyRenderTargetToTexture(
+       {
+         entry->should_force_safe_hashing = is_xfb_copy;
+         entry->SetXfbCopy(dstStride);
++        entry->is_left_out_frame = HalfFrameRate::g_leaving_out;
+       }
+       else
+       {
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.h b/Source/Core/VideoCommon/TextureCacheBase.h
+index d596f84..0f8ef5b 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.h
++++ b/Source/Core/VideoCommon/TextureCacheBase.h
+@@ -136,6 +136,7 @@ struct TCacheEntry
+   bool has_arbitrary_mips = false;
+   bool should_force_safe_hashing = false;  // for XFB
+   bool is_xfb_copy = false;
++  bool is_left_out_frame = false;  // an XFB copy of a frame HalfFrameRate left out
+   bool is_xfb_container = false;
+   u64 id = 0;
+   u32 content_semaphore = 0;  // Counts up
+diff --git a/Source/Core/VideoCommon/VertexManagerBase.cpp b/Source/Core/VideoCommon/VertexManagerBase.cpp
+index 2bc6d58..14071ca 100644
+--- a/Source/Core/VideoCommon/VertexManagerBase.cpp
++++ b/Source/Core/VideoCommon/VertexManagerBase.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "VideoCommon/VertexManagerBase.h"
+ 
++#include "VideoCommon/HalfFrameRate.h"
++
+ #include <array>
+ #include <cmath>
+ #include <memory>
+@@ -614,7 +616,8 @@ void VertexManagerBase::Flush()
+     std::optional<CustomPixelShader> custom_pixel_shader;
+     std::vector<std::string> custom_pixel_texture_names;
+     std::span<u8> custom_pixel_shader_uniforms;
+-    bool skip = false;
++    // A draw that counts pixels for the game is always made.
++    bool skip = HalfFrameRate::g_leaving_out && !PerfQueryBase::ShouldEmulate();
+     for (size_t i = 0; i < texture_names.size(); i++)
+     {
+       GraphicsModActionData::DrawStarted draw_started{texture_units, &skip, &custom_pixel_shader,

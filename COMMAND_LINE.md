@@ -19,6 +19,8 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--scale <1-12>` | `resolution` | the internal resolution as a multiple of the Wii's 640x528 |
 | `--antialiasing <mode>` | `antialiasing` | `off`, `msaa2`, `msaa4` (default), `msaa8`, `ssaa2`, `ssaa4`, `ssaa8` |
 | `--fxaa`, `--no-fxaa` | `fxaa` | `true`, `false` |
+| `--frame-rate <n>` | `frame_rate` | `60` (default), `30`: every other frame is drawn, the game's speed is the same |
+| `--shader-compile <mode>` | `shader_compile` | `ubershaders` (default), `background` (new effects are left out until their shader is ready), `wait` |
 | `--anisotropy <n>` | `anisotropy` | `1`, `2`, `4`, `8`, `16` (default) |
 | `--texture-filter <mode>` | `texture_filter` | `game` (default), `smooth`, `sharp` |
 | `--upscale-filter <filter>` | `upscale_filter` | `default`, `bilinear`, `bicubic`, `bspline`, `mitchell`, `sharp`, `area` |

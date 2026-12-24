@@ -93,7 +93,8 @@ To do (Android unless noted):
   and exits with 3, and a custom GPU driver that failed is dropped at the
   next start. Still open: falling back to OpenGL ES.
 - **Turnip** custom driver for older Adreno (ortarecomp): done (2026-12-15).
-  Advanced > GPU driver, Adreno only (libadrenotools needs `/dev/kgsl-3d0`).
+  Advanced > GPU driver. Offered on every GPU since 2026-12-24: there are
+  such driver zips for Mali and Samsung's Xclipse too, untried here.
   The Java side (GpuDriverInstaller, from ortarecomp) unpacks a picked zip
   or .so into `user/GpuDrivers/<name>/Extracted/` with `library.txt`; the
   runner sets Dolphin's driver folders and `DriverLibName`, and Dolphin's
@@ -104,17 +105,33 @@ To do (Android unless noted):
 - **Fast cores / performance hints** for the CPU and GPU threads (warecomp:
   36-55 fps to 51-59 on a Moto G 5G 2024): done
   (`src/runtime/android_perf.cpp`). Not yet measured on a phone.
-- **Lighter defaults on phones** (warecomp): 1x or 2x resolution, no MSAA;
-  check the glow still looks right at 1x.
+- **Lighter defaults on phones** (warecomp): done (2026-12-24): a new
+  install starts at 2x with FXAA instead of MSAA, 4x filtering and
+  `shader_compile=background`. Saved settings are kept.
 - **Log the GPU and driver**, and put them in crash reports: done for every
   platform (2026-12-24, `dolphin/0036`, `ModernGekko/0064`). Direct3D gives
   the GPU's name only.
-- **Steady 30 fps option** for weak GPUs (ortarecomp): the game runs at full
-  speed and every other frame is shown. Only worth it if 60 drops a lot on
-  real devices.
-- **Shader build mode**: ModernGekko uses hybrid ubershaders, which are heavy
-  on weak GPUs. Dolphin's game settings (`[Video_Settings]
-  ShaderCompilationMode`) can change it per platform; measure first.
+- **Steady 30 fps option** for weak GPUs (ortarecomp): done (2026-12-24,
+  `frame_rate=30`, dolphin's `VideoCommon/HalfFrameRate.h`): the game runs at
+  full speed; every other frame's draws and texture copies are skipped and
+  its picture isn't shown. On this machine's software renderer the drone
+  select scenes ran up to about twice as fast. Parts the game itself draws at
+  30 keep every frame. A one-off copy the game makes of the screen could
+  miss its frame; none seen in ten scenes.
+- **Shader build mode**: done (2026-12-24, `shader_compile`): ubershaders on
+  PC, `background` on phones, where ubershaders are the heaviest shaders and
+  some drivers fail on them (Adreno 619, Turnip in the sibling projects).
+- **Quality** on the Display page sets resolution, anti-aliasing, filtering
+  and frame rate at once.
+- **Samsung's Game Booster / Android's game modes**: `game_mode_config.xml`
+  turns off the system's own picture shrinking and frame rate cap.
+- **Less spinning**: Dolphin's precision timer spun for 1 ms at each wait on
+  Linux and Android; now 0.2 ms (heat and battery).
+- Already right in Dolphin, checked against the sibling projects' fixes:
+  optional Vulkan features are only used where present, a pipeline the driver
+  fails to make is remembered and its draws skipped (Adreno 619, S24 Ultra),
+  present wait isn't used (Moto G60), no descriptor indexing is needed
+  (Mali-G52).
 
 ## Screen shape and sound (2026-12-14)
 
