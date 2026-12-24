@@ -1,0 +1,48 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 7f7bc62..367dda1 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1848,9 +1848,10 @@ RuntimeRunResult Runtime::Run() {
+       const int shaders =
+           g_stats.num_pixel_shaders_created + g_stats.num_vertex_shaders_created;
+       std::cout << fmt::format("performance: last 10 s {:.0f}% speed (slowest second {:.0f}%), "
+-                               "{:.0f} FPS, {} new shaders",
++                               "{:.0f} FPS, {} new shaders{}",
+                                sum / seconds, slowest, perf.GetFPS(),
+-                               shaders_before < 0 ? 0 : std::max(shaders - shaders_before, 0))
++                               shaders_before < 0 ? 0 : std::max(shaders - shaders_before, 0),
++                               shaders_before < 0 ? " (the game starting up)" : "")
+                 << std::endl;
+       // The sine/cosine shortcut (and its cache) and floor: how often they
+       // ran and how they ended, so a log shows whether they are working.
+diff --git a/src/runtime/native_audio.cpp b/src/runtime/native_audio.cpp
+index 9f79112..07988e2 100644
+--- a/src/runtime/native_audio.cpp
++++ b/src/runtime/native_audio.cpp
+@@ -52,6 +52,8 @@ struct State
+   std::vector<float> last;      // the last frame played, faded while the queue is dry
+   std::vector<float> out;       // the device thread's scratch
+   bool started = false;         // the queue has reached kTargetMs once
++  bool heard = false;           // something audible has been queued: while the game loads it sends
++                                // silence, in fits and starts, and a gap in that is no dropout
+   u32 dry = 0;                  // device pulls the queue couldn't fill, for the log
+   u32 dropped = 0;              // frames dropped for a queue past kMaxMs
+   Uint64 last_report = 0;
+@@ -105,7 +107,7 @@ void SDLCALL Pull(void* userdata, SDL_AudioStream* stream, int additional, int)
+     std::copy_n(s.out.begin() + static_cast<std::ptrdiff_t>(take - ch), ch, s.last.begin());
+   if (take < want)
+   {
+-    if (s.started)
++    if (s.started && s.heard)
+       ++s.dry;
+     for (size_t i = take; i < want; i += ch)
+     {
+@@ -132,6 +134,8 @@ void Queue(State& s, const float* samples, size_t count)
+   u32 dry = 0, dropped = 0;
+   {
+     std::lock_guard guard(s.lock);
++    if (!s.heard)
++      s.heard = std::any_of(samples, samples + count, [](float v) { return std::fabs(v) > 0.0005f; });
+     s.queue.insert(s.queue.end(), samples, samples + count);
+     ms = QueuedMs(s);
+     if (ms > kMaxMs)

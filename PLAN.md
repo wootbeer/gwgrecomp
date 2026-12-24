@@ -775,4 +775,10 @@ morph in them (337,009, 680,766 and 343,754 cells, none handed back) all ran
 at 100%, slowest second 100% (82-83% on 2d993d2), and no slow-second profile
 was logged. Closing took 202 ms. The grid physics can stay as it is on this
 PC; it is the next target if a slower machine (Steam Deck, phones) needs it.
-Only the start still dips (slowest second 69% while the game loads).
+The window focus fix works there too.
+
+The start's dip (slowest second 64-69%, sound "ran out" about 90 times) is the
+game loading: its thread is flat out for the first 1.4 s on Linux, spread over
+many routines, and it sends only silence for over 12 s, so nobody hears it.
+ModernGekko/0052 counts dropouts from the first audible sound only, and the
+first performance line says the game was starting up.
