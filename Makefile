@@ -80,6 +80,8 @@ tools: patches
 	cmake --build $(MG_BUILD) --target moderngekko-port moderngekko-run moderngekko-launcher dolphin-tool -j$(JOBS)
 	@# The window icon (X11 reads icon.png beside the program).
 	cp icons/app.png $(MG_BUILD)/icon.png
+	@# Its pictures in Steam (the launcher's Add to Steam).
+	mkdir -p $(MG_BUILD)/steam && cp icons/steam/*.png $(MG_BUILD)/steam/
 	@# The game's settings, put in the user folder at the first start.
 	mkdir -p $(MG_BUILD)/defaults && cp -r config/GameSettings config/Hacks $(MG_BUILD)/defaults/
 

@@ -125,6 +125,7 @@ def main():
                       encoding="utf-8", newline="\r\n" if WINDOWS else "\n")
     files = programs + [(readme, "README.txt"), (ROOT / "COPYING", "COPYING"),
                         (ROOT / "icons/app.png", "icon.png")]
+    files += tree(ROOT / "icons" / "steam", "steam")
     files += tree(BUILD / "Sys", "Sys")
     files += tree(ROOT / "config" / "GameSettings", "defaults/GameSettings")
     files += tree(ROOT / "config" / "Hacks", "defaults/Hacks")

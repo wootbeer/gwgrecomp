@@ -856,3 +856,16 @@ Less CPU for the game's thread (2026-12-24, ModernGekko/0067, dolphin/0039):
 - Checked: a player on the old GCC module and one on this one stay in step
   online over 1800 controller reads. Not measured on a phone or on Windows.
 - Left: the grid's physics (0x80056A00), about 17% of the thread in play.
+
+Save states, screenshots, save files, vibration, Add to Steam (2026-12-24,
+ModernGekko/0069, dolphin/0040):
+- src/runtime/save_states.cpp, the menu's Save state / Load state pages, F5, F8,
+  F9 (PlatformInput keys on X11, Wayland and Windows). The emulator's leftover
+  hotkeys are gone; on Windows, Space (the Bomb key) also ran the game at 2x,
+  and the File menu could load a state or pause during online play.
+- Leaderboards: a score made with hacks stayed in the save and the next clean run
+  sent it. Now noted in leaderboard.ini (helpedN) against what the save file held
+  at the start, also after a save state. Someone who joined an online game sent
+  the host's bests as their own; joiners send nothing now.
+- tools/steam_shortcut.cpp from our Worms Armageddon port. Checked against a made
+  up Steam folder only, not a real Steam.

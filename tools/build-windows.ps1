@@ -226,7 +226,9 @@ function Build-Tools {
         "-DMODERNGEKKO_APP_ICON_RES=$((Resolve-Path 'icons/app.res').Path -replace '\\', '/')")
     Invoke-Checked cmake @('--build', $MgBuild, '--target', 'moderngekko-port', 'moderngekko-run', 'moderngekko-launcher', 'dolphin-tool')
     # The game's settings, put in the user folder at the first start.
-    New-Item -ItemType Directory -Force "$MgBuild/defaults" | Out-Null
+    New-Item -ItemType Directory -Force "$MgBuild/defaults", "$MgBuild/steam" | Out-Null
+    # Its pictures in Steam (the launcher's Add to Steam).
+    Copy-Item -Force 'icons/steam/*.png' "$MgBuild/steam/"
     Copy-Item -Recurse -Force 'config/GameSettings', 'config/Hacks' "$MgBuild/defaults/"
     # The programs under their old names, from builds before the rename.
     Remove-Item -Force -ErrorAction SilentlyContinue "$MgBuild/moderngekko-run.exe", "$MgBuild/moderngekko-run.pdb", "$MgBuild/ModernGekko.exe"

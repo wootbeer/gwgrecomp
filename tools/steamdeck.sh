@@ -108,6 +108,7 @@ exec "${WRAP[@]}" "$BUILD/moderngekko-run" --game "$ROOT/game/RGLE7D" \
 EOF
   else
     cat >> "$script" <<'EOF'
+export GWG_LAUNCHER_SCRIPT="$ROOT/build/steamdeck/gwgrecomp-launcher.sh"
 cd "$BUILD" && exec "${WRAP[@]}" "$BUILD/ModernGekko" "$@"
 EOF
   fi

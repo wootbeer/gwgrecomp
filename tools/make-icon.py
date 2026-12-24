@@ -3,7 +3,8 @@
 
     python3 tools/make-icon.py            (needs Pillow; llvm-rc for app.res)
 
-Writes icons/app.png (256), icons/app-512.png, icons/app.ico (16-256) and,
+Writes icons/app.png (256), icons/app-512.png, icons/app.ico (16-256), the
+pictures for Steam's library in icons/steam/ (the launcher's Add to Steam) and,
 when llvm-rc is installed, icons/app.res (app.ico as icon 101, Dolphin's IDI_ICON1, for the Windows
 linker).
 """
@@ -14,7 +15,7 @@ import shutil
 import subprocess
 import tempfile
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 SIZE = 1024
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -122,6 +123,36 @@ def glow(layer, radius, strength):
     return Image.eval(blurred, lambda v: min(255, int(v * strength)))
 
 
+def steam_picture(art, name, size, centre, art_size, lines, text_at, text_size):
+    """The galaxy at `centre` over a dark grid that fades out, and the title in neon."""
+    w, h = size
+    img = Image.new("RGB", size, (6, 6, 22))
+    d = ImageDraw.Draw(img)
+    step = max(w, h) // 24
+    for x in range(centre[0] % step, w, step):
+        d.line((x, 0, x, h), fill=(16, 24, 64), width=2)
+    for y in range(centre[1] % step, h, step):
+        d.line((0, y, w, y), fill=(16, 24, 64), width=2)
+    square = art.resize((art_size, art_size), Image.LANCZOS)
+    fade = Image.new("L", square.size, 0)
+    edge = art_size // 14
+    ImageDraw.Draw(fade).ellipse((edge, edge, art_size - edge, art_size - edge), fill=255)
+    fade = fade.filter(ImageFilter.GaussianBlur(edge * 0.8))
+    img.paste(square, (centre[0] - art_size // 2, centre[1] - art_size // 2), fade)
+    text = Image.new("RGB", size, 0)
+    d = ImageDraw.Draw(text)
+    y = text_at[1]
+    for i, line in enumerate(lines):
+        big = i < len(lines) - 1
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", text_size if big else int(text_size * 0.5))
+        d.text((text_at[0], y), line, font=font, fill=(110, 255, 90) if big else (0, 240, 255),
+               anchor="ma")
+        y += int(text_size * 1.15)
+    img = ImageChops.add(img, glow(text, text_size * 0.3, 0.9))
+    img = ImageChops.lighter(img, text)
+    img.save(os.path.join(OUT, "steam", name), optimize=True)
+
+
 def main():
     img = background()
     shapes = galaxy()
@@ -129,6 +160,12 @@ def main():
     img = ImageChops.add(img, glow(shapes, 8, 1.3))
     img = ImageChops.add(img, shapes)
     img = ImageChops.add(img, core())
+
+    os.makedirs(os.path.join(OUT, "steam"), exist_ok=True)
+    title = ["GEOMETRY WARS", "GALAXIES", "Recompiled"]
+    steam_picture(img, "capsule.png", (600, 900), (300, 370), 620, title, (300, 670), 54)
+    steam_picture(img, "wide.png", (920, 430), (200, 215), 390, title, (660, 130), 46)
+    steam_picture(img, "hero.png", (1920, 620), (960, 310), 900, [], (0, 0), 1)
 
     rgba = img.convert("RGBA")
     rgba.putalpha(rounded_mask(SIZE, SIZE // 6))

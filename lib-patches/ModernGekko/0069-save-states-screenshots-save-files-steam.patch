@@ -1,0 +1,1550 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e7c1f1c..a08c488 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -365,7 +365,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     target_link_libraries(moderngekko PRIVATE core uicommon imgui)
+     # Online leaderboards (leaderboard.cpp): Dolphin's curl, or the system's.
+     target_sources(moderngekko PRIVATE src/runtime/leaderboard.cpp src/runtime/lockstep.cpp
+-        src/runtime/ingame_menu.cpp src/runtime/button_map.cpp
++        src/runtime/ingame_menu.cpp src/runtime/button_map.cpp src/runtime/save_states.cpp
+         src/runtime/profiler.cpp)
+     if(WIN32)
+         target_link_libraries(moderngekko PRIVATE dbghelp winmm)
+@@ -680,6 +680,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+ 
+     add_executable(moderngekko-launcher
+         tools/moderngekko_launcher.cpp
++        tools/steam_shortcut.cpp
+         tools/frontend_config.cpp
+         tools/settings_ui.cpp
+         tools/netplay/http_get.cpp
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+index 8581d02..5a37d78 100644
+--- a/include/moderngekko/menu.hpp
++++ b/include/moderngekko/menu.hpp
+@@ -64,6 +64,7 @@ void SetNetplayPage(NetplayPage page);
+ // Wii's 4:3 or 16:9, 3D on or off) and, online, the screen shape (the host's).
+ void ApplyPicture(const GraphicsSettings& graphics);
+ void ApplyVolumes(int volume, int music, int effects);
++void ApplyVibration(int percent);  // 0: off
+ void UseOwnMusic(bool use);  // the songs in <user>/Music
+ void ShowFpsInTitle(bool show);
+ void SetFullscreen(bool fullscreen);
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index f68af27..48e8a22 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -154,6 +154,14 @@ struct RuntimeConfig
+   // while gecko_codes has any code.
+   std::string leaderboard_url;
+   std::string leaderboard_name;
++  // How strongly the gamepad vibrates, 0 (off) to 100.
++  int vibration = 100;
++  // Which of the player's save files: 1 is <user>/Wii, N is <user>/Wii-N, each
++  // with save states of its own (StateSaves, StateSaves-N).
++  int save_file = 1;
++  // Joined another player's game: the save played on is theirs, so its scores
++  // aren't this player's to send.
++  bool others_save = false;
+   std::optional<std::string> window_title;
+   // Boot straight into a savestate instead of from the title screen.
+   std::optional<std::filesystem::path> load_state_path;
+diff --git a/src/runtime/button_map.cpp b/src/runtime/button_map.cpp
+index 580c808..6bf8673 100644
+--- a/src/runtime/button_map.cpp
++++ b/src/runtime/button_map.cpp
+@@ -146,6 +146,7 @@ struct Player
+   std::map<std::string, Pair> profile;
+ };
+ 
++int g_vibration = 100;
+ std::mutex g_mutex;
+ std::string g_file;
+ std::array<std::map<std::string, Own>, 2> g_own;  // twin stick, mouse
+@@ -480,9 +481,33 @@ void SetUserDirectory(const std::filesystem::path& user_directory)
+   Load();
+ }
+ 
++namespace
++{
++void ApplyVibration()
++{
++  if (Wiimote::GetConfig()->ControllersNeedToBeCreated())
++    return;  // Apply does it, once they're there
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++  for (int i = 0; i < 4; ++i)
++  {
++    auto* const rumble = Wiimote::GetWiimoteGroup(i, WiimoteGroup::Rumble);
++    if (rumble && !rumble->controls.empty() && rumble->controls.front()->control_ref)
++      rumble->controls.front()->control_ref->range = g_vibration / 100.0;
++  }
++}
++}  // namespace
++
++void SetVibration(int percent)
++{
++  std::lock_guard lock(g_mutex);
++  g_vibration = std::clamp(percent, 0, 100);
++  ApplyVibration();
++}
++
+ void Apply(bool online, int port)
+ {
+   std::lock_guard lock(g_mutex);
++  ApplyVibration();
+   g_online = online;
+   g_port = std::clamp(port, 0, 3);
+   g_listening = false;
+diff --git a/src/runtime/button_map.hpp b/src/runtime/button_map.hpp
+index 90559b5..f62f202 100644
+--- a/src/runtime/button_map.hpp
++++ b/src/runtime/button_map.hpp
+@@ -15,6 +15,8 @@ void SetUserDirectory(const std::filesystem::path& user_directory);
+ // puts the player's own over it. `online`: only Wii Remote `port` is a player
+ // of this PC.
+ void Apply(bool online, int port);
++// How strongly the gamepad vibrates, 0 (off) to 100. Any time.
++void SetVibration(int percent);
+ // Waiting for the player to press something.
+ bool Listening();
+ // Sixty times a second while Listening(), once the devices are read.
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index da0ad3e..61990fc 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -53,6 +53,7 @@
+ #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
+ #include "InputCommon/ControllerEmu/ControllerEmu.h"
+ #include "Common/FileUtil.h"
++#include "Common/NandPaths.h"
+ #include "Common/DynamicLibrary.h"
+ #include "Core/Config/SYSCONFSettings.h"
+ #include "UICommon/UICommon.h"
+@@ -1402,6 +1403,14 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+     // fails and each run rebuilds every shader, which stutters as effects
+     // first appear (worst on slow graphics chips).
+     File::CreateFullPath(File::GetUserPath(D_SHADERCACHE_IDX));
++    if (impl->config.save_file > 1)
++    {
++      const std::string user = File::GetUserPath(D_USER_IDX);
++      const std::string number = "-" + std::to_string(impl->config.save_file) + "/";
++      File::SetUserPath(D_WIIROOT_IDX, user + "Wii" + number);
++      File::SetUserPath(D_STATESAVES_IDX, user + "StateSaves" + number);
++      File::CreateFullPath(File::GetUserPath(D_WIIROOT_IDX));
++    }
+     impl->ui_initialized = true;
+   }
+   Config::SetBase(Config::MAIN_FULLSCREEN, impl->config.fullscreen);
+@@ -1437,6 +1446,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+ 
+   const WindowSystemInfo wsi = impl->platform->GetWindowSystemInfo();
+   runtime::button_map::SetUserDirectory(impl->config.user_directory);
++  runtime::button_map::SetVibration(impl->config.vibration);
+   UICommon::InitControllers(wsi);
+   if (moderngekko::lockstep::Active() && moderngekko::lockstep::LocalPort() != 0)
+   {
+@@ -1799,14 +1809,22 @@ RuntimeRunResult Runtime::Run() {
+       });
+     }
+   }
+-  // Online leaderboards: never with hacks on.
+-  g_leaderboard = false;
+-  if (!m_impl->config.leaderboard_url.empty() && !gecko::g_codes.empty())
++  // Online leaderboards: never with hacks on, nor after a save state. Watched
++  // even when they're off, so scores made that way aren't sent some later day.
++  const bool hacks_on = !gecko::g_codes.empty();
++  if (!m_impl->config.leaderboard_url.empty() && hacks_on)
+     std::cout << "[leaderboard] off: hacks are on\n";
+-  else
+-    g_leaderboard = runtime::leaderboard::Install(
+-        m_impl->metadata.disc_id, {m_impl->config.leaderboard_url, m_impl->config.leaderboard_name,
+-                                   m_impl->config.user_directory / "leaderboard.ini"});
++  g_leaderboard = !m_impl->config.others_save && runtime::leaderboard::Install(
++      m_impl->metadata.disc_id, {m_impl->config.leaderboard_url, m_impl->config.leaderboard_name,
++                                 m_impl->config.user_directory / "leaderboard.ini",
++                                 StringToPath(Common::GetTitleDataPath(
++                                     0x0001000052474c45, Common::FromWhichRoot::Configured)) /
++                                     "gwgsave.dat",
++                                 hacks_on});
++  State::SetOnAfterLoadCallback([] {
++    runtime::leaderboard::NotEarned();
++    runtime::ingame_menu::ShowNotice("Loaded");
++  });
+ #ifdef __ANDROID__
+   // Always on Android: the frame pacing hints run from it (android_perf.cpp).
+   PatchEngine::SetFrameHook(FrameHook);
+@@ -2041,6 +2059,7 @@ RuntimeRunResult Runtime::Run() {
+   if (start_failure.empty())
+     RemoveGpuDriverGuard(m_impl->gpu_driver_guard_set, m_impl->config.graphics);
+   g_leaderboard = false;
++  State::SetOnAfterLoadCallback(nullptr);
+   runtime::leaderboard::Shutdown();
+   runtime::lockstep::Shutdown();
+   closing_next("stopping the sound");
+@@ -2119,6 +2138,11 @@ void UseOwnMusic(bool use)
+ #endif
+ }
+ 
++void ApplyVibration(int percent)
++{
++  runtime::button_map::SetVibration(percent);
++}
++
+ void ApplyVolumes(int volume, int music, int effects)
+ {
+ #if MODERNGEKKO_NATIVE_AUDIO
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index ebd67fb..3a37123 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -10,6 +10,7 @@
+ #include "ingame_menu.hpp"
+ 
+ #include "button_map.hpp"
++#include "save_states.hpp"
+ 
+ #include "moderngekko/lockstep.hpp"
+ #include "moderngekko/menu.hpp"
+@@ -85,7 +86,7 @@ using clock = std::chrono::steady_clock;
+ using ciface::Touch::ControlID;
+ 
+ // A settings page is kSettings + its place in the front end's list.
+-enum Page : int { kMain, kNetplay, kPlayOnline, kControls, kSettingsList, kSettings };
++enum Page : int { kMain, kNetplay, kPlayOnline, kControls, kSaveState, kLoadState, kSettingsList, kSettings };
+ 
+ // Held back from the game while the menu is open, and a moment after it
+ // closes (the A that chose Resume is still down): every button, not the
+@@ -121,6 +122,9 @@ struct State
+   float tap_x = 0, tap_y = 0;
+   bool pointed = false;            // the mouse moved over the menu
+   float point_y = 0;
++  // For Poll, once the menu is closed: the game's thread has to be free.
++  enum class Task { None, Save, Load, Screenshot } task = Task::None;
++  int task_slot = 0;
+ };
+ 
+ // Where the last picture had the menu, as fractions of the picture: what a
+@@ -296,6 +300,15 @@ std::vector<Item> Items(const State& s)
+       items.push_back(GoTo("Netplay: players and chat", kNetplay));
+     if (!s.online && !moderngekko::menu::g_play_online.empty())
+       items.push_back(GoTo("Play online", kPlayOnline));
++    if (!s.online)
++    {
++      items.push_back(GoTo("Save state", kSaveState));
++      items.push_back(GoTo("Load state", kLoadState));
++    }
++    items.push_back({"Take a screenshot", "", nullptr, [](State& st) {
++                       Close(st);
++                       st.task = State::Task::Screenshot;
++                     }});
+     if (!pages.empty())
+       items.push_back(GoTo("Settings", kSettingsList));
+     items.push_back(GoTo("Help: the menu's buttons", kControls));
+@@ -362,6 +375,28 @@ std::vector<Item> Items(const State& s)
+     }
+     items.push_back(back());
+     break;
++  case kSaveState:
++  case kLoadState:
++  {
++    const bool save = s.page == kSaveState;
++    const auto slots = save_states::List();
++    for (int i = 0; i < static_cast<int>(slots.size()); ++i)
++    {
++      const bool empty = slots[i].when.empty();
++      items.push_back({slots[i].name, empty ? "Empty" : slots[i].when, nullptr,
++                       [save, empty, i](State& st) {
++                         if (!save && empty)
++                           return;
++                         Close(st);
++                         st.task = save ? State::Task::Save : State::Task::Load;
++                         st.task_slot = i;
++                       },
++                       save ? "Keeps this moment. No leaderboard scores after loading one." :
++                              "Your medals, geoms and high scores go back to that moment too."});
++    }
++    items.push_back(back());
++    break;
++  }
+   case kSettingsList:
+     for (std::size_t i = 0; i < pages.size(); ++i)
+       items.push_back(GoTo(pages[i].title, kSettings + static_cast<int>(i)));
+@@ -381,6 +416,8 @@ std::string PageTitle(int page)
+     const std::size_t index = static_cast<std::size_t>(page - kSettings);
+     return index < SettingsPages().size() ? SettingsPages()[index].title : "";
+   }
++  if (page == kSaveState || page == kLoadState)
++    return page == kSaveState ? "Save state" : "Load state";
+   return page == kPlayOnline ? "Play online" : page == kSettingsList ? "Settings" : page == kNetplay ? "Netplay" : page == kControls ? "The menu's buttons" : "Paused";
+ }
+ 
+@@ -600,6 +637,22 @@ void Poll(std::stop_token stop)
+       }
+     }
+     last = now_held;
++    State::Task task;
++    int slot;
++    {
++      std::lock_guard lock(g_mutex);
++      task = std::exchange(g_state.task, State::Task::None);
++      slot = g_state.task_slot;
++    }
++    if (task != State::Task::None && Core::GetState(system) == Core::State::Running)
++    {
++      if (task == State::Task::Save)
++        save_states::Save(slot);
++      else if (task == State::Task::Load)
++        save_states::Load(slot);
++      else
++        save_states::Screenshot();
++    }
+   }
+ }
+ 
+@@ -614,9 +667,26 @@ bool OnKey(PlatformInput::Key key, const char*)
+   // window would otherwise close the game, or leave full screen, on it).
+   if (key == PlatformInput::Key::Escape)
+     return true;
++  std::lock_guard lock(g_mutex);
++  if (key == PlatformInput::Key::SaveState || key == PlatformInput::Key::LoadState ||
++      key == PlatformInput::Key::Screenshot)
++  {
++    if (button_map::Listening())
++      return false;  // the Buttons page takes it
++    if (key != PlatformInput::Key::Screenshot && g_state.online)
++    {
++      ShowNotice("No save states online");
++      return true;
++    }
++    Close(g_state);
++    g_state.task = key == PlatformInput::Key::SaveState ? State::Task::Save :
++                   key == PlatformInput::Key::LoadState ? State::Task::Load :
++                                                          State::Task::Screenshot;
++    g_state.task_slot = 0;
++    return true;
++  }
+   if (key != PlatformInput::Key::Menu)
+     return false;
+-  std::lock_guard lock(g_mutex);
+   if (button_map::Listening())
+     button_map::Cancel();
+   else if (!g_state.open)
+@@ -659,7 +729,8 @@ std::span<const char* const> ControlsLines()
+       "Move: D-pad or left stick (WASD, arrow keys)",
+       "Choose: A (Enter) or a click    Back: B (Backspace)",
+       "Change a setting: left and right",
+-      "Fullscreen: Alt+Enter",
++      "Fullscreen: Alt+Enter or F11",
++      "Save state: F5    Load it: F8    Screenshot: F9",
+       "Netplay chat: T    Players: F2",
+       "Your game buttons and keys: Settings, Buttons.",
+   };
+@@ -887,7 +958,7 @@ void Draw()
+     }
+     ImGui::PopStyleVar();
+     ImGui::Separator();
+-    if (page >= kSettings || page == kPlayOnline)
++    if (page >= kSettings || page == kPlayOnline || page == kSaveState || page == kLoadState)
+     {
+       const float top = ImGui::GetCursorPosY();
+       const std::string& help = items[std::clamp(selected, 0, count - 1)].help;
+diff --git a/src/runtime/leaderboard.cpp b/src/runtime/leaderboard.cpp
+index 75fa470..5ba83e4 100644
+--- a/src/runtime/leaderboard.cpp
++++ b/src/runtime/leaderboard.cpp
+@@ -22,6 +22,7 @@
+ #include <string>
+ #include <system_error>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ namespace moderngekko::runtime::leaderboard {
+@@ -31,7 +32,8 @@ namespace {
+ // header). From +0x70 (file 0x78): 102 tables, 0x30 bytes apart, each ten
+ // u32 scores divided by 25, highest first, then two words of flags. A fresh
+ // save holds the same made-up entries in each: 100,000 down to 10,000.
+-constexpr unsigned kTables = 0x8027AB70 + 0x70;
++constexpr unsigned kSaveInRam = 0x8027AB70;
++constexpr unsigned kTables = kSaveInRam + 0x70;
+ constexpr unsigned kTableStride = 0x30;
+ constexpr int kTableCount = 102;
+ constexpr unsigned kScoreUnit = 25;
+@@ -47,13 +49,18 @@ struct State {
+   Settings settings;
+   std::string key;
+   std::map<int, unsigned long long> sent;     // board -> best the server has
++  // board -> the best made with hacks or a save state: it and less aren't sent.
++  std::map<int, unsigned long long> not_earned;
+   std::map<int, unsigned long long> pending;  // board -> best to send
+   std::mutex mutex;
+   std::condition_variable wake;
+   std::atomic<bool> stop = false;
+   std::thread thread;
+   int frame = 0;
+-  std::array<unsigned long long, kTableCount> seen{};  // CPU thread only
++  // CPU thread only
++  std::array<unsigned long long, kTableCount> seen{};
++  std::array<unsigned long long, kTableCount> saved{};  // in the save file at the start
++  bool helped = false;                   // hacks on, or a save state loaded
+ };
+ State* g_state = nullptr;
+ 
+@@ -74,6 +81,26 @@ std::string NewKey() {
+   return key;
+ }
+ 
++// A table's ten scores, as the game keeps them in RAM and in its save.
++unsigned long long BestAt(const u8* table) {
++  unsigned stored[10];
++  for (int i = 0; i < 10; ++i, table += 4)
++    stored[i] = (unsigned(table[0]) << 24) | (unsigned(table[1]) << 16) |
++                (unsigned(table[2]) << 8) | table[3];
++  return PlayerBest(stored);
++}
++
++// The bests in the player's save, which were earned (or noted) before this run.
++void ReadSave(State& state) {
++  std::ifstream file(state.settings.save_file, std::ios::binary);
++  std::vector<char> data(kTables - kSaveInRam + 8 + kTableStride * kTableCount);
++  if (!file.read(data.data(), static_cast<std::streamsize>(data.size())))
++    return;
++  const u8* tables = reinterpret_cast<const u8*>(data.data()) + (kTables - kSaveInRam) + 8;
++  for (int board = 0; board < kTableCount; ++board)
++    state.saved[board] = BestAt(tables + board * kTableStride);
++}
++
+ void LoadState(State& state) {
+   std::ifstream file(state.settings.state_file);
+   std::string line;
+@@ -85,6 +112,11 @@ void LoadState(State& state) {
+     const std::string key = Trim(line.substr(0, eq)), value = Trim(line.substr(eq + 1));
+     if (key == "key") {
+       state.key = value;
++    } else if (key.rfind("helped", 0) == 0) {
++      try {
++        state.not_earned[std::stoi(key.substr(6))] = std::stoull(value);
++      } catch (...) {
++      }
+     } else if (key.rfind("sent", 0) == 0) {
+       try {
+         state.sent[std::stoi(key.substr(4))] = std::stoull(value);
+@@ -105,10 +137,13 @@ void SaveState(const State& state) {
+       return;
+     file << "# Online leaderboards. key identifies this install on the server: keep it\n"
+             "# private, and keep this file to keep your scores under the same player.\n"
+-            "# sentN: the best already sent for board N.\n"
++            "# sentN: the best already sent for board N. helpedN: the best made there\n"
++            "# with hacks or a save state, never sent.\n"
+          << "key=" << state.key << '\n';
+     for (const auto& [board, score] : state.sent)
+       file << "sent" << board << '=' << score << '\n';
++    for (const auto& [board, score] : state.not_earned)
++      file << "helped" << board << '=' << score << '\n';
+   }
+   std::filesystem::rename(temp, state.settings.state_file, ec);
+ }
+@@ -274,18 +309,23 @@ unsigned long long PlayerBest(const unsigned (&stored)[10]) {
+ 
+ bool Install(const std::string& disc_id, const Settings& settings) {
+   Shutdown();
+-  if (disc_id != "RGLE7D" || settings.url.empty() || settings.name.empty())
++  if (disc_id != "RGLE7D")
+     return false;
+-  curl_global_init(CURL_GLOBAL_DEFAULT);
+   auto* state = new State;
+   state->settings = settings;
+   LoadState(*state);
++  ReadSave(*state);
++  g_state = state;
++  if (settings.hacks)
++    NotEarned();
++  if (settings.hacks || settings.url.empty() || settings.name.empty())
++    return true;  // only watches
++  curl_global_init(CURL_GLOBAL_DEFAULT);
+   if (state->key.size() < 16) {
+     state->key = NewKey();
+     SaveState(*state);
+   }
+   state->thread = std::thread([state] { Sender(*state); });
+-  g_state = state;
+   std::cout << "[leaderboard] on: " << settings.url << " as " << settings.name << '\n';
+   return true;
+ }
+@@ -300,12 +340,7 @@ void Frame(const Core::CPUThreadGuard& guard) {
+     return;
+   std::vector<std::pair<int, unsigned long long>> better;
+   for (int board = 0; board < kTableCount; ++board) {
+-    unsigned stored[10];
+-    for (int i = 0; i < 10; ++i) {
+-      const u8* p = tables + board * kTableStride + i * 4;
+-      stored[i] = (unsigned(p[0]) << 24) | (unsigned(p[1]) << 16) | (unsigned(p[2]) << 8) | p[3];
+-    }
+-    const unsigned long long best = PlayerBest(stored);
++    const unsigned long long best = BestAt(tables + board * kTableStride);
+     if (best > state->seen[board]) {
+       state->seen[board] = best;
+       better.emplace_back(board, best);
+@@ -314,8 +349,21 @@ void Frame(const Core::CPUThreadGuard& guard) {
+   if (better.empty())
+     return;
+   std::lock_guard lock(state->mutex);
++  if (state->helped) {
++    for (const auto& [board, best] : better) {
++      auto& noted = state->not_earned[board];
++      noted = std::max(noted, best);
++    }
++    SaveState(*state);
++    return;
++  }
++  if (!state->thread.joinable())
++    return;
+   bool queued = false;
+   for (const auto& [board, best] : better) {
++    const auto noted = state->not_earned.find(board);
++    if (noted != state->not_earned.end() && noted->second >= best)
++      continue;
+     const auto sent = state->sent.find(board);
+     if (sent != state->sent.end() && sent->second >= best)
+       continue;
+@@ -327,6 +375,16 @@ void Frame(const Core::CPUThreadGuard& guard) {
+     state->wake.notify_all();
+ }
+ 
++void NotEarned() {
++  State* state = g_state;
++  if (!state || std::exchange(state->helped, true))
++    return;
++  for (int board = 0; board < kTableCount; ++board)
++    state->seen[board] = std::max(state->seen[board], state->saved[board]);
++  if (state->thread.joinable())
++    std::cout << "[leaderboard] no more scores sent this run: a save state was loaded\n";
++}
++
+ void Shutdown() {
+   State* state = g_state;
+   if (!state)
+diff --git a/src/runtime/leaderboard.hpp b/src/runtime/leaderboard.hpp
+index df69a4e..c0298e4 100644
+--- a/src/runtime/leaderboard.hpp
++++ b/src/runtime/leaderboard.hpp
+@@ -5,7 +5,8 @@
+ // its save data in RAM. Once a second Frame() looks for a best of the
+ // player's that is higher than the one last sent; a background thread posts
+ // those to the leaderboard server (gwgrecomp's leaderboard/ Worker) as JSON
+-// over HTTPS. Nothing is sent while hacks are on.
++// over HTTPS. Bests made with hacks on or after loading a save state are
++// noted in leaderboard.ini and never sent, then or later.
+ 
+ #include <filesystem>
+ #include <string>
+@@ -21,12 +22,18 @@ struct Settings {
+   std::string name;  // shown on the boards
+   // leaderboard.ini: this install's secret key and the bests already sent.
+   std::filesystem::path state_file;
++  std::filesystem::path save_file;  // the game's, to know what was there before
++  bool hacks = false;  // on: nothing is sent, and this run's bests never will be
+ };
+ 
+-// Starts the sender; returns whether Frame should be called.
++// Starts the sender (or, with no url, name or fair play, only the watching);
++// returns whether Frame should be called.
+ bool Install(const std::string& disc_id, const Settings& settings);
+ // Once a frame on the CPU thread (the runtime's frame hook).
+ void Frame(const Core::CPUThreadGuard& guard);
++// Hacks are on or a save state was loaded: scores above those the player has
++// by now aren't sent. On the CPU thread.
++void NotEarned();
+ // Stops the sender, giving a post in flight a moment to finish.
+ void Shutdown();
+ 
+diff --git a/src/runtime/save_states.cpp b/src/runtime/save_states.cpp
+new file mode 100644
+index 0000000..f4e7356
+--- /dev/null
++++ b/src/runtime/save_states.cpp
+@@ -0,0 +1,110 @@
++#include "save_states.hpp"
++
++#include "ingame_menu.hpp"
++
++#include <chrono>
++#include <ctime>
++#include <filesystem>
++#include <mutex>
++#include <system_error>
++
++#include "Common/FileUtil.h"
++#include "Common/StringUtil.h"
++#include "Core/SavestateLayout.h"
++#include "Core/State.h"
++#include "Core/System.h"
++#include "VideoCommon/FrameDumper.h"
++
++namespace moderngekko::runtime::save_states
++{
++namespace
++{
++namespace fs = std::filesystem;
++
++std::string Name(int slot)
++{
++  return slot == 0 ? "Quick save" : "Slot " + std::to_string(slot);
++}
++
++fs::path PathOf(int slot)
++{
++  return StringToPath(File::GetUserPath(D_STATESAVES_IDX)) /
++         ("slot-" + std::to_string(slot) + std::string(State::Layout::EXTENSION));
++}
++
++std::string TimeText(const char* format, std::time_t when)
++{
++  const std::tm local = State::Layout::LocalTime(when);
++  char text[64] = {};
++  std::strftime(text, sizeof(text), format, &local);
++  return text;
++}
++}  // namespace
++
++std::vector<Slot> List()
++{
++  // The menu asks for each picture: the disk is read twice a second at most.
++  static std::mutex mutex;
++  static std::vector<Slot> slots;
++  static std::chrono::steady_clock::time_point read_at;
++  std::lock_guard lock(mutex);
++  const auto now = std::chrono::steady_clock::now();
++  if (!slots.empty() && now - read_at < std::chrono::milliseconds(500))
++    return slots;
++  read_at = now;
++  slots.clear();
++  for (int i = 0; i < kSlots; ++i)
++  {
++    Slot slot{Name(i), ""};
++    std::error_code ec;
++    const auto written = fs::last_write_time(PathOf(i), ec);
++    if (!ec)
++    {
++      // Through its age: file_clock's epoch differs by platform.
++      const auto age = std::chrono::duration_cast<std::chrono::seconds>(
++          fs::file_time_type::clock::now() - written);
++      slot.when = TimeText("%b %d, %H:%M", std::time(nullptr) - age.count());
++    }
++    slots.push_back(std::move(slot));
++  }
++  return slots;
++}
++
++void Save(int slot)
++{
++  const fs::path path = PathOf(slot);
++  std::error_code ec;
++  fs::create_directories(path.parent_path(), ec);
++  State::SaveAs(Core::System::GetInstance(), PathToString(path));
++  ingame_menu::ShowNotice(slot == 0 ? "Saved. F8 or the menu goes back here" :
++                                      "Saved in slot " + std::to_string(slot));
++}
++
++void Load(int slot)
++{
++  const fs::path path = PathOf(slot);
++  std::error_code ec;
++  if (!fs::is_regular_file(path, ec))
++  {
++    ingame_menu::ShowNotice(slot == 0 ? "No quick save yet (F5)" :
++                                        "Nothing in slot " + std::to_string(slot));
++    return;
++  }
++  State::LoadAs(Core::System::GetInstance(), PathToString(path));
++}
++
++void Screenshot()
++{
++  if (!g_frame_dumper)
++    return;
++  const fs::path folder = StringToPath(File::GetUserPath(D_SCREENSHOTS_IDX));
++  std::error_code ec;
++  fs::create_directories(folder, ec);
++  const std::string name = TimeText("gwg-%Y%m%d-%H%M%S", std::time(nullptr));
++  fs::path path = folder / (name + ".png");
++  for (int i = 2; fs::exists(path, ec); ++i)
++    path = folder / (name + "-" + std::to_string(i) + ".png");
++  g_frame_dumper->SaveScreenshot(PathToString(path));
++  ingame_menu::ShowNotice("Screenshot: ScreenShots/" + PathToString(path.filename()));
++}
++}  // namespace moderngekko::runtime::save_states
+diff --git a/src/runtime/save_states.hpp b/src/runtime/save_states.hpp
+new file mode 100644
+index 0000000..9dcf702
+--- /dev/null
++++ b/src/runtime/save_states.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++
++#include <string>
++#include <vector>
++
++// Save states and screenshots, for the in-game menu and its keys (F5, F8, F9).
++// States are slot-0.sav (the quick save) to slot-4.sav in the user folder's
++// StateSaves, one set for each save file. Never online: the callers see to it.
++namespace moderngekko::runtime::save_states
++{
++constexpr int kSlots = 5;  // 0: the quick save
++struct Slot
++{
++  std::string name;
++  std::string when;  // empty: nothing saved
++};
++std::vector<Slot> List();
++// From any thread but the game's own; done at the game's next step. Each
++// says what it did on the screen.
++void Save(int slot);
++void Load(int slot);
++void Screenshot();  // <user>/ScreenShots
++}  // namespace moderngekko::runtime::save_states
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 39c4e1c..7933b47 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -325,6 +325,15 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       (key == "volume" ? config.volume : key == "music_volume" ? config.music_volume
+                                                                : config.effects_volume) = level;
+     }
++    else if (key == "vibration" || key == "save_file") {
++      const bool file = key == "save_file";
++      int number = -1;
++      const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
++      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
++          number < (file ? 1 : 0) || number > (file ? 3 : 100))
++        { error = key + (file ? " must be 1, 2 or 3" : " must be from 0 to 100"); return false; }
++      (file ? config.save_file : config.vibration) = number;
++    }
+     else if (key == "own_music") {
+       if (!ParseBoolean(value, &config.custom_music))
+         { error = "own_music must be true or false"; return false; }
+@@ -720,6 +729,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << '\n'
+        << (config.aspect != "auto" ? "aspect=" + config.aspect + "\n" : std::string())
+        << (config.skip_intro != "press" ? "skip_intro=" + config.skip_intro + "\n" : std::string())
++       << (config.save_file != 1 ? "save_file=" + std::to_string(config.save_file) + "\n" : std::string())
++       << (config.vibration != 100 ? "vibration=" + std::to_string(config.vibration) + "\n" : std::string())
+        << PictureLines(config)
+        << AudioLines(config)
+        << TouchLines(config)
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index f558de1..39f9340 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -48,6 +48,8 @@ struct ConfigResult {
+   // The safety and logo screens at boot: "press" (any button skips them),
+   // "auto" (skipped without a press) or "off".
+   std::string skip_intro = "press";
++  int save_file = 1;    // 1 to 3 (RuntimeConfig::save_file)
++  int vibration = 100;  // percent
+   // Enabled hacks, by name, with a value for codes that take one:
+   // "Infinite Lives, Weapon Modifier=3".
+   std::string hacks;
+diff --git a/tools/launcher_android.cpp b/tools/launcher_android.cpp
+index 9e9a3a4..a472406 100644
+--- a/tools/launcher_android.cpp
++++ b/tools/launcher_android.cpp
+@@ -111,7 +111,9 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+   }
+ 
+   const std::string game_id = GameId(game_root);
+-  const std::vector<fs::path> savestates = ListLauncherSavestates(user_directory / "StateSaves");
++  int savestates_of = config.save_file;
++  std::vector<fs::path> savestates =
++      ListLauncherSavestates(StateSavesFolder(user_directory, savestates_of));
+   int selected_savestate = -1;
+   ui::SettingsState settings;
+   enum class Result { None, Play, Quit } result = Result::None;
+@@ -173,6 +175,12 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+                            PathText(game_root).c_str());
+       else
+         ImGui::TextDisabled("Disc %s ready", game_id.c_str());
++      if (std::exchange(savestates_of, config.save_file) != config.save_file) {
++        savestates = ListLauncherSavestates(StateSavesFolder(user_directory, savestates_of));
++        selected_savestate = -1;
++      }
++      if (config.save_file != 1)
++        ImGui::TextDisabled("Save file %d", config.save_file);
+       if (!savestates.empty()) {
+         ImGui::TextUnformatted("Start from savestate");
+         const std::string preview =
+diff --git a/tools/launcher_savestates.hpp b/tools/launcher_savestates.hpp
+index 51fc990..0ed62cb 100644
+--- a/tools/launcher_savestates.hpp
++++ b/tools/launcher_savestates.hpp
+@@ -31,10 +31,22 @@ inline std::string PathText(const fs::path& path)
+   return {encoded.begin(), encoded.end()};
+ }
+ 
++// Each save file has its own (dolphin_runtime.cpp, RuntimeConfig::save_file).
++inline fs::path StateSavesFolder(const fs::path& user_directory, int save_file)
++{
++  return user_directory /
++         (save_file > 1 ? "StateSaves-" + std::to_string(save_file) : std::string("StateSaves"));
++}
++
+ // The newest entry is worth calling out so the label explains why it is first.
+ inline std::string LauncherSavestateLabel(const fs::path& path, bool latest)
+ {
+-  const std::string filename = PathText(path.filename());
++  std::string filename = PathText(path.filename());
++  // The in-game menu's (src/runtime/save_states.cpp).
++  if (filename == "slot-0.sav")
++    filename = "Quick save";
++  else if (filename.size() == 10 && filename.starts_with("slot-"))
++    filename = "Slot " + filename.substr(5, 1);
+   return latest ? "Latest - " + filename : filename;
+ }
+ }  // namespace moderngekko::frontend
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index c17f96d..e0196c0 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -1,6 +1,7 @@
+ #include "frontend_config.hpp"
+ #include "dol_patch.hpp"
+ #include "launcher_savestates.hpp"
++#include "steam_shortcut.hpp"
+ #include "moderngekko/game.hpp"
+ #include "netplay_session.hpp"
+ #include "run_again.hpp"
+@@ -615,16 +616,26 @@ int main(int argc, char** argv)
+   // StateSaves is Dolphin's own state directory, so states written in-game land
+   // here without any extra configuration and show up on the next launch.
+   //
+-  // Listed once at startup rather than every frame, so the dropdown does not
++  // Listed at startup (and for another save file) rather than every frame, so the dropdown does not
+   // hit the filesystem on each redraw. A state written while the launcher is
+   // open therefore appears on the next launch, which is the case that matters:
+   // states are written by the running game, not by the launcher.
+-  const std::vector<fs::path> launcher_savestates =
+-      moderngekko::frontend::ListLauncherSavestates(user_directory / "StateSaves");
++  int savestates_of = config.save_file;
++  std::vector<fs::path> launcher_savestates = moderngekko::frontend::ListLauncherSavestates(
++      moderngekko::frontend::StateSavesFolder(user_directory, savestates_of));
+   // Loading is always explicit. StateSaves is shared by games, so selecting the
+   // newest file automatically could try to resume a different title.
+   int selected_savestate = -1;
+ 
++  const auto steam_location = moderngekko::frontend::steam::locate();
++  struct
++  {
++    std::mutex mutex;
++    std::thread thread;
++    bool asking = false, running = false;
++    std::string result;
++  } steam_add;
++
+   DialogState dialog;
+   std::vector<ControllerOption> controllers = EnumerateControllers();
+   bool controller_profile_exists = moderngekko::frontend::ControllerConfigExists(user_directory);
+@@ -805,6 +816,66 @@ int main(int argc, char** argv)
+           ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", dialog.error.c_str());
+       }
+     };
++    // Steam keeps its list in memory while it runs, so it closes for this.
++    const auto draw_steam = [&]
++    {
++      if (!steam_location || moderngekko::frontend::steam::started_from_steam())
++        return;
++      std::unique_lock lock(steam_add.mutex);
++      if (steam_add.running)
++      {
++        ImGui::TextUnformatted("Adding the game to Steam...");
++        return;
++      }
++      if (!steam_add.result.empty())
++        ImGui::TextWrapped("%s", steam_add.result.c_str());
++      const auto start = [&](bool close_steam)
++      {
++        steam_add.asking = false;
++        steam_add.running = true;
++        steam_add.result.clear();
++        if (steam_add.thread.joinable())
++          steam_add.thread.join();
++        steam_add.thread = std::thread([&steam_add, &release_directory, close_steam,
++                                        where = *steam_location] {
++          namespace steam = moderngekko::frontend::steam;
++          std::string text;
++          if (close_steam && !steam::close_steam_and_wait(30))
++          {
++            text = "Steam didn't close, so nothing was changed. Close it yourself, then try again.";
++          }
++          else
++          {
++            const steam::Result result = steam::add_shortcut(where, release_directory);
++            text = !result.ok    ? result.error :
++                   result.added ? "Added to Steam. It's in your library, under Non-Steam." :
++                                  "It was in Steam already; its entry is up to date.";
++            if (close_steam)
++              steam::open_steam();
++          }
++          std::lock_guard done(steam_add.mutex);
++          steam_add.result = std::move(text);
++          steam_add.running = false;
++        });
++      };
++      if (steam_add.asking)
++      {
++        ImGui::TextWrapped("Steam has to close for a moment. Anything it is running or "
++                           "downloading stops.");
++        if (ImGui::Button("Close Steam and add it", ImVec2(0, 42 * scale)))
++          start(true);
++        ImGui::SameLine();
++        if (ImGui::Button("Cancel", ImVec2(0, 42 * scale)))
++          steam_add.asking = false;
++      }
++      else if (ImGui::Button("Add to Steam", ImVec2(0, 42 * scale)))
++      {
++        if (moderngekko::frontend::steam::steam_running())
++          steam_add.asking = true;
++        else
++          start(false);
++      }
++    };
+     const auto draw_disc = [&]
+     {
+       if (selected_image)
+@@ -931,6 +1002,14 @@ int main(int argc, char** argv)
+     if (current_metadata)
+     {
+       ImGui::TextDisabled("Disc %s ready", current_metadata.metadata->disc_id.c_str());
++      if (std::exchange(savestates_of, config.save_file) != config.save_file)
++      {
++        launcher_savestates = moderngekko::frontend::ListLauncherSavestates(
++            moderngekko::frontend::StateSavesFolder(user_directory, savestates_of));
++        selected_savestate = -1;
++      }
++      if (config.save_file != 1)
++        ImGui::TextDisabled("Save file %d", config.save_file);
+       if (!launcher_savestates.empty())
+       {
+         ImGui::TextUnformatted("Start from savestate");
+@@ -985,6 +1064,7 @@ int main(int argc, char** argv)
+     ui::Heading("Settings");
+     ui::DrawPageButtons(settings, scale);
+     ImGui::Spacing();
++    draw_steam();
+     draw_messages();
+ 
+     ImGui::Spacing();
+@@ -1005,6 +1085,8 @@ int main(int argc, char** argv)
+ 
+   if (extraction_thread.joinable())
+     extraction_thread.join();
++  if (steam_add.thread.joinable())
++    steam_add.thread.join();
+ 
+   int result = 0;
+   if (launch_mode != LaunchMode::None)
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 587e361..589496c 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -146,6 +146,7 @@ void Usage() {
+                "       [--aspect <auto|16:9|4:3|stretch|W:H>] [--sound <stereo|surround|prologic>]\n"
+                "       [--audio-output <native|dolphin>] [--volume <0-100>]\n"
+                "       [--music-volume <0-100>] [--effects-volume <0-100>]\n"
++               "       [--vibration <0-100>] [--save-file <1-3>]\n"
+                "       [--skip-intro <press|auto|off>] [--scheme <twinstick|mouse>]\n"
+                "       [--show-fps | --hide-fps] [--set <key>=<value>]...\n"
+                "       [--leaderboard | --no-leaderboard] [--leaderboard-url <url>]\n"
+@@ -440,6 +441,10 @@ int RunMain(int argc, char **argv) {
+       overrides.emplace_back("volume", value("--volume"));
+     else if (arg == "--music-volume")
+       overrides.emplace_back("music_volume", value("--music-volume"));
++    else if (arg == "--vibration")
++      overrides.emplace_back("vibration", value("--vibration"));
++    else if (arg == "--save-file")
++      overrides.emplace_back("save_file", value("--save-file"));
+     else if (arg == "--effects-volume")
+       overrides.emplace_back("effects_volume", value("--effects-volume"));
+     else if (arg == "--hack")
+@@ -654,6 +659,9 @@ int RunMain(int argc, char **argv) {
+   config.audio.effects_volume = frontend_config.effects_volume;
+   config.audio.custom_music = frontend_config.custom_music;
+   config.intro_skip = frontend_config.skip_intro;
++  config.vibration = frontend_config.vibration;
++  config.save_file = frontend_config.save_file;
++  config.others_save = netplay_role == moderngekko::frontend::NetplayRole::Join;
+   config.leaderboard_url = moderngekko::frontend::ActiveLeaderboardUrl(frontend_config);
+   config.leaderboard_name = moderngekko::frontend::LeaderboardName(frontend_config);
+   config.fullscreen = frontend_config.fullscreen;
+@@ -847,6 +855,7 @@ int RunMain(int argc, char **argv) {
+         moderngekko::menu::ApplyPicture(graphics);
+         moderngekko::menu::ApplyVolumes(now.volume, now.music_volume, now.effects_volume);
+         moderngekko::menu::UseOwnMusic(now.custom_music);
++        moderngekko::menu::ApplyVibration(now.vibration);
+         moderngekko::menu::ShowFpsInTitle(now.show_fps_in_title);
+       });
+ 
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index b3b42fa..1850ca3 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -295,6 +295,7 @@ const std::vector<Setting> &PageSettings(Page page) {
+            {{"twinstick", "Twin stick (gamepad, or WASD and arrows)"},
+             {"mouse", "Keyboard and mouse (aim with the mouse)"}},
+            "Applies to a new controller profile.", kDesktop)),
++      Slide("Vibration", &C::vibration, 0, 100, "%d%%", "The gamepad's. 0 is off."),
+       Pick("Touch controls", &C::touch,
+            {{"auto", "Auto (hidden while a gamepad is connected)"},
+             {"always", "Always"},
+@@ -307,6 +308,9 @@ const std::vector<Setting> &PageSettings(Page page) {
+       AtStart(Pick("Intro screens", &C::skip_intro,
+            {{"press", "Skip with any button"}, {"auto", "Skip"}, {"off", "Show them all"}},
+            "The safety screen and logos at start.")),
++      AtStart(PickNumber("Save file", &C::save_file, {{"1", "1"}, {"2", "2"}, {"3", "3"}},
++                         "Three separate saves, each with its own progress, scores and save "
++                         "states. The first is the one you had.")),
+   };
+   static const std::vector<Setting> advanced = {
+       AtStart({Setting::Kind::Backend, "Graphics backend",
+@@ -1555,6 +1559,8 @@ bool WaitsForStart(const Setting &setting) {
+     return false;
+   if (setting.kind == Setting::Kind::Backend)
+     return Lower(now.graphics_backend) != Lower(started.graphics_backend);
++  if (setting.integer)
++    return now.*setting.integer != started.*setting.integer;
+   return setting.text ? now.*setting.text != started.*setting.text
+                       : now.*setting.flag != started.*setting.flag;
+ }
+diff --git a/tools/steam_shortcut.cpp b/tools/steam_shortcut.cpp
+new file mode 100644
+index 0000000..5d4a1f8
+--- /dev/null
++++ b/tools/steam_shortcut.cpp
+@@ -0,0 +1,482 @@
++// Add to Steam (the launcher's button; from our Worms Armageddon port): adds
++// this copy of the game to the player's Steam library as a non-Steam game.
++//
++// Steam keeps non-Steam games in userdata/<account>/config/shortcuts.vdf, a
++// binary VDF file: nested maps of typed key/value pairs. Steam reads it when
++// it starts and writes its own copy back when it exits, so it's only changed
++// while Steam is closed. The shortcut's app ID (which names its artwork in
++// config/grid/) is the CRC-32 of its Exe and AppName fields with the top bit
++// set, as Steam computes it for shortcuts added through its own menu.
++#include "steam_shortcut.hpp"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <thread>
++
++#if defined(_WIN32)
++#include <Windows.h>
++#else
++#include <csignal>
++#include <unistd.h>
++#endif
++
++#include <SDL3/SDL_misc.h>
++
++namespace fs = std::filesystem;
++
++namespace {
++    const char* const kAppName = "Geometry Wars: Galaxies Recompiled";
++
++    // Steam's pictures for the shortcut, drawn by tools/make-icon.py, from the
++    // steam folder beside the program. Saved in config/grid/ as
++    // <app ID><suffix>.png. Without one Steam shows a plain placeholder.
++    struct ArtPiece {
++        const char* suffix;
++        const char* file;
++    };
++    const ArtPiece kArt[] = {
++        { "p", "capsule.png" },   // portrait cover, 600x900
++        { "", "wide.png" },       // wide cover, 920x430
++        { "_hero", "hero.png" },  // across the game's page, 1920x620
++    };
++
++    // --- Binary VDF ----------------------------------------------------------
++
++    enum : uint8_t {
++        kMap = 0x00,
++        kString = 0x01,
++        kInt32 = 0x02,
++        kFloat = 0x03,
++        kPointer = 0x04,
++        kColor = 0x06,
++        kUint64 = 0x07,
++        kEnd = 0x08,
++        kInt64 = 0x0A,
++    };
++
++    struct Node {
++        uint8_t type = kMap;
++        std::string key;
++        std::string text;            // kString
++        std::array<uint8_t, 8> raw{}; // the other scalars, as stored
++        std::vector<Node> children;   // kMap
++
++        Node* find(const std::string& name) {
++            for (Node& child : children) {
++                if (child.key == name) {
++                    return &child;
++                }
++            }
++            return nullptr;
++        }
++    };
++
++    size_t scalar_size(uint8_t type) {
++        switch (type) {
++            case kInt32: case kFloat: case kPointer: case kColor: return 4;
++            case kUint64: case kInt64: return 8;
++            default: return 0;
++        }
++    }
++
++    bool read_cstring(const std::vector<uint8_t>& data, size_t& pos, std::string& out) {
++        size_t end = pos;
++        while (end < data.size() && data[end] != 0) {
++            end++;
++        }
++        if (end >= data.size()) {
++            return false;
++        }
++        out.assign(reinterpret_cast<const char*>(data.data() + pos), end - pos);
++        pos = end + 1;
++        return true;
++    }
++
++    // Reads a map's entries up to its end marker.
++    bool read_map(const std::vector<uint8_t>& data, size_t& pos, Node& map) {
++        while (pos < data.size()) {
++            uint8_t type = data[pos++];
++            if (type == kEnd) {
++                return true;
++            }
++            Node node;
++            node.type = type;
++            if (!read_cstring(data, pos, node.key)) {
++                return false;
++            }
++            if (type == kMap) {
++                if (!read_map(data, pos, node)) {
++                    return false;
++                }
++            }
++            else if (type == kString) {
++                if (!read_cstring(data, pos, node.text)) {
++                    return false;
++                }
++            }
++            else {
++                size_t size = scalar_size(type);
++                if (size == 0 || pos + size > data.size()) {
++                    return false;
++                }
++                std::copy(data.begin() + pos, data.begin() + pos + size, node.raw.begin());
++                pos += size;
++            }
++            map.children.push_back(std::move(node));
++        }
++        return false;
++    }
++
++    void write_map(std::vector<uint8_t>& out, const Node& map) {
++        for (const Node& node : map.children) {
++            out.push_back(node.type);
++            out.insert(out.end(), node.key.begin(), node.key.end());
++            out.push_back(0);
++            if (node.type == kMap) {
++                write_map(out, node);
++            }
++            else if (node.type == kString) {
++                out.insert(out.end(), node.text.begin(), node.text.end());
++                out.push_back(0);
++            }
++            else {
++                size_t size = scalar_size(node.type);
++                out.insert(out.end(), node.raw.begin(), node.raw.begin() + size);
++            }
++        }
++        out.push_back(kEnd);
++    }
++
++    Node string_node(const std::string& key, const std::string& value) {
++        Node node;
++        node.type = kString;
++        node.key = key;
++        node.text = value;
++        return node;
++    }
++
++    Node int_node(const std::string& key, uint32_t value) {
++        Node node;
++        node.type = kInt32;
++        node.key = key;
++        for (int i = 0; i < 4; i++) {
++            node.raw[i] = (uint8_t)(value >> (8 * i)); // little-endian
++        }
++        return node;
++    }
++
++    uint32_t crc32(const std::string& text) {
++        uint32_t crc = 0xFFFFFFFFu;
++        for (unsigned char c : text) {
++            crc ^= c;
++            for (int bit = 0; bit < 8; bit++) {
++                crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
++            }
++        }
++        return ~crc;
++    }
++
++    // --- This copy and Steam ---------------------------------------------------
++
++    fs::path this_exe() {
++#if defined(_WIN32)
++        std::wstring buffer(MAX_PATH, L'\0');
++        for (;;) {
++            DWORD length = GetModuleFileNameW(nullptr, buffer.data(), (DWORD)buffer.size());
++            if (length < buffer.size()) {
++                buffer.resize(length);
++                return fs::path(buffer);
++            }
++            buffer.resize(buffer.size() * 2);
++        }
++#else
++        // Started by a script that sets the game up (tools/steamdeck.sh): that.
++        if (const char* script = std::getenv("GWG_LAUNCHER_SCRIPT")) {
++            return fs::path(script);
++        }
++        std::error_code ec;
++        return fs::read_symlink("/proc/self/exe", ec);
++#endif
++    }
++
++    // A path as UTF-8 text (what Steam's files hold).
++    std::string utf8(const fs::path& path) {
++        std::u8string text = path.u8string();
++        return std::string(text.begin(), text.end());
++    }
++
++    // The shortcut's icon: on Windows the exe's own; elsewhere the picture
++    // beside the program.
++    std::string icon_path(const fs::path& program_folder, const fs::path& exe) {
++#if !defined(_WIN32)
++        std::error_code ec;
++        const fs::path png = program_folder / "icon.png";
++        if (fs::is_regular_file(png, ec)) {
++            return utf8(png);
++        }
++#else
++        (void)program_folder;
++#endif
++        return utf8(exe);
++    }
++
++    std::string quoted(const fs::path& path) {
++        return "\"" + utf8(path) + "\"";
++    }
++
++    bool numeric(const std::string& name) {
++        return !name.empty() && name.find_first_not_of("0123456789") == std::string::npos;
++    }
++
++#if defined(_WIN32)
++    std::wstring registry_string(const wchar_t* key, const wchar_t* value) {
++        wchar_t buffer[1024];
++        DWORD size = sizeof(buffer);
++        if (RegGetValueW(HKEY_CURRENT_USER, key, value, RRF_RT_REG_SZ, nullptr, buffer, &size) != ERROR_SUCCESS) {
++            return {};
++        }
++        return buffer;
++    }
++
++    DWORD registry_dword(const wchar_t* key, const wchar_t* value) {
++        DWORD data = 0;
++        DWORD size = sizeof(data);
++        if (RegGetValueW(HKEY_CURRENT_USER, key, value, RRF_RT_REG_DWORD, nullptr, &data, &size) != ERROR_SUCCESS) {
++            return 0;
++        }
++        return data;
++    }
++#endif
++
++    std::vector<uint8_t> read_file(const fs::path& path) {
++        std::ifstream file(path, std::ios::binary);
++        return std::vector<uint8_t>((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++    }
++
++}
++
++std::optional<moderngekko::frontend::steam::Location> moderngekko::frontend::steam::locate() {
++    std::vector<fs::path> candidates;
++#if defined(_WIN32)
++    std::wstring registered = registry_string(L"Software\\Valve\\Steam", L"SteamPath");
++    if (!registered.empty()) {
++        candidates.emplace_back(registered);
++    }
++    candidates.emplace_back(L"C:\\Program Files (x86)\\Steam");
++#else
++    if (const char* home = std::getenv("HOME")) {
++        candidates.emplace_back(fs::path(home) / ".steam/steam");
++        candidates.emplace_back(fs::path(home) / ".local/share/Steam");
++        candidates.emplace_back(fs::path(home) / ".var/app/com.valvesoftware.Steam/.local/share/Steam");
++    }
++#endif
++    std::error_code ec;
++    for (const fs::path& root : candidates) {
++        fs::path userdata = root / "userdata";
++        if (!fs::is_directory(userdata, ec)) {
++            continue;
++        }
++        Location location;
++        location.root = fs::canonical(root, ec);
++        if (ec) {
++            location.root = root;
++        }
++        for (const auto& entry : fs::directory_iterator(userdata, ec)) {
++            std::string name = utf8(entry.path().filename());
++            // "0" is a placeholder folder some installs have.
++            if (entry.is_directory() && numeric(name) && name != "0") {
++                location.accounts.push_back(name);
++            }
++        }
++        if (!location.accounts.empty()) {
++            return location;
++        }
++    }
++    return std::nullopt;
++}
++
++bool moderngekko::frontend::steam::started_from_steam() {
++    return std::getenv("SteamGameId") != nullptr || std::getenv("SteamAppId") != nullptr;
++}
++
++bool moderngekko::frontend::steam::steam_running() {
++#if defined(_WIN32)
++    DWORD pid = registry_dword(L"Software\\Valve\\Steam\\ActiveProcess", L"pid");
++    if (pid == 0) {
++        return false;
++    }
++    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++    if (process == nullptr) {
++        return false;
++    }
++    DWORD code = 0;
++    bool running = GetExitCodeProcess(process, &code) && code == STILL_ACTIVE;
++    CloseHandle(process);
++    return running;
++#else
++    const char* home = std::getenv("HOME");
++    if (home == nullptr) {
++        return false;
++    }
++    // The native Steam's, then Flatpak Steam's (its home is inside ~/.var/app).
++    for (const char* pid_path : { ".steam/steam.pid", ".var/app/com.valvesoftware.Steam/.steam/steam.pid" }) {
++        std::ifstream pid_file(fs::path(home) / pid_path);
++        long pid = 0;
++        if ((pid_file >> pid) && pid > 0 && kill((pid_t)pid, 0) == 0) {
++            return true;
++        }
++    }
++    return false;
++#endif
++}
++
++bool moderngekko::frontend::steam::close_steam_and_wait(int seconds) {
++    SDL_OpenURL("steam://exit");
++    for (int i = 0; i < seconds * 4; i++) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(250));
++        if (!steam_running()) {
++            // Give it a moment to finish writing its files.
++            std::this_thread::sleep_for(std::chrono::seconds(2));
++            return true;
++        }
++    }
++    return false;
++}
++
++void moderngekko::frontend::steam::open_steam() {
++    SDL_OpenURL("steam://open/games");
++}
++
++moderngekko::frontend::steam::Result moderngekko::frontend::steam::add_shortcut(const Location& where, const fs::path& program_folder) {
++    Result result;
++    fs::path exe = this_exe();
++    if (exe.empty()) {
++        result.error = "Couldn't find this program's own file.";
++        return result;
++    }
++    std::string exe_field = quoted(exe);
++    std::string start_dir = quoted(exe.parent_path());
++    uint32_t app_id = crc32(exe_field + kAppName) | 0x80000000u;
++
++    for (const std::string& account : where.accounts) {
++        fs::path config = where.root / "userdata" / account / "config";
++        fs::path file = config / "shortcuts.vdf";
++        std::error_code ec;
++        fs::create_directories(config, ec);
++
++        Node root;
++        Node* shortcuts = nullptr;
++        if (fs::exists(file, ec)) {
++            std::vector<uint8_t> data = read_file(file);
++            size_t pos = 0;
++            // A list that's there but couldn't be read (permissions) comes back empty: never
++            // replace it with one holding only this game.
++            std::error_code size_ec;
++            bool unreadable = data.empty() && fs::file_size(file, size_ec) > 0 && !size_ec;
++            if (unreadable || (!data.empty() && !read_map(data, pos, root))) {
++                result.error = "Steam's shortcut list (" + utf8(file) + ") couldn't be read, so it was left alone.";
++                return result;
++            }
++            fs::copy_file(file, config / "shortcuts.vdf.gwg-backup", fs::copy_options::overwrite_existing, ec);
++        }
++        shortcuts = root.find("shortcuts");
++        if (shortcuts == nullptr) {
++            Node map;
++            map.key = "shortcuts";
++            root.children.push_back(std::move(map));
++            shortcuts = &root.children.back();
++        }
++
++        // This copy's entry if it's there already (same program file).
++        Node* entry = nullptr;
++        for (Node& existing : shortcuts->children) {
++            Node* exe_node = existing.find("Exe");
++            if (exe_node == nullptr) {
++                exe_node = existing.find("exe");
++            }
++            if (exe_node != nullptr && exe_node->text == exe_field) {
++                entry = &existing;
++                break;
++            }
++        }
++        bool added = entry == nullptr;
++        if (added) {
++            // The next free index: one past the highest numeric key (a list edited by another
++            // tool may have gaps, and a repeated key could make Steam drop an entry).
++            long next = 0;
++            for (const Node& existing : shortcuts->children) {
++                if (numeric(existing.key) && existing.key.size() < 9) {
++                    next = std::max(next, std::stol(existing.key) + 1);
++                }
++            }
++            Node map;
++            map.key = std::to_string(next);
++            shortcuts->children.push_back(std::move(map));
++            entry = &shortcuts->children.back();
++        }
++
++        // What the player or Steam set on an entry that was there stays.
++        const auto keep = [&](Node standard) {
++            Node* old = entry->find(standard.key);
++            return old != nullptr && old->type == standard.type ? *old : standard;
++        };
++        Node tags;
++        tags.key = "tags";
++        tags = keep(tags);
++        entry->children = {
++            int_node("appid", app_id),
++            string_node("AppName", kAppName),
++            string_node("Exe", exe_field),
++            string_node("StartDir", start_dir),
++            string_node("icon", icon_path(program_folder, exe)),
++            string_node("ShortcutPath", ""),
++            keep(string_node("LaunchOptions", "")),
++            int_node("IsHidden", 0),
++            keep(int_node("AllowDesktopConfig", 1)),
++            keep(int_node("AllowOverlay", 1)),
++            int_node("OpenVR", 0),
++            int_node("Devkit", 0),
++            string_node("DevkitGameID", ""),
++            int_node("DevkitOverrideAppID", 0),
++            keep(int_node("LastPlayTime", 0)),
++            string_node("FlatpakAppID", ""),
++            tags,
++        };
++
++        std::vector<uint8_t> out;
++        write_map(out, root);
++        fs::path temp = config / "shortcuts.vdf.gwg-new";
++        {
++            std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
++            stream.write(reinterpret_cast<const char*>(out.data()), (std::streamsize)out.size());
++            if (!stream) {
++                result.error = "Couldn't write " + utf8(temp) + ".";
++                return result;
++            }
++        }
++        fs::rename(temp, file, ec);
++        if (ec) {
++            result.error = "Couldn't replace " + utf8(file) + ": " + ec.message();
++            return result;
++        }
++        result.added = result.added || added;
++        result.accounts++;
++
++        fs::path grid = config / "grid";
++        fs::create_directories(grid, ec);
++        int saved = 0;
++        for (const ArtPiece& piece : kArt) {
++            fs::copy_file(program_folder / "steam" / piece.file,
++                          grid / (std::to_string(app_id) + piece.suffix + ".png"),
++                          fs::copy_options::overwrite_existing, ec);
++            saved += ec ? 0 : 1;
++        }
++        result.art = saved;
++    }
++    result.ok = true;
++    return result;
++}
+diff --git a/tools/steam_shortcut.hpp b/tools/steam_shortcut.hpp
+new file mode 100644
+index 0000000..f4984cd
+--- /dev/null
++++ b/tools/steam_shortcut.hpp
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include <filesystem>
++#include <optional>
++#include <string>
++#include <vector>
++
++// Add to Steam (tools/steam_shortcut.cpp).
++namespace moderngekko::frontend::steam {
++    // Steam's folder and its accounts on this computer (userdata/<id>).
++    struct Location {
++        std::filesystem::path root;
++        std::vector<std::string> accounts;
++    };
++    std::optional<Location> locate();
++
++    // Started from Steam: it's in the library already.
++    bool started_from_steam();
++
++    bool steam_running();
++    // Asks Steam to exit (steam://exit) and waits up to `seconds` for it.
++    bool close_steam_and_wait(int seconds);
++    // Starts Steam at its library (steam://open/games).
++    void open_steam();
++
++    struct Result {
++        bool ok = false;
++        bool added = false; // false: it was there already and has been updated
++        int accounts = 0;
++        int art = 0;        // artwork pictures saved (of the 3)
++        std::string error;
++    };
++    // Adds this copy of the game to each account's shortcuts.vdf, or updates
++    // its entry (the old file is kept as shortcuts.vdf.gwg-backup), and copies
++    // its artwork from the steam folder in `program_folder`.
++    // Steam must be closed.
++    Result add_shortcut(const Location& where, const std::filesystem::path& program_folder);
++}
++

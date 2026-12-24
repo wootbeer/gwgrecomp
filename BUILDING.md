@@ -399,10 +399,34 @@ In the game, the Guide button, F10 (Android: Back) or View > Menu and
 Settings opens the same pages under **Settings**, for a gamepad, the
 keyboard, the mouse or touch. Changes are saved and show at once; the ones
 marked "Needs a restart" (3D mode, speakers, sound output, graphics backend,
-frame generation, intro screens, hacks, and going to or from the 4:3 mode)
+frame generation, intro screens, save file, hacks, and going to or from the 4:3 mode)
 wait for the next start. Typed settings (names, folders, hex values) are
 only in the launcher. Online, what the host decides (screen shape, intro,
 hacks) is left out.
+
+## Save states, screenshots, save files and Steam
+
+- **Save states:** in the in-game menu, Save state and Load state (a quick
+  save and four slots). F5 makes the quick save and F8 goes back to it. The
+  launcher can start from any of them. Loading takes medals, geoms and high
+  scores back to that moment too. They are off online, and a new version of
+  the program may refuse old ones: the game's own save is the one to rely on.
+- **Screenshots:** F9 or the menu, into `user/ScreenShots` (the picture
+  without menus or notices, at the resolution setting's size).
+- **Save files:** Gameplay > Save file picks one of three saves, from the next
+  Play. File 1 is `user/Wii` and `user/StateSaves`, file 2 `user/Wii-2` and
+  `user/StateSaves-2`, and so on. A hosted online game uses the host's
+  current file.
+- **Vibration:** Controls > Vibration, 0 (off) to 100.
+- **Add to Steam** (launcher, Windows and Linux; shown when Steam is
+  installed): adds the launcher as a non-Steam game with our own artwork
+  (`icons/steam`, drawn by `tools/make-icon.py`). Steam has to close for it and
+  is opened again. The old list is kept as `shortcuts.vdf.gwg-backup`.
+
+Leaderboards take no scores from a run with hacks on or after loading a save
+state. Bests made that way are noted in `user/leaderboard.ini`, so a later
+clean run doesn't send them, and players who join an online game send nothing
+(it is the host's save).
 
 ## Hacks
 

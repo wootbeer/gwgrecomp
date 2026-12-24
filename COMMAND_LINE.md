@@ -45,6 +45,8 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--own-music`, `--no-own-music` | `own_music` | your own songs from the `Music` folder in place of the game's; default on |
 | `--music-volume <n>` | `music_volume` | `0` to `100`, default `100` |
 | `--effects-volume <n>` | `effects_volume` | `0` to `100`, default `100` |
+| `--vibration <n>` | `vibration` | the gamepad's, `0` (off) to `100`, default `100` |
+| `--save-file <n>` | `save_file` | `1`, `2` or `3`: separate saves, default `1` |
 | `--skip-intro <mode>` | `skip_intro` | `press` (default: any button skips the safety and logo screens), `auto` (skip without a press), `off` |
 | `--scheme <scheme>` | `scheme` | `twinstick` (default), `mouse` |
 | `--set touch=<mode>` | `touch` | Android's touch controls: `auto` (default: hidden while a gamepad is connected), `always`, `off` |

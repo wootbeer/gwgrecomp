@@ -1,0 +1,310 @@
+diff --git a/Source/Core/DolphinNoGUI/Platform.h b/Source/Core/DolphinNoGUI/Platform.h
+index d4ede3d..6c1970e 100644
+--- a/Source/Core/DolphinNoGUI/Platform.h
++++ b/Source/Core/DolphinNoGUI/Platform.h
+@@ -24,7 +24,10 @@ enum class Key
+   Backspace,
+   Chat,       // T
+   PlayerList, // F2
+-  Menu        // F10: the in-game menu
++  Menu,       // F10: the in-game menu
++  SaveState,  // F5: the quick save
++  LoadState,  // F8: back to it
++  Screenshot  // F9
+ };
+ // Returns true when the key (or text) was taken: the platform's own hotkeys
+ // don't see it. `text`: what it typed, UTF-8, or null.
+diff --git a/Source/Core/DolphinNoGUI/PlatformWayland.cpp b/Source/Core/DolphinNoGUI/PlatformWayland.cpp
+index f135de1..230fedd 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWayland.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWayland.cpp
+@@ -625,6 +625,12 @@ void PlatformWayland::KeyboardKey(void* data, wl_keyboard*, uint32_t, uint32_t,
+     input_key = PlatformInput::Key::PlayerList;
+   else if (symbol == XKB_KEY_F10)
+     input_key = PlatformInput::Key::Menu;
++  else if (symbol == XKB_KEY_F5)
++    input_key = PlatformInput::Key::SaveState;
++  else if (symbol == XKB_KEY_F8)
++    input_key = PlatformInput::Key::LoadState;
++  else if (symbol == XKB_KEY_F9)
++    input_key = PlatformInput::Key::Screenshot;
+   if (PlatformInput::Dispatch(input_key, printable ? text : nullptr) || PlatformInput::Typing())
+     return;
+   platform->HandleHotkey(symbol);
+@@ -648,49 +654,11 @@ bool PlatformWayland::ModifierActive(const char* name) const
+ 
+ void PlatformWayland::HandleHotkey(xkb_keysym_t symbol)
+ {
+-  auto& system = Core::System::GetInstance();
+   if (symbol == XKB_KEY_Escape && ModifierActive(XKB_MOD_NAME_CTRL))
+-  {
+     RequestShutdown();
+-  }
+-  else if (PlatformInput::Netplay() &&
+-           ((symbol >= XKB_KEY_F1 && symbol <= XKB_KEY_F12) && symbol != XKB_KEY_F9))
+-  {
+-    // Netplay: no savestates or pause (out of step with the others).
+-  }
+-  else if (symbol == XKB_KEY_F10)
+-  {
+-    const bool running = Core::GetState(system) == Core::State::Running;
+-    Core::SetState(system, running ? Core::State::Paused : Core::State::Running);
+-    UpdateCursor();
+-  }
+-  else if (symbol == XKB_KEY_Return && ModifierActive(XKB_MOD_NAME_ALT))
+-  {
++  else if (symbol == XKB_KEY_F11 ||
++           (symbol == XKB_KEY_Return && ModifierActive(XKB_MOD_NAME_ALT)))
+     ToggleFullscreen();
+-  }
+-  else if (symbol >= XKB_KEY_F1 && symbol <= XKB_KEY_F8)
+-  {
+-    const int slot = static_cast<int>(symbol - XKB_KEY_F1) + 1;
+-    if (ModifierActive(XKB_MOD_NAME_SHIFT))
+-      State::Save(system, slot);
+-    else
+-      State::Load(system, slot);
+-  }
+-  else if (symbol == XKB_KEY_F9)
+-  {
+-    Core::SaveScreenShot();
+-  }
+-  else if (symbol == XKB_KEY_F11)
+-  {
+-    State::LoadLastSaved(system);
+-  }
+-  else if (symbol == XKB_KEY_F12)
+-  {
+-    if (ModifierActive(XKB_MOD_NAME_SHIFT))
+-      State::UndoLoadState(system);
+-    else
+-      State::UndoSaveState(system);
+-  }
+ }
+ 
+ void PlatformWayland::PointerEnter(void* data, wl_pointer*, uint32_t serial, wl_surface* surface,
+diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+index 90d485e..0578a09 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+@@ -40,10 +40,6 @@ constexpr UINT ID_GAME_MENU = 41005;
+ constexpr UINT ID_LOAD_STATE_FIRST = 41100;
+ constexpr UINT ID_LOAD_STATE_LAST = 41199;
+ 
+-// Hold-to-fast-forward target. 2x is fast enough to skip a cutscene without
+-// outrunning what most hosts can actually emulate.
+-constexpr float FAST_FORWARD_SPEED = 2.0f;
+-
+ class PlatformWin32 final : public Platform
+ {
+ public:
+@@ -66,7 +62,6 @@ private:
+   void FitWindowToWorkArea(bool keep_position);
+   void OnClosing() override;
+   void RefreshMenu(HMENU menu);
+-  void SaveStateToStatesDirectory();
+   void ToggleFullscreen() override;
+   void UpdateWindowPosition();
+   void ProcessEvents();
+@@ -78,8 +73,6 @@ private:
+   HMENU m_view_menu{};
+   // Parallel to the Load State menu entries, rebuilt whenever it opens.
+   std::vector<std::string> m_load_state_paths;
+-  std::time_t m_last_save_time{};
+-  std::size_t m_save_sequence{};
+   LONG m_windowed_style = 0;
+   RECT m_windowed_rect{};
+ 
+@@ -190,7 +183,7 @@ bool PlatformWin32::CreateMenus()
+   if (!m_menu || !m_file_menu || !m_load_menu || !m_view_menu)
+     return false;
+ 
+-  AppendMenuW(m_file_menu, MF_STRING, ID_SAVE_STATE, L"&Save State\tF1");
++  AppendMenuW(m_file_menu, MF_STRING, ID_SAVE_STATE, L"&Save State\tF5");
+   AppendMenuW(m_file_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(m_load_menu), L"&Load State");
+   AppendMenuW(m_file_menu, MF_SEPARATOR, 0, nullptr);
+   // Checked state is refreshed from the core when the menu opens, so it cannot
+@@ -258,25 +251,6 @@ void PlatformWin32::RefreshMenu(const HMENU menu)
+   }
+ }
+ 
+-void PlatformWin32::SaveStateToStatesDirectory()
+-{
+-  const std::string directory = File::GetUserPath(D_STATESAVES_IDX);
+-  File::CreateFullPath(directory);
+-  const std::time_t now = std::time(nullptr);
+-  if (now == m_last_save_time)
+-    ++m_save_sequence;
+-  else
+-  {
+-    m_last_save_time = now;
+-    m_save_sequence = 0;
+-  }
+-
+-  const std::filesystem::path path =
+-      StringToPath(directory) /
+-      State::Layout::TimestampedName(now, m_save_sequence, State::Layout::MANUAL_PREFIX);
+-  State::SaveAs(Core::System::GetInstance(), PathToString(path));
+-}
+-
+ void PlatformWin32::ToggleFullscreen()
+ {
+   if (!m_window_fullscreen)
+@@ -466,29 +440,26 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+     case VK_F2:
+       input_key = PlatformInput::Key::PlayerList;
+       break;
++    case VK_F5:
++      input_key = PlatformInput::Key::SaveState;
++      break;
++    case VK_F8:
++      input_key = PlatformInput::Key::LoadState;
++      break;
++    case VK_F9:
++      input_key = PlatformInput::Key::Screenshot;
++      break;
+     default:
+       named = false;
+       break;
+     }
++    // Bit 30: the key was down already. Held, F5 would save over and over.
++    if ((lParam & (1 << 30)) != 0 && wParam >= VK_F5 && wParam <= VK_F9)
++      return 0;
+     if ((named && PlatformInput::Dispatch(input_key, nullptr)) || PlatformInput::Typing())
+       return 0;
+-    // Netplay: no savestates or speed changes (out of step with the others).
+-    if (PlatformInput::Netplay() && (wParam == VK_F1 || wParam == VK_SPACE))
+-      break;
+   }
+-    // Bit 30 of lParam is the previous key state: ignore auto-repeat, or holding
+-    // F1 down would write a state every few milliseconds.
+-    if (wParam == VK_F1 && (static_cast<ULONG_PTR>(lParam) & (1u << 30)) == 0)
+-    {
+-      platform->SaveStateToStatesDirectory();
+-      return 0;
+-    }
+-    else if (wParam == VK_SPACE)
+-    {
+-      Config::SetCurrent(Config::MAIN_EMULATION_SPEED, FAST_FORWARD_SPEED);
+-      return 0;
+-    }
+-    else if (wParam == VK_F11)
++    if (wParam == VK_F11)
+     {
+       platform->ToggleFullscreen();
+       return 0;
+@@ -504,14 +475,6 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+     }
+     break;
+ 
+-  case WM_KEYUP:
+-    if (wParam == VK_SPACE && !PlatformInput::Netplay())
+-    {
+-      Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
+-      return 0;
+-    }
+-    break;
+-
+   // Host_RendererHasFocus: keys and pads read by the input backends reach the
+   // game only while its window is the one in use.
+   case WM_SETFOCUS:
+@@ -522,9 +485,6 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+   case WM_KILLFOCUS:
+     if (platform)
+       platform->m_window_focus = false;
+-    // Never leave emulation running fast because Space was released while
+-    // another window had focus and the key-up went elsewhere.
+-    Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
+     break;
+ 
+   case WM_SYSKEYDOWN:
+@@ -567,9 +527,16 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+       break;
+     const UINT command = LOWORD(wParam);
+     auto& system = Core::System::GetInstance();
++    // Netplay: no states or pause, which would put this game out of step.
++    if (PlatformInput::Netplay() &&
++        (command == ID_SAVE_STATE || command == ID_PAUSE ||
++         (command >= ID_LOAD_STATE_FIRST && command <= ID_LOAD_STATE_LAST)))
++    {
++      break;
++    }
+     if (command == ID_SAVE_STATE)
+     {
+-      platform->SaveStateToStatesDirectory();
++      PlatformInput::Dispatch(PlatformInput::Key::SaveState, nullptr);
+     }
+     else if (command == ID_PAUSE)
+     {
+diff --git a/Source/Core/DolphinNoGUI/PlatformX11.cpp b/Source/Core/DolphinNoGUI/PlatformX11.cpp
+index 36f2420..8fe35d3 100644
+--- a/Source/Core/DolphinNoGUI/PlatformX11.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformX11.cpp
+@@ -296,60 +296,25 @@ void PlatformX11::ProcessEvents()
+         input_key = PlatformInput::Key::PlayerList;
+       else if (key == XK_F10)
+         input_key = PlatformInput::Key::Menu;
++      else if (key == XK_F5)
++        input_key = PlatformInput::Key::SaveState;
++      else if (key == XK_F8)
++        input_key = PlatformInput::Key::LoadState;
++      else if (key == XK_F9)
++        input_key = PlatformInput::Key::Screenshot;
+       if (PlatformInput::Dispatch(input_key, text.empty() ? nullptr : text.c_str()) ||
+           PlatformInput::Typing())
+       {
+         break;
+       }
+-      // Netplay: only quitting and fullscreen (no savestates or pause: they
+-      // would put this game out of step with the others).
+-      const bool netplay = PlatformInput::Netplay();
+       if (key == XK_Escape && (event.xkey.state & ControlMask))
+       {
+         RequestShutdown();
+       }
+-      else if (netplay && (key == XK_F10 || (key >= XK_F1 && key <= XK_F9) || key == XK_F11 ||
+-                           key == XK_F12))
+-      {
+-      }
+-      else if (key == XK_F10)
+-      {
+-        if (Core::GetState(Core::System::GetInstance()) == Core::State::Running)
+-        {
+-          if (Config::Get(Config::MAIN_SHOW_CURSOR) == Config::ShowCursor::Never)
+-            XUndefineCursor(m_display, m_window);
+-          Core::SetState(Core::System::GetInstance(), Core::State::Paused);
+-        }
+-        else
+-        {
+-          if (Config::Get(Config::MAIN_SHOW_CURSOR) == Config::ShowCursor::Never)
+-            XDefineCursor(m_display, m_window, m_blank_cursor);
+-          Core::SetState(Core::System::GetInstance(), Core::State::Running);
+-        }
+-      }
+-      else if ((key == XK_Return) && (event.xkey.state & Mod1Mask))
++      else if (key == XK_F11 || (key == XK_Return && (event.xkey.state & Mod1Mask)))
+       {
+         ToggleFullscreen();
+       }
+-      else if (key >= XK_F1 && key <= XK_F8)
+-      {
+-        int slot_number = key - XK_F1 + 1;
+-        if (event.xkey.state & ShiftMask)
+-          State::Save(Core::System::GetInstance(), slot_number);
+-        else
+-          State::Load(Core::System::GetInstance(), slot_number);
+-      }
+-      else if (key == XK_F9)
+-        Core::SaveScreenShot();
+-      else if (key == XK_F11)
+-        State::LoadLastSaved(Core::System::GetInstance());
+-      else if (key == XK_F12)
+-      {
+-        if (event.xkey.state & ShiftMask)
+-          State::UndoLoadState(Core::System::GetInstance());
+-        else
+-          State::UndoSaveState(Core::System::GetInstance());
+-      }
+       break;
+     }
+     case FocusIn:
