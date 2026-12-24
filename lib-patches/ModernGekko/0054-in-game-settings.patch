@@ -1,0 +1,1606 @@
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+index 86a7b33..84be10b 100644
+--- a/include/moderngekko/menu.hpp
++++ b/include/moderngekko/menu.hpp
+@@ -6,13 +6,36 @@
+ 
+ #include <functional>
+ #include <string>
++#include <vector>
++
++namespace moderngekko
++{
++struct GraphicsSettings;
++}
+ 
+ namespace moderngekko::menu
+ {
+-// A setting the player changed in the menu, as config.ini's key and value
+-// ("volume" "80", "vsync" "true"...): the front end saves it there.
+-using SaveSetting = std::function<void(const std::string& key, const std::string& value)>;
+-void SetSaveSetting(SaveSetting save);
++// One row of a settings page: the front end's own list (the launcher's, so
++// both offer the same). `change` steps it down (-1) or up (1) in the front
++// end's copy; `next_start` says that what it now holds waits for the next
++// start. All are called one at a time.
++struct Setting
++{
++  std::string label;
++  std::string help;
++  std::function<std::string()> value;
++  std::function<void(int)> change;
++  std::function<bool()> next_start;  // empty: never
++};
++struct SettingsPage
++{
++  std::string title;
++  std::vector<Setting> settings;
++};
++// `apply` is called a moment after the last change (or when the menu closes):
++// the front end saves what changed and hands it to the game with the
++// functions below.
++void SetSettingsPages(std::vector<SettingsPage> pages, std::function<void()> apply);
+ 
+ // Netplay: its page in the menu. `draw` fills the page above its buttons
+ // (Dear ImGui, on the video thread: the players, their connections, the
+@@ -25,6 +48,15 @@ struct NetplayPage
+ };
+ void SetNetplayPage(NetplayPage page);
+ 
++// The running game's settings, from `apply`. ApplyPicture leaves alone what
++// can only be set before the start (the renderer, frame generation, the
++// Wii's 4:3 or 16:9, 3D on or off) and, online, the screen shape (the host's).
++void ApplyPicture(const GraphicsSettings& graphics);
++void ApplyVolumes(int volume, int music, int effects);
++void ShowFpsInTitle(bool show);
++void SetFullscreen(bool fullscreen);
++bool IsFullscreen();
++
+ // For a host with a touch screen (Android). SetTouch: rows far enough apart
+ // to tap, texts to match, and what only the host can show goes through
+ // TakeHostRequest() (its own dialogs) instead of the desktop's.
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 367dda1..429fff2 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -783,8 +783,8 @@ constexpr u32 kMenuLeft = 0x803C997C;      // -416.0
+ constexpr u32 kMenuRight = 0x803C9980;     // +416.0
+ constexpr double kWide = 16.0 / 9.0;
+ 
+-double g_aspect = 0;  // 0 off, < 0 the window's shape, else fixed
+-double g_applied = 0;
++std::atomic<double> g_aspect = 0;  // 0 off, < 0 the window's shape, else fixed
++std::atomic<double> g_applied = 0;
+ 
+ void SetDolphinShape(double shape)
+ {
+@@ -797,9 +797,10 @@ void SetDolphinShape(double shape)
+ 
+ void Frame(const Core::CPUThreadGuard& guard)
+ {
+-  if (g_aspect == 0 || PowerPC::MMU::HostRead<u32>(guard, kWideFlag) == 0)
++  const double wanted = g_aspect;
++  if (wanted == 0 || PowerPC::MMU::HostRead<u32>(guard, kWideFlag) == 0)
+     return;
+-  double shape = g_aspect;
++  double shape = wanted;
+   if (shape < 0)
+   {
+     shape = kWide;
+@@ -836,7 +837,7 @@ bool Install(const std::string& disc_id, double aspect)
+ }  // namespace widescreen
+ 
+ bool g_intro_skip = false;
+-bool g_widescreen = false;
++std::atomic<bool> g_widescreen = false;
+ bool g_leaderboard = false;
+ bool g_menu = false;
+ void FrameHook(const Core::CPUThreadGuard& guard)
+@@ -855,6 +856,82 @@ void FrameHook(const Core::CPUThreadGuard& guard)
+ #endif
+ }
+ 
++// The settings that can change while the game runs (the in-game menu) as well
++// as at the start.
++void SetPicture(const GraphicsSettings& g)
++{
++  if (g.internal_resolution_scale)
++    Config::SetBase(Config::GFX_EFB_SCALE, *g.internal_resolution_scale);
++  if (g.msaa)
++    Config::SetBase(Config::GFX_MSAA, static_cast<u32>(*g.msaa));
++  if (g.ssaa)
++    Config::SetBase(Config::GFX_SSAA, *g.ssaa);
++  if (g.anisotropy)
++    Config::SetBase(Config::GFX_ENHANCE_MAX_ANISOTROPY,
++                    static_cast<AnisotropicFilteringMode>(*g.anisotropy));
++  if (g.texture_filter)
++    Config::SetBase(Config::GFX_ENHANCE_FORCE_TEXTURE_FILTERING,
++                    static_cast<TextureFilteringMode>(*g.texture_filter));
++  if (g.output_resampling)
++    Config::SetBase(Config::GFX_ENHANCE_OUTPUT_RESAMPLING,
++                    static_cast<OutputResamplingMode>(*g.output_resampling));
++  if (g.vsync)
++    Config::SetBase(Config::GFX_VSYNC, *g.vsync);
++  // The picture pass: written to <user>/Shaders with the settings filled in
++  // (rewritten only when they change, so its compiled form is reused). The
++  // renderer reloads it when its name changes, so a change made while the
++  // game runs goes to the other of two files.
++  std::string post_shader;
++  if (picture::Wanted(g))
++  {
++    static int which = 0;
++    const std::string dir = File::GetUserPath(D_SHADERS_IDX);
++    const auto name = [] {
++      return std::string(picture::kPictureShaderName) + (which == 1 ? "-2" : "");
++    };
++    const std::string source = picture::ShaderSource(g);
++    std::string existing;
++    File::ReadFileToString(dir + name() + ".glsl", existing);
++    if (existing != source)
++    {
++      if (Core::GetState(Core::System::GetInstance()) != Core::State::Uninitialized)
++        which = 1 - which;
++      File::CreateFullPath(dir);
++      File::WriteStringToFile(dir + name() + ".glsl", source);
++    }
++    post_shader = name();
++  }
++  // Anaglyph and passive 3D combine the eyes in a post-processing shader of their own, which
++  // Dolphin loads from Shaders/Anaglyph or Shaders/Passive; the picture shader can't run there.
++  if (static_cast<StereoMode>(g.stereo_mode) == StereoMode::Anaglyph)
++    post_shader = "dubois";
++  else if (static_cast<StereoMode>(g.stereo_mode) == StereoMode::Passive)
++    post_shader = "horizontal";
++  Config::SetBase(Config::GFX_ENHANCE_POST_SHADER, post_shader);
++
++  // Stereoscopic 3D: each eye drawn by the game's own camera.
++  Config::SetBase(Config::GFX_STEREO_PER_EYE_RESOLUTION_FULL, g.stereo_full);
++  Config::SetBase(Config::GFX_STEREO_DEPTH, static_cast<float>(g.stereo_depth));
++  Config::SetBase(Config::GFX_STEREO_CONVERGENCE_PERCENTAGE,
++                  static_cast<float>(g.stereo_convergence));
++  Config::SetBase(Config::GFX_STEREO_SWAP_EYES, g.stereo_swap);
++}
++
++void SetScreenShape(const GraphicsSettings& g)
++{
++  if (g.aspect_mode)
++    Config::SetBase(Config::GFX_ASPECT_RATIO, static_cast<AspectMode>(*g.aspect_mode));
++  if (g.wide_aspect != 0)
++  {
++    // Until the game's next frame sets the real shape.
++    const double shape = g.wide_aspect > 0 ? g.wide_aspect : widescreen::kWide;
++    Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::CustomStretch);
++    Config::SetBase(Config::GFX_CUSTOM_ASPECT_RATIO_WIDTH,
++                    static_cast<int>(std::lround(shape * 10000)));
++    Config::SetBase(Config::GFX_CUSTOM_ASPECT_RATIO_HEIGHT, 10000);
++  }
++}
++
+ std::filesystem::path NormalizeScreenshotPath(const std::filesystem::path& path)
+ {
+   if (!path.has_extension())
+@@ -1403,73 +1480,13 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+ #ifdef __ANDROID__
+   SetUpGpuDriver(impl->config.graphics, impl->gpu_driver_guard_set);
+ #endif
+-  if (impl->config.graphics.internal_resolution_scale)
+-    Config::SetBase(Config::GFX_EFB_SCALE,
+-                    *impl->config.graphics.internal_resolution_scale);
+   if (impl->config.graphics.widescreen)
+     Config::SetBase(Config::SYSCONF_WIDESCREEN, *impl->config.graphics.widescreen);
+-  if (impl->config.graphics.aspect_mode)
+-    Config::SetBase(Config::GFX_ASPECT_RATIO,
+-                    static_cast<AspectMode>(*impl->config.graphics.aspect_mode));
+-  if (impl->config.graphics.wide_aspect != 0)
+-  {
+-    // Until the game's first frame sets the real shape.
+-    const double shape = impl->config.graphics.wide_aspect > 0 ?
+-                             impl->config.graphics.wide_aspect : 16.0 / 9.0;
+-    Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::CustomStretch);
+-    Config::SetBase(Config::GFX_CUSTOM_ASPECT_RATIO_WIDTH,
+-                    static_cast<int>(std::lround(shape * 10000)));
+-    Config::SetBase(Config::GFX_CUSTOM_ASPECT_RATIO_HEIGHT, 10000);
+-  }
++  SetScreenShape(impl->config.graphics);
++  SetPicture(impl->config.graphics);
+   {
+     const GraphicsSettings& g = impl->config.graphics;
+-    if (g.msaa)
+-      Config::SetBase(Config::GFX_MSAA, static_cast<u32>(*g.msaa));
+-    if (g.ssaa)
+-      Config::SetBase(Config::GFX_SSAA, *g.ssaa);
+-    if (g.anisotropy)
+-      Config::SetBase(Config::GFX_ENHANCE_MAX_ANISOTROPY,
+-                      static_cast<AnisotropicFilteringMode>(*g.anisotropy));
+-    if (g.texture_filter)
+-      Config::SetBase(Config::GFX_ENHANCE_FORCE_TEXTURE_FILTERING,
+-                      static_cast<TextureFilteringMode>(*g.texture_filter));
+-    if (g.output_resampling)
+-      Config::SetBase(Config::GFX_ENHANCE_OUTPUT_RESAMPLING,
+-                      static_cast<OutputResamplingMode>(*g.output_resampling));
+-    if (g.vsync)
+-      Config::SetBase(Config::GFX_VSYNC, *g.vsync);
+-    // The picture pass: written to <user>/Shaders with the settings filled
+-    // in (rewritten only when they change, so its compiled form is reused).
+-    std::string post_shader;
+-    if (picture::Wanted(g))
+-    {
+-      const std::string dir = File::GetUserPath(D_SHADERS_IDX);
+-      const std::string path = dir + picture::kPictureShaderName + ".glsl";
+-      const std::string source = picture::ShaderSource(g);
+-      std::string existing;
+-      File::ReadFileToString(path, existing);
+-      if (existing != source)
+-      {
+-        File::CreateFullPath(dir);
+-        File::WriteStringToFile(path, source);
+-      }
+-      post_shader = picture::kPictureShaderName;
+-    }
+-    // Anaglyph and passive 3D combine the eyes in a post-processing shader of their own, which
+-    // Dolphin loads from Shaders/Anaglyph or Shaders/Passive; the picture shader can't run there.
+-    if (static_cast<StereoMode>(g.stereo_mode) == StereoMode::Anaglyph)
+-      post_shader = "dubois";
+-    else if (static_cast<StereoMode>(g.stereo_mode) == StereoMode::Passive)
+-      post_shader = "horizontal";
+-    Config::SetBase(Config::GFX_ENHANCE_POST_SHADER, post_shader);
+-
+-    // Stereoscopic 3D: each eye drawn by the game's own camera.
+     Config::SetBase(Config::GFX_STEREO_MODE, static_cast<StereoMode>(g.stereo_mode));
+-    Config::SetBase(Config::GFX_STEREO_PER_EYE_RESOLUTION_FULL, g.stereo_full);
+-    Config::SetBase(Config::GFX_STEREO_DEPTH, static_cast<float>(g.stereo_depth));
+-    Config::SetBase(Config::GFX_STEREO_CONVERGENCE_PERCENTAGE,
+-                    static_cast<float>(g.stereo_convergence));
+-    Config::SetBase(Config::GFX_STEREO_SWAP_EYES, g.stereo_swap);
+ 
+     // Lossless Scaling frame generation: the player's own Lossless.dll.
+     FrameGeneration::g_settings = {};
+@@ -1675,12 +1692,6 @@ RuntimeRunResult Runtime::Run() {
+   if (!m_impl->config.headless &&
+       (m_impl->config.automation.directory.empty() || test_menu)) {
+     runtime::ingame_menu::Context menu;
+-    menu.volume = m_impl->config.audio.volume;
+-    menu.music_volume = m_impl->config.audio.music_volume;
+-    menu.effects_volume = m_impl->config.audio.effects_volume;
+-    menu.native_audio = !m_impl->config.audio.native_driver.empty();
+-    menu.show_fps_in_title = s_show_fps_in_title;
+-    menu.set_show_fps = [](bool show) { s_show_fps_in_title = show; };
+     menu.quit = [] {
+       if (s_platform)
+         s_platform->RequestShutdown();
+@@ -2001,3 +2012,49 @@ const GameMetadata &Runtime::GetGameMetadata() const {
+ }
+ const std::string &Runtime::GetWindowTitle() const { return m_impl->title; }
+ } // namespace moderngekko
++
++namespace moderngekko::menu
++{
++void ApplyPicture(const GraphicsSettings& g)
++{
++  SetPicture(g);
++  // Online the shape is the host's; started in 4:3, the game draws for that.
++  if (lockstep::Active() || !Config::Get(Config::SYSCONF_WIDESCREEN) || !g.widescreen.value_or(true))
++    return;
++  SetScreenShape(g);
++  // 16:9 (and stretched) from a wider shape: the game's own lens again.
++  if (g.wide_aspect != 0 || g_widescreen)
++  {
++    widescreen::g_aspect = g.wide_aspect != 0 ? g.wide_aspect : widescreen::kWide;
++    widescreen::g_applied = 0;
++    g_widescreen = true;
++  }
++}
++
++void ApplyVolumes(int volume, int music, int effects)
++{
++#if MODERNGEKKO_NATIVE_AUDIO
++  native_audio::SetVolumes(volume, music, effects);
++#else
++  (void)music;
++  (void)effects;
++#endif
++  Config::SetBase(Config::MAIN_AUDIO_VOLUME, std::clamp(volume, 0, 100));
++}
++
++void ShowFpsInTitle(bool show)
++{
++  s_show_fps_in_title = show;
++}
++
++void SetFullscreen(bool fullscreen)
++{
++  if (s_platform)
++    s_platform->RequestFullscreen(fullscreen);
++}
++
++bool IsFullscreen()
++{
++  return Host_RendererIsFullscreen();
++}
++}  // namespace moderngekko::menu
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index d47c47f..8f8f31f 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -21,13 +21,13 @@
+ #include <span>
+ #include <string>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ #include <imgui.h>
+ 
+ #include "Common/CommonTypes.h"
+-#include "Core/Config/GraphicsSettings.h"
+-#include "Core/Config/MainSettings.h"
++#include "Core/CPUThreadConfigCallback.h"
+ #include "Core/Core.h"
+ #include "Core/HW/Wiimote.h"
+ #include "Core/HW/WiimoteEmu/Extension/Classic.h"
+@@ -42,24 +42,23 @@
+ #include "VideoCommon/AsyncRequests.h"
+ #include "VideoCommon/OnScreenDisplay.h"
+ #include "VideoCommon/Present.h"
+-
+-#if MODERNGEKKO_NATIVE_AUDIO
+-#include "native_audio.hpp"
+-#endif
++#include "VideoCommon/VideoConfig.h"
+ 
+ namespace moderngekko::menu
+ {
+ namespace
+ {
+ std::mutex g_hooks_mutex;
+-SaveSetting g_save;
++std::vector<SettingsPage> g_pages;
++std::function<void()> g_apply;
+ NetplayPage g_netplay;
+ }  // namespace
+ 
+-void SetSaveSetting(SaveSetting save)
++void SetSettingsPages(std::vector<SettingsPage> pages, std::function<void()> apply)
+ {
+   std::lock_guard lock(g_hooks_mutex);
+-  g_save = std::move(save);
++  g_pages = std::move(pages);
++  g_apply = std::move(apply);
+ }
+ 
+ void SetNetplayPage(NetplayPage page)
+@@ -76,17 +75,8 @@ namespace
+ using clock = std::chrono::steady_clock;
+ using ciface::Touch::ControlID;
+ 
+-enum class Page { Main, Sound, Picture, Netplay, Controls };
+-
+-// Choices of the internal resolution (Dolphin's EFB scale), as the launcher
+-// names them (frontend_config.cpp, SupportedResolutions).
+-struct Resolution
+-{
+-  int scale;
+-  const char* text;
+-};
+-constexpr Resolution kResolutions[] = {{1, "640x528"},   {2, "1280x720"}, {3, "1920x1080"},
+-                                       {4, "2560x1440"}, {6, "3840x2160"}};
++// A settings page is kSettings + its place in the front end's list.
++enum Page : int { kMain, kNetplay, kControls, kSettingsList, kSettings };
+ 
+ // Held back from the game while the menu is open, and a moment after it
+ // closes (the A that chose Resume is still down): every button, not the
+@@ -111,13 +101,17 @@ struct State
+   bool online = false;
+   bool open = false;
+   bool paused_by_us = false;
+-  Page page = Page::Main;
++  int page = kMain;
+   int selected = 0;
+   clock::time_point closed_at{};
+   bool holding = false;    // buttons still held back after closing
+   clock::time_point quit_asked{};  // the first press of Quit, to confirm
++  bool changed = false;            // settings to apply, once they rest
++  clock::time_point changed_at{};
+   bool tapped = false;             // a tap to handle (Poll)
+   float tap_x = 0, tap_y = 0;
++  bool pointed = false;            // the mouse moved over the menu
++  float point_y = 0;
+ };
+ 
+ // Where the last picture had the menu, as fractions of the picture: what a
+@@ -128,7 +122,7 @@ struct Row
+ };
+ struct Shown
+ {
+-  Page page = Page::Main;
++  int page = kMain;
+   float left = 0, top = 0, right = 0, bottom = 0;
+   std::vector<Row> rows;
+ };
+@@ -144,6 +138,8 @@ std::atomic<bool> g_touch{false};
+ std::atomic<moderngekko::menu::HostRequest> g_request{moderngekko::menu::HostRequest::None};
+ std::atomic<bool> g_installed{false};
+ std::atomic<bool> g_redraw_pending{false};
++// How to open the menu: shown from the game's first frame (not while it loads).
++std::atomic<bool> g_hint_due{false}, g_hint{false}, g_hint_off{false};
+ // Alone, the menu holds the game: its thread waits in FrameHold().
+ std::atomic<bool> g_hold{false};
+ std::atomic<bool> g_holding{false};
+@@ -151,15 +147,21 @@ std::jthread g_thread;
+ 
+ // Everything below that takes State expects g_mutex held.
+ 
+-void Save(const std::string& key, const std::string& value)
++// The front end's settings pages (set before the start, not changed after).
++std::span<const moderngekko::menu::SettingsPage> SettingsPages()
+ {
+-  moderngekko::menu::SaveSetting save;
+-  {
+-    std::lock_guard lock(moderngekko::menu::g_hooks_mutex);
+-    save = moderngekko::menu::g_save;
+-  }
+-  if (save)
+-    save(key, value);
++  return moderngekko::menu::g_pages;
++}
++
++constexpr auto kApplyAfter = std::chrono::milliseconds(250);
++
++void ApplyChanges(State& s)
++{
++  if (!s.changed)
++    return;
++  s.changed = false;
++  if (moderngekko::menu::g_apply)
++    moderngekko::menu::g_apply();
+ }
+ 
+ bool HasNetplayPage()
+@@ -183,8 +185,9 @@ void Open(State& s)
+ {
+   if (s.open)
+     return;
++  g_hint_off = true;  // found
+   s.open = true;
+-  s.page = Page::Main;
++  s.page = kMain;
+   s.selected = 0;
+   s.quit_asked = {};
+   s.tapped = false;
+@@ -207,6 +210,7 @@ void Close(State& s)
+ {
+   if (!s.open)
+     return;
++  ApplyChanges(s);
+   s.open = false;
+   s.closed_at = clock::now();
+   if (s.paused_by_us)
+@@ -216,27 +220,6 @@ void Close(State& s)
+   }
+ }
+ 
+-void ApplyVolumes(const State& s)
+-{
+-#if MODERNGEKKO_NATIVE_AUDIO
+-  moderngekko::native_audio::SetVolumes(s.context.volume, s.context.music_volume,
+-                                        s.context.effects_volume);
+-#endif
+-  Config::SetBase(Config::MAIN_AUDIO_VOLUME, std::clamp(s.context.volume, 0, 100));
+-}
+-
+-int ResolutionIndex()
+-{
+-  const int scale = Config::Get(Config::GFX_EFB_SCALE);
+-  int best = 0;
+-  for (int i = 0; i < static_cast<int>(std::size(kResolutions)); ++i)
+-  {
+-    if (kResolutions[i].scale <= scale)
+-      best = i;
+-  }
+-  return best;
+-}
+-
+ // One line of a page: its label, its value (empty: a button), what Left and
+ // Right do (a setting) and what A does.
+ struct Item
+@@ -245,46 +228,59 @@ struct Item
+   std::string value;
+   std::function<void(State&, int)> change;
+   std::function<void(State&)> choose;
++  std::string help;
+ };
+ 
+-Item Volume(const char* label, int Context::*field, const char* key)
+-{
+-  Item item;
+-  item.label = label;
+-  item.change = [field, key](State& s, int direction) {
+-    int& value = s.context.*field;
+-    const int next = std::clamp(value + direction * 5, 0, 100);
+-    if (next == value)
+-      return;
+-    value = next;
+-    ApplyVolumes(s);
+-    Save(key, std::to_string(value));
+-  };
+-  return item;
+-}
+-
+-Item GoTo(const char* label, Page page)
++Item GoTo(const std::string& label, int page)
+ {
+   return {label, "", nullptr, [page](State& s) {
+             s.page = page;
+             s.selected = 0;
+-          }};
++          }, ""};
+ }
+ 
+ std::vector<Item> Items(const State& s)
+ {
+   std::vector<Item> items;
+-  const auto back = [] { return GoTo("Back", Page::Main); };
++  const auto back = [] { return GoTo("Back", kMain); };
++  const auto pages = SettingsPages();
++  if (s.page >= kSettings)
++  {
++    const std::size_t index = static_cast<std::size_t>(s.page - kSettings);
++    if (index < pages.size())
++    {
++      for (const auto& setting : pages[index].settings)
++      {
++        Item item;
++        item.label = setting.label;
++        item.value = setting.value();
++        item.help = setting.help;
++        if (setting.next_start && setting.next_start())
++          item.help = "Restart the game to see this change.";
++        item.change = [change = setting.change](State& st, int direction) {
++          change(direction);
++          st.changed = true;
++          st.changed_at = clock::now();
++        };
++        items.push_back(std::move(item));
++      }
++    }
++    items.push_back({"Back", "", nullptr, [](State& st) {
++                       st.selected = st.page - kSettings;  // where it was opened
++                       st.page = kSettingsList;
++                     }, ""});
++    return items;
++  }
+   switch (s.page)
+   {
+-  case Page::Main:
++  case kMain:
+   {
+     items.push_back({"Resume", "", nullptr, [](State& st) { Close(st); }});
+     if (s.online && HasNetplayPage())
+-      items.push_back(GoTo("Netplay: players and chat", Page::Netplay));
+-    items.push_back(GoTo("Sound", Page::Sound));
+-    items.push_back(GoTo("Picture", Page::Picture));
+-    items.push_back(GoTo("Controls", Page::Controls));
++      items.push_back(GoTo("Netplay: players and chat", kNetplay));
++    if (!pages.empty())
++      items.push_back(GoTo("Settings", kSettingsList));
++    items.push_back(GoTo("Help: the menu's buttons", kControls));
+     if (g_touch.load())
+       items.push_back({"Touch controls", "", nullptr, [](State&) {
+                          g_request = moderngekko::menu::HostRequest::TouchSettings;
+@@ -307,54 +303,7 @@ std::vector<Item> Items(const State& s)
+                      }});
+     break;
+   }
+-  case Page::Sound:
+-  {
+-    Item volume = Volume("Volume", &Context::volume, "volume");
+-    volume.value = std::to_string(s.context.volume) + "%";
+-    items.push_back(volume);
+-    if (s.context.native_audio)
+-    {
+-      Item music = Volume("Music", &Context::music_volume, "music_volume");
+-      music.value = std::to_string(s.context.music_volume) + "%";
+-      items.push_back(music);
+-      Item effects = Volume("Effects", &Context::effects_volume, "effects_volume");
+-      effects.value = std::to_string(s.context.effects_volume) + "%";
+-      items.push_back(effects);
+-    }
+-    items.push_back(back());
+-    break;
+-  }
+-  case Page::Picture:
+-  {
+-    const int resolution = ResolutionIndex();
+-    items.push_back({"Internal resolution", kResolutions[resolution].text,
+-                     [](State&, int direction) {
+-                       const int next = std::clamp(ResolutionIndex() + direction, 0,
+-                                                   static_cast<int>(std::size(kResolutions)) - 1);
+-                       Config::SetBase(Config::GFX_EFB_SCALE, kResolutions[next].scale);
+-                       Save("resolution", kResolutions[next].text);
+-                     },
+-                     nullptr});
+-    const bool vsync = Config::Get(Config::GFX_VSYNC);
+-    const auto toggle_vsync = [](State&) {
+-      const bool next = !Config::Get(Config::GFX_VSYNC);
+-      Config::SetBase(Config::GFX_VSYNC, next);
+-      Save("vsync", next ? "true" : "false");
+-    };
+-    items.push_back({"VSync", vsync ? "On" : "Off",
+-                     [toggle_vsync](State& st, int) { toggle_vsync(st); }, toggle_vsync});
+-    const auto toggle_fps = [](State& st) {
+-      st.context.show_fps_in_title = !st.context.show_fps_in_title;
+-      if (st.context.set_show_fps)
+-        st.context.set_show_fps(st.context.show_fps_in_title);
+-      Save("show_fps_in_title", st.context.show_fps_in_title ? "true" : "false");
+-    };
+-    items.push_back({"FPS and speed in the title", s.context.show_fps_in_title ? "On" : "Off",
+-                     [toggle_fps](State& st, int) { toggle_fps(st); }, toggle_fps});
+-    items.push_back(back());
+-    break;
+-  }
+-  case Page::Netplay:
++  case kNetplay:
+   {
+     items.push_back({"Chat: type a message", "", nullptr, [](State& st) {
+                        std::function<void()> open_chat;
+@@ -381,23 +330,26 @@ std::vector<Item> Items(const State& s)
+     items.push_back(back());
+     break;
+   }
+-  case Page::Controls:
++  case kSettingsList:
++    for (std::size_t i = 0; i < pages.size(); ++i)
++      items.push_back(GoTo(pages[i].title, kSettings + static_cast<int>(i)));
++    items.push_back(back());
++    break;
++  case kControls:
+     items.push_back(back());
+     break;
+   }
+   return items;
+ }
+ 
+-const char* PageTitle(Page page)
++std::string PageTitle(int page)
+ {
+-  switch (page)
++  if (page >= kSettings)
+   {
+-  case Page::Sound: return "Sound";
+-  case Page::Picture: return "Picture";
+-  case Page::Netplay: return "Netplay";
+-  case Page::Controls: return "Controls";
+-  default: return "Paused";
++    const std::size_t index = static_cast<std::size_t>(page - kSettings);
++    return index < SettingsPages().size() ? SettingsPages()[index].title : "";
+   }
++  return page == kSettingsList ? "Settings" : page == kNetplay ? "Netplay" : page == kControls ? "The menu's buttons" : "Paused";
+ }
+ 
+ // The player's controls, as mapped: what the menu reads.
+@@ -471,7 +423,7 @@ struct Repeat
+ // The page above, or closed on the first.
+ void GoBack(State& s, const std::vector<Item>& items)
+ {
+-  if (s.page == Page::Main || items.empty())
++  if (s.page == kMain || items.empty())
+     Close(s);
+   else
+     items.back().choose(s);  // every other page ends with Back
+@@ -502,11 +454,26 @@ void HandleTap(State& s, std::vector<Item>& items)
+   }
+ }
+ 
++// The mouse over a row chooses it, as the D-pad would.
++void HandlePoint(State& s, const std::vector<Item>& items)
++{
++  if (g_shown.page != s.page || g_shown.rows.size() != items.size())
++    return;
++  for (std::size_t i = 0; i < items.size(); ++i)
++  {
++    if (s.point_y >= g_shown.rows[i].top && s.point_y < g_shown.rows[i].bottom)
++      s.selected = static_cast<int>(i);
++  }
++}
++
+ void Poll(std::stop_token stop)
+ {
+   Buttons last{};
+   bool first = true;
+   Repeat up, down, left, right;
++  // A mouse button can be mapped to A too: one click is one choice.
++  clock::time_point chosen_at{};
++  constexpr auto kOneChoice = std::chrono::milliseconds(200);
+   while (!stop.stop_requested())
+   {
+     std::this_thread::sleep_for(std::chrono::milliseconds(16));
+@@ -551,6 +518,8 @@ void Poll(std::stop_token stop)
+         std::vector<Item> items = Items(s);
+         const int count = static_cast<int>(items.size());
+         s.selected = std::clamp(s.selected, 0, std::max(count - 1, 0));
++        if (std::exchange(s.pointed, false))
++          HandlePoint(s, items);
+         if (home || (now_held.start && !last.start))
+         {
+           Close(s);
+@@ -562,10 +531,15 @@ void Poll(std::stop_token stop)
+         else if (s.tapped)
+         {
+           s.tapped = false;
+-          HandleTap(s, items);
++          if (now - chosen_at >= kOneChoice)
++          {
++            chosen_at = now;
++            HandleTap(s, items);
++          }
+         }
+-        else if (now_held.a && !last.a && count > 0)
++        else if (now_held.a && !last.a && count > 0 && now - chosen_at >= kOneChoice)
+         {
++          chosen_at = now;
+           Item& item = items[s.selected];
+           if (item.choose)
+             item.choose(s);
+@@ -579,6 +553,8 @@ void Poll(std::stop_token stop)
+         const bool l = left.Step(now_held.left, now), r = right.Step(now_held.right, now);
+         if ((l || r) && s.open && count > 0 && items[std::min(s.selected, count - 1)].change)
+           items[std::min(s.selected, count - 1)].change(s, l ? -1 : 1);
++        if (now - s.changed_at >= kApplyAfter)
++          ApplyChanges(s);
+       }
+     }
+     last = now_held;
+@@ -606,6 +582,24 @@ bool OnKey(PlatformInput::Key key, const char*)
+   return true;
+ }
+ 
++// The mouse, as fractions of the window.
++void OnPointer(float x, float y, bool press)
++{
++  if (!g_installed.load())
++    return;
++  std::lock_guard lock(g_mutex);
++  if (!g_state.open)
++    return;
++  g_state.pointed = true;
++  g_state.point_y = y;
++  if (press)
++  {
++    g_state.tapped = true;
++    g_state.tap_x = x;
++    g_state.tap_y = y;
++  }
++}
++
+ std::span<const char* const> ControlsLines()
+ {
+   static constexpr const char* touch[] = {
+@@ -619,34 +613,61 @@ std::span<const char* const> ControlsLines()
+   static constexpr const char* desktop[] = {
+       "Open and close this menu: Guide (Home) button or F10",
+       "Move: D-pad or left stick (WASD, arrow keys)",
+-      "Choose: A (Enter)    Back: B (Backspace)",
++      "Choose: A (Enter) or a click    Back: B (Backspace)",
+       "Change a setting: left and right",
+       "Fullscreen: Alt+Enter",
+       "Netplay chat: T    Players: F2",
+-      "Your buttons are set in the launcher: Controls.",
++      "Your game buttons are set in the launcher: Controls.",
+   };
+   if (g_touch.load())
+     return touch;
+   return desktop;
+ }
+ 
++// How to open the menu, for the first seconds of a game.
++void DrawHint()
++{
++  static float left = 0;
++  if (g_hint.exchange(false))
++    left = 10.0f;
++  if (g_hint_off.exchange(false))
++    left = 0;
++  if (left <= 0)
++    return;
++  left -= std::min(ImGui::GetIO().DeltaTime, 0.05f);
++  const ImVec2 display = ImGui::GetIO().DisplaySize;
++  const char* text = g_touch.load() ? "Settings: Back" : "Menu and settings: F10 or the Guide button";
++  const float size = std::max(ImGui::GetFontSize(), display.y * 0.032f);
++  const ImVec2 area = ImGui::GetFont()->CalcTextSizeA(size, 10000.0f, 0.0f, text);
++  const ImVec2 at((display.x - area.x) * 0.5f, display.y * 0.93f - area.y);
++  ImDrawList* list = ImGui::GetForegroundDrawList();
++  list->AddRectFilled(ImVec2(at.x - size * 0.7f, at.y - size * 0.35f),
++                      ImVec2(at.x + area.x + size * 0.7f, at.y + area.y + size * 0.35f),
++                      IM_COL32(5, 8, 20, 200), size * 0.3f);
++  list->AddText(ImGui::GetFont(), size, at, IM_COL32(50, 230, 255, 255), text);
++}
++
+ void Draw()
+ {
+   if (!g_installed.load())
+     return;
+   std::vector<Item> items;
+-  Page page;
++  int page;
+   int selected;
+   bool online;
+   {
+     std::lock_guard lock(g_mutex);
+-    if (!g_state.open)
+-      return;
+-    items = Items(g_state);
++    if (g_state.open)
++      items = Items(g_state);
+     page = g_state.page;
+     selected = g_state.selected;
+     online = g_state.online;
+   }
++  if (items.empty())
++  {
++    DrawHint();
++    return;
++  }
+   const ImVec2 display = ImGui::GetIO().DisplaySize;
+   if (display.x <= 0 || display.y <= 0)
+     return;
+@@ -675,18 +696,36 @@ void Draw()
+                                ImGui::CalcTextSize(value.c_str()).x) * font_scale +
+                                   line * 3.5f);
+   }
+-  if (page == Page::Controls)
++  if (page == kControls)
+   {
+     for (const char* text : ControlsLines())
+       widest = std::max(widest, ImGui::CalcTextSize(text).x * font_scale + line * 2.2f);
+   }
+   const bool touch = g_touch.load();
+-  const char* footer = touch ? (online ? "Tap to choose   Back: close   (the game plays on)" :
++  const char* footer = !touch && page >= kSettings ?
++                           (online ? "Left/Right change   B back   (the game plays on)" :
++                                     "Left/Right change   B back   Guide/F10 close") :
++                       touch ? (page != kMain ? "Tap to choose   Back: go back" :
++                                online ? "Tap to choose   Back: close   (the game plays on)" :
+                                          "Tap to choose   Back: close") :
+                        online ? "A choose   B back   Guide/F10 close   (the game plays on)"
+                               : "A choose   B back   Guide/F10 close";
+   widest = std::max(widest, ImGui::CalcTextSize(footer).x * font_scale + line * 2.2f);
+   const float width = std::min(display.x * 0.92f, widest);
++  // A settings page's rows that fit, around the chosen one (two lines of help
++  // below them).
++  const float gap = touch ? line * 0.9f : ImGui::GetStyle().ItemSpacing.y;  // a fingertip a row
++  const int count = static_cast<int>(items.size());
++  int first = 0, last = count;
++  if (page >= kSettings)
++  {
++    const int fit = std::max(3, static_cast<int>((display.y * 0.94f - line * 7.0f) / (line + gap)));
++    if (count > fit)
++    {
++      first = std::clamp(selected - fit / 2, 0, count - fit);
++      last = first + fit;
++    }
++  }
+   ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
+                           ImVec2(0.5f, 0.5f));
+   ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, display.y * 0.94f));
+@@ -697,9 +736,9 @@ void Draw()
+   if (ImGui::Begin("##ingame_menu", nullptr, flags))
+   {
+     ImGui::SetWindowFontScale(font_scale);
+-    ImGui::TextColored(green, "%s", PageTitle(page));
++    ImGui::TextColored(green, "%s", PageTitle(page).c_str());
+     ImGui::Separator();
+-    if (page == Page::Netplay)
++    if (page == kNetplay)
+     {
+       std::function<void()> draw;
+       {
+@@ -710,20 +749,19 @@ void Draw()
+         draw();
+       ImGui::Separator();
+     }
+-    else if (page == Page::Controls)
++    else if (page == kControls)
+     {
+       for (const char* text : ControlsLines())
+         ImGui::TextUnformatted(text);
+       ImGui::Separator();
+     }
+     const float right = ImGui::GetContentRegionAvail().x;
+-    // A fingertip a row.
+-    const float gap = touch ? line * 0.9f : ImGui::GetStyle().ItemSpacing.y;
+     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, gap));
+     if (touch)
+       ImGui::Dummy(ImVec2(1.0f, line * 0.1f));
+     shown.page = page;
+-    for (int i = 0; i < static_cast<int>(items.size()); ++i)
++    shown.rows.resize(items.size());  // off the page: no height, never hit
++    for (int i = first; i < last; ++i)
+     {
+       const Item& item = items[i];
+       const bool on = i == selected;
+@@ -746,10 +784,23 @@ void Draw()
+         ImGui::TextColored(on ? green : ImVec4(0.7f, 0.75f, 0.85f, 1.0f), "%s", value.c_str());
+         row.middle = (ImGui::GetItemRectMin().x + ImGui::GetItemRectMax().x) * 0.5f / display.x;
+       }
+-      shown.rows.push_back(row);
++      shown.rows[i] = row;
+     }
+     ImGui::PopStyleVar();
+     ImGui::Separator();
++    if (page >= kSettings)
++    {
++      const float top = ImGui::GetCursorPosY();
++      const std::string& help = items[std::clamp(selected, 0, count - 1)].help;
++      ImGui::TextWrapped("%s", help.c_str());
++      // The same height whichever row is chosen, so the rows stay put.
++      float tallest = line * 2.0f;
++      for (const Item& item : items)
++        tallest = std::max(tallest, ImGui::CalcTextSize(item.help.c_str(), nullptr, false, right).y);
++      ImGui::SetCursorPosY(top + tallest + ImGui::GetStyle().ItemSpacing.y);
++      if (last - first < count)
++        ImGui::TextDisabled("%d of %d", std::min(selected + 1, count), count);
++    }
+     ImGui::TextDisabled("%s", footer);
+     const ImVec2 at = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+     shown.left = at.x / display.x;
+@@ -783,12 +834,16 @@ void Install(Context context)
+   ciface::Touch::LockControlState(port, ControlID::CLASSIC_HOME_BUTTON, 0.0);
+   g_installed = true;
+   PlatformInput::SetMenuHook(&OnKey);
++  PlatformInput::SetPointerHook(&OnPointer);
++  g_hint_due = true;
+   OSD::SetMenuOverlay(&Draw);
+   g_thread = std::jthread(Poll);
+ }
+ 
+ void FrameHold()
+ {
++  if (g_hint_due.load(std::memory_order_relaxed) && g_hint_due.exchange(false))
++    g_hint = true;
+   if (!g_hold.load() || !g_installed.load())
+     return;
+   auto& system = Core::System::GetInstance();
+@@ -799,9 +854,12 @@ void FrameHold()
+   while (g_hold.load() && g_installed.load() &&
+          Core::GetState(system) == Core::State::Running)
+   {
++    // The menu's changes show behind it, as they do between frames.
++    CPUThreadConfigCallback::CheckForConfigChanges();
+     if (!g_redraw_pending.exchange(true))
+     {
+       AsyncRequests::GetInstance()->PushEvent([] {
++        ::CheckForConfigChanges();
+         if (g_presenter)
+           g_presenter->Present();
+         g_redraw_pending = false;
+@@ -819,12 +877,14 @@ void Uninstall()
+   g_hold = false;
+   OSD::SetMenuOverlay(nullptr);
+   PlatformInput::SetMenuHook(nullptr);
++  PlatformInput::SetPointerHook(nullptr);
+   if (g_thread.joinable())
+   {
+     g_thread.request_stop();
+     g_thread.join();
+   }
+   std::lock_guard lock(g_mutex);
++  ApplyChanges(g_state);
+   if (g_state.holding || g_state.open)
+     HoldButtons(g_state.port, false);
+   if (g_state.online)
+diff --git a/src/runtime/ingame_menu.hpp b/src/runtime/ingame_menu.hpp
+index dd621e6..715beaa 100644
+--- a/src/runtime/ingame_menu.hpp
++++ b/src/runtime/ingame_menu.hpp
+@@ -7,10 +7,6 @@ namespace moderngekko::runtime::ingame_menu
+ {
+ struct Context
+ {
+-  int volume = 100, music_volume = 100, effects_volume = 100;
+-  bool native_audio = false;  // the port's own output (music and effects volumes)
+-  bool show_fps_in_title = true;
+-  std::function<void(bool)> set_show_fps;
+   std::function<void()> quit;
+ };
+ 
+diff --git a/src/runtime/profiler.cpp b/src/runtime/profiler.cpp
+index a2b0fc4..213c536 100644
+--- a/src/runtime/profiler.cpp
++++ b/src/runtime/profiler.cpp
+@@ -1005,8 +1005,11 @@ std::string Run(int milliseconds)
+     }
+     usleep(1000);
+   }
+-  // Let a late signal land before the old handler returns.
++  // Let a late signal land. One later still (a busy machine) must not meet the
++  // default action, which ends the program: ignored from here on.
+   usleep(2000);
++  if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler == SIG_DFL)
++    old.sa_handler = SIG_IGN;
+   sigaction(kSignal, &old, nullptr);
+   const double ms = elapsed();
+   const long hz = sysconf(_SC_CLK_TCK);
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 5a964c1..dce3cce 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -11,6 +11,7 @@
+ #include "moderngekko/menu.hpp"
+ #include "moderngekko/runtime.hpp"
+ #include "netplay_session.hpp"
++#include "settings_ui.hpp"
+ 
+ #include "Common/FileUtil.h"
+ #include "Common/StringUtil.h"
+@@ -196,6 +197,50 @@ void TakeSysDirectory(int &argc, char **argv) {
+ }
+ #endif
+ 
++// The picture settings as the runtime takes them.
++void SetGraphics(const moderngekko::frontend::ConfigResult &config,
++                 moderngekko::GraphicsSettings &g) {
++  g.internal_resolution_scale = config.dolphin_scale;
++  g.widescreen = config.aspect != "4:3";
++  g.aspect_mode = config.aspect == "stretch" ? 3 : 0;
++  g.wide_aspect = moderngekko::frontend::WideAspect(config.aspect);
++  const std::string &aa = config.antialiasing;
++  g.msaa = aa == "off" ? 1 : aa.back() - '0';
++  g.ssaa = aa.starts_with("ssaa");
++  const int af = config.anisotropy;
++  g.anisotropy = af == 16 ? 4 : af == 8 ? 3 : af == 4 ? 2 : af == 2 ? 1 : 0;
++  g.texture_filter = config.texture_filter == "sharp"    ? 1
++                     : config.texture_filter == "smooth" ? 2
++                                                                 : 0;
++  static const char *const filters[] = {"default", "bilinear", "bspline", "mitchell",
++                                        "bicubic", "sharp", "area"};
++  for (int i = 0; i < 7; ++i)
++    if (config.upscale_filter == filters[i])
++      g.output_resampling = i;
++  g.vsync = config.vsync;
++  g.fxaa = config.fxaa;
++  g.bloom = config.bloom == "high" ? 2 : config.bloom == "low" ? 1 : 0;
++  g.brightness = config.brightness;
++  g.contrast = config.contrast;
++  g.saturation = config.saturation;
++  g.gamma = config.gamma;
++  g.crt = config.crt;
++  const std::string &stereo = config.stereo;
++  g.stereo_mode = stereo == "sbs" || stereo == "vr" ? 1
++                  : stereo == "tab"                 ? 2
++                  : stereo == "anaglyph"            ? 3
++                  : stereo == "quadbuffer"          ? 4
++                  : stereo == "passive"             ? 5
++                                                    : 0;
++  g.stereo_full = stereo == "vr";
++  g.stereo_depth = config.stereo_depth;
++  g.stereo_convergence = config.stereo_convergence;
++  g.stereo_swap = config.stereo_swap;
++  g.framegen = config.framegen == "off" ? 1 : config.framegen[0] - '0';
++  g.framegen_performance = config.framegen_mode == "performance";
++  g.lossless_dll = config.lossless_dll;
++}
++
+ int RunMain(int argc, char **argv) {
+ #ifdef __ANDROID__
+   TakeSysDirectory(argc, argv);
+@@ -500,50 +545,9 @@ int RunMain(int argc, char **argv) {
+     std::cerr << "settings error: " << frontend_config.error << '\n';
+     return 2;
+   }
+-  config.graphics.internal_resolution_scale = frontend_config.dolphin_scale;
+   if (config.graphics.backend.empty())
+     config.graphics.backend = frontend_config.graphics_backend;
+-  config.graphics.widescreen = frontend_config.aspect != "4:3";
+-  config.graphics.aspect_mode = frontend_config.aspect == "stretch" ? 3 : 0;
+-  config.graphics.wide_aspect = moderngekko::frontend::WideAspect(frontend_config.aspect);
+-  {
+-    moderngekko::GraphicsSettings &g = config.graphics;
+-    const std::string &aa = frontend_config.antialiasing;
+-    g.msaa = aa == "off" ? 1 : aa.back() - '0';
+-    g.ssaa = aa.starts_with("ssaa");
+-    const int af = frontend_config.anisotropy;
+-    g.anisotropy = af == 16 ? 4 : af == 8 ? 3 : af == 4 ? 2 : af == 2 ? 1 : 0;
+-    g.texture_filter = frontend_config.texture_filter == "sharp"    ? 1
+-                       : frontend_config.texture_filter == "smooth" ? 2
+-                                                                   : 0;
+-    static const char *const filters[] = {"default", "bilinear", "bspline", "mitchell",
+-                                          "bicubic", "sharp", "area"};
+-    for (int i = 0; i < 7; ++i)
+-      if (frontend_config.upscale_filter == filters[i])
+-        g.output_resampling = i;
+-    g.vsync = frontend_config.vsync;
+-    g.fxaa = frontend_config.fxaa;
+-    g.bloom = frontend_config.bloom == "high" ? 2 : frontend_config.bloom == "low" ? 1 : 0;
+-    g.brightness = frontend_config.brightness;
+-    g.contrast = frontend_config.contrast;
+-    g.saturation = frontend_config.saturation;
+-    g.gamma = frontend_config.gamma;
+-    g.crt = frontend_config.crt;
+-    const std::string &stereo = frontend_config.stereo;
+-    g.stereo_mode = stereo == "sbs" || stereo == "vr" ? 1
+-                    : stereo == "tab"                 ? 2
+-                    : stereo == "anaglyph"            ? 3
+-                    : stereo == "quadbuffer"          ? 4
+-                    : stereo == "passive"             ? 5
+-                                                      : 0;
+-    g.stereo_full = stereo == "vr";
+-    g.stereo_depth = frontend_config.stereo_depth;
+-    g.stereo_convergence = frontend_config.stereo_convergence;
+-    g.stereo_swap = frontend_config.stereo_swap;
+-    g.framegen = frontend_config.framegen == "off" ? 1 : frontend_config.framegen[0] - '0';
+-    g.framegen_performance = frontend_config.framegen_mode == "performance";
+-    g.lossless_dll = frontend_config.lossless_dll;
+-  }
++  SetGraphics(frontend_config, config.graphics);
+   config.audio.sound_mode = frontend_config.sound == "stereo" ? 1 : 2;
+   config.audio.surround_decoder = frontend_config.sound == "surround";
+   config.audio.native_output = frontend_config.audio_output == "native";
+@@ -734,20 +738,16 @@ int RunMain(int argc, char **argv) {
+   }
+ #endif
+ 
+-  // The in-game menu's changes go to config.ini as they are made (on top of
+-  // the file as it is on disk: settings given on the command line stay for
+-  // this run only).
+-  moderngekko::menu::SetSaveSetting(
+-      [user_directory = config.user_directory](const std::string &key,
+-                                               const std::string &value) {
+-        auto saved = moderngekko::frontend::LoadConfig(user_directory, true, {{key, value}});
+-        std::string error;
+-        if (!saved)
+-          error = saved.error;
+-        else
+-          moderngekko::frontend::SaveConfig(user_directory, saved, &error);
+-        if (!error.empty())
+-          std::cerr << "menu: " << key << " not saved: " << error << '\n';
++  // The in-game menu offers the launcher's settings: changes are saved, and
++  // reach the game at once where they can.
++  moderngekko::frontend::ui::InstallGameMenu(
++      frontend_config, config.user_directory, inspected.metadata->disc_id,
++      netplay_role.has_value(), [](const moderngekko::frontend::ConfigResult &now) {
++        moderngekko::GraphicsSettings graphics;
++        SetGraphics(now, graphics);
++        moderngekko::menu::ApplyPicture(graphics);
++        moderngekko::menu::ApplyVolumes(now.volume, now.music_volume, now.effects_volume);
++        moderngekko::menu::ShowFpsInTitle(now.show_fps_in_title);
+       });
+ 
+   if (netplay_role) {
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 718180e..fb6ce13 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -1,6 +1,7 @@
+ #include "settings_ui.hpp"
+ 
+ #include "launcher_savestates.hpp"
++#include "moderngekko/menu.hpp"
+ 
+ #include <imgui.h>
+ #include <imgui_internal.h>
+@@ -18,6 +19,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
++#include <functional>
+ #include <mutex>
+ #include <string_view>
+ 
+@@ -57,7 +59,13 @@ struct Setting {
+   int low = 0, high = 0, shown_offset = 0;
+   const char *format = "%d";
+   double number_low = 0, number_high = 0;
++  // Read when the game starts: in the in-game menu it waits for the next one.
++  bool at_start = false;
+ };
++Setting AtStart(Setting setting) {
++  setting.at_start = true;
++  return setting;
++}
+ 
+ Setting Pick(const char *label, std::string ConfigResult::*member, std::vector<Choice> choices,
+              const char *help, unsigned on = kAll) {
+@@ -119,7 +127,7 @@ const std::vector<Setting> &PageSettings(Page page) {
+             {"4:3", "4:3 (the game's 4:3 mode)"},
+             {"stretch", "16:9 stretched to fill"}},
+            "Auto shows more of the playfield on screens wider than 16:9."),
+-      Toggle("Fullscreen", &C::fullscreen, "Start in fullscreen.", kDesktop),
++      Toggle("Fullscreen", &C::fullscreen, "Kept for the next start. Alt+Enter switches too.", kDesktop),
+       Toggle("VSync", &C::vsync, "Wait for the display. Off can tear."),
+       Pick("Anti-aliasing", &C::antialiasing,
+            {{"off", "Off"},
+@@ -159,7 +167,7 @@ const std::vector<Setting> &PageSettings(Page page) {
+       Toggle("CRT look", &C::crt, "A CRT's darker midtones."),
+   };
+   static const std::vector<Setting> stereo = {
+-      Pick("3D", &C::stereo,
++      AtStart(Pick("3D", &C::stereo,
+            {{"off", "Off"},
+             {"sbs", "Side by side (3D TVs)"},
+             {"vr", "Side by side, full width (VR viewers, phone headsets)"},
+@@ -167,7 +175,7 @@ const std::vector<Setting> &PageSettings(Page page) {
+             {"anaglyph", "Red/cyan glasses"},
+             {"passive", "Line interleaved (passive 3D monitors)"},
+             {"quadbuffer", "OpenGL quad-buffered", kDesktop}},
+-           "Depth by layer: starfield behind, playfield on, HUD in front."),
++           "Depth by layer: starfield behind, playfield on, HUD in front.")),
+       Slide("Depth", &C::stereo_depth, 0, 100, "%d", "How far apart the eyes are."),
+       Slide("Convergence", &C::stereo_convergence, 0, 200, "%d",
+             "How far the galaxy map comes out of the screen."),
+@@ -177,20 +185,20 @@ const std::vector<Setting> &PageSettings(Page page) {
+       Slide("Volume", &C::volume, 0, 100, "%d%%", ""),
+       Slide("Music", &C::music_volume, 0, 100, "%d%%", "With the port's own sound output."),
+       Slide("Effects", &C::effects_volume, 0, 100, "%d%%", "With the port's own sound output."),
+-      Pick("Speakers", &C::sound,
++      AtStart(Pick("Speakers", &C::sound,
+            {{"stereo", "Stereo"},
+             {"surround", "Surround (5.1)"},
+             {"prologic", "Pro Logic II (for a receiver)"}},
+-           "Surround decodes the game's Pro Logic II mix to 5.1."),
+-      Pick("Sound output", &C::audio_output,
++           "Surround decodes the game's Pro Logic II mix to 5.1.")),
++      AtStart(Pick("Sound output", &C::audio_output,
+            {{"native", "The port's own"}, {"dolphin", "Dolphin's mixer"}},
+-           "The port's own has the music and effects volumes."),
++           "The port's own has the music and effects volumes.")),
+   };
+   static const std::vector<Setting> controls = {
+-      Pick("Player 1 controls", &C::control_scheme,
++      AtStart(Pick("Player 1 controls", &C::control_scheme,
+            {{"twinstick", "Twin stick (gamepad, or WASD and arrows)"},
+             {"mouse", "Keyboard and mouse (aim with the mouse)"}},
+-           "Applies to a new controller profile.", kDesktop),
++           "Applies to a new controller profile.", kDesktop)),
+       Pick("Touch controls", &C::touch,
+            {{"auto", "Auto (hidden while a gamepad is connected)"},
+             {"always", "Always"},
+@@ -200,19 +208,19 @@ const std::vector<Setting> &PageSettings(Page page) {
+       Slide("Touch controls opacity", &C::touch_opacity, 0, 100, "%d%%", "", kAndroid),
+   };
+   static const std::vector<Setting> gameplay = {
+-      Pick("Intro screens", &C::skip_intro,
++      AtStart(Pick("Intro screens", &C::skip_intro,
+            {{"press", "Skip with any button"}, {"auto", "Skip"}, {"off", "Show them all"}},
+-           "The safety screen and logos at start."),
++           "The safety screen and logos at start.")),
+   };
+   static const std::vector<Setting> advanced = {
+-      {Setting::Kind::Backend, "Graphics backend",
+-       "Try Direct3D 11 on older Intel graphics.", kDesktop},
+-      Pick("Frame generation", &C::framegen,
++      AtStart({Setting::Kind::Backend, "Graphics backend",
++               "Try Direct3D 11 on older Intel graphics.", kDesktop}),
++      AtStart(Pick("Frame generation", &C::framegen,
+            {{"off", "Off"}, {"2x", "2x"}, {"3x", "3x"}, {"4x", "4x"}},
+-           "Lossless Scaling's, with your own Lossless.dll. Vulkan only.", kDesktop),
+-      Pick("Frame generation mode", &C::framegen_mode,
++           "Lossless Scaling's, with your own Lossless.dll. Vulkan only.", kDesktop)),
++      AtStart(Pick("Frame generation mode", &C::framegen_mode,
+            {{"quality", "Quality"}, {"performance", "Performance"}},
+-           "Performance is lighter and rougher in fast motion.", kDesktop),
++           "Performance is lighter and rougher in fast motion.", kDesktop)),
+       FilePath("Lossless.dll", &C::lossless_dll,
+                "Empty: found in Steam or a lossless_scaling folder.", kDesktop),
+       {Setting::Kind::GpuDriver, "GPU driver",
+@@ -221,8 +229,8 @@ const std::vector<Setting> &PageSettings(Page page) {
+        kAndroid},
+   };
+   static const std::vector<Setting> online = {
+-      Toggle("Online leaderboards", &C::leaderboard,
+-             "Sends your best score on each board. Never while hacks are on."),
++      AtStart(Toggle("Online leaderboards", &C::leaderboard,
++             "Sends your best score on each board. Never while hacks are on.")),
+       FilePath("Name on the boards", &C::leaderboard_name, "Empty: your netplay nickname.", kAll),
+       FilePath("Server", &C::leaderboard_url, "Empty: this build's own server, if it has one.",
+                kAll),
+@@ -1087,4 +1095,284 @@ void TouchScroll() {
+     ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+ }
+ 
++// The in-game menu's pages, from the same tables.
++namespace {
++struct GameMenu {
++  ConfigResult now, started;
++  fs::path user_directory;
++  std::function<void(const ConfigResult &)> apply;
++  std::vector<const Setting *> changed; // to save
++  bool hacks_changed = false;
++};
++GameMenu g_game;
++
++template <typename T, typename Text>
++int IndexOf(const std::vector<T> &items, const std::string &value, Text text) {
++  for (std::size_t i = 0; i < items.size(); ++i)
++    if (Lower(text(items[i])) == Lower(value))
++      return static_cast<int>(i);
++  return -1;
++}
++int Around(int index, int direction, std::size_t count) {
++  const int n = static_cast<int>(count);
++  return index < 0 ? 0 : (index + direction + n) % n;
++}
++std::string ChoiceValue(const Choice &choice) { return choice.value; }
++std::vector<Choice> ChoicesHere(const Setting &setting) {
++  std::vector<Choice> here;
++  for (const Choice &choice : setting.choices)
++    if (choice.on & kHere)
++      here.push_back(choice);
++  return here;
++}
++
++std::string MenuValue(const Setting &setting) {
++  const ConfigResult &config = g_game.now;
++  char text[64];
++  switch (setting.kind) {
++  case Setting::Kind::Choice:
++  case Setting::Kind::IntChoice: {
++    const std::string value = setting.kind == Setting::Kind::Choice
++                                  ? config.*setting.text
++                                  : std::to_string(config.*setting.integer);
++    const auto choices = ChoicesHere(setting);
++    const int index = IndexOf(choices, value, ChoiceValue);
++    return index < 0 ? value : choices[index].text;
++  }
++  case Setting::Kind::Flag:
++    // Alt+Enter changes it too.
++    return (setting.flag == &ConfigResult::fullscreen ? menu::IsFullscreen()
++                                                      : config.*setting.flag)
++               ? "On"
++               : "Off";
++  case Setting::Kind::Slider:
++    std::snprintf(text, sizeof(text), setting.format,
++                  config.*setting.integer + setting.shown_offset);
++    return text;
++  case Setting::Kind::Number:
++    std::snprintf(text, sizeof(text), "%.2f", config.*setting.number);
++    return text;
++  case Setting::Kind::Resolution:
++    return config.resolution;
++  case Setting::Kind::Backend: {
++    const auto &backends = SupportedGraphicsBackends();
++    const int index = IndexOf(backends, config.graphics_backend,
++                              [](const GraphicsBackendOption &o) { return std::string(o.value); });
++    return index < 0 ? config.graphics_backend : std::string(backends[index].text);
++  }
++  default:
++    return {};
++  }
++}
++
++void MenuChange(const Setting &setting, int direction) {
++  ConfigResult &config = g_game.now;
++  switch (setting.kind) {
++  case Setting::Kind::Choice:
++  case Setting::Kind::IntChoice: {
++    const bool number = setting.kind == Setting::Kind::IntChoice;
++    const auto choices = ChoicesHere(setting);
++    const int index = IndexOf(
++        choices, number ? std::to_string(config.*setting.integer) : config.*setting.text,
++        ChoiceValue);
++    const std::string next = choices[Around(index, direction, choices.size())].value;
++    if (number)
++      config.*setting.integer = std::stoi(next);
++    else
++      config.*setting.text = next;
++    break;
++  }
++  case Setting::Kind::Flag:
++    config.*setting.flag = setting.flag == &ConfigResult::fullscreen ? !menu::IsFullscreen()
++                                                                     : !(config.*setting.flag);
++    break;
++  case Setting::Kind::Slider: {
++    const int step = setting.high > 20 ? 5 : 1;
++    config.*setting.integer =
++        std::clamp(config.*setting.integer + direction * step, setting.low, setting.high);
++    break;
++  }
++  case Setting::Kind::Number:
++    config.*setting.number =
++        std::clamp(std::round((config.*setting.number + direction * 0.05) * 100.0) / 100.0,
++                   setting.number_low, setting.number_high);
++    break;
++  case Setting::Kind::Resolution: {
++    // Not around: from the smallest to 8K in one press.
++    const auto &resolutions = SupportedResolutions();
++    int next = 0;
++    for (std::size_t i = 0; i < resolutions.size(); ++i)
++      if (resolutions[i].dolphin_scale <= config.dolphin_scale)
++        next = static_cast<int>(i);
++    next = std::clamp(next + direction, 0, static_cast<int>(resolutions.size()) - 1);
++    config.resolution = resolutions[next].text;
++    config.dolphin_scale = resolutions[next].dolphin_scale;
++    break;
++  }
++  case Setting::Kind::Backend: {
++    const auto &backends = SupportedGraphicsBackends();
++    const int index = IndexOf(backends, config.graphics_backend,
++                              [](const GraphicsBackendOption &o) { return std::string(o.value); });
++    config.graphics_backend = backends[Around(index, direction, backends.size())].value;
++    break;
++  }
++  default:
++    return;
++  }
++  if (std::find(g_game.changed.begin(), g_game.changed.end(), &setting) == g_game.changed.end())
++    g_game.changed.push_back(&setting);
++}
++
++void CopySetting(const Setting &setting, const ConfigResult &from, ConfigResult &to) {
++  if (setting.kind == Setting::Kind::Resolution) {
++    to.resolution = from.resolution;
++    to.dolphin_scale = from.dolphin_scale;
++  } else if (setting.kind == Setting::Kind::Backend) {
++    to.graphics_backend = from.graphics_backend;
++  } else if (setting.text) {
++    to.*setting.text = from.*setting.text;
++  } else if (setting.flag) {
++    to.*setting.flag = from.*setting.flag;
++  } else if (setting.integer) {
++    to.*setting.integer = from.*setting.integer;
++  } else if (setting.number) {
++    to.*setting.number = from.*setting.number;
++  }
++}
++
++bool WaitsForStart(const Setting &setting) {
++  const ConfigResult &now = g_game.now, &started = g_game.started;
++  if (setting.text == &ConfigResult::aspect && setting.kind == Setting::Kind::Choice)
++    return (now.aspect == "4:3") != (started.aspect == "4:3");
++  if (!setting.at_start)
++    return false;
++  if (setting.kind == Setting::Kind::Backend)
++    return Lower(now.graphics_backend) != Lower(started.graphics_backend);
++  return setting.text ? now.*setting.text != started.*setting.text
++                      : now.*setting.flag != started.*setting.flag;
++}
++
++// On top of config.ini as it is on disk: settings given on the command line
++// stay for this run only.
++void SaveGameMenu() {
++  std::string error;
++  auto saved = LoadConfig(g_game.user_directory, true);
++  if (!saved) {
++    error = saved.error;
++  } else {
++    for (const Setting *setting : g_game.changed)
++      CopySetting(*setting, g_game.now, saved);
++    if (g_game.hacks_changed)
++      saved.hacks = g_game.now.hacks;
++    SaveConfig(g_game.user_directory, saved, &error);
++  }
++  if (!error.empty())
++    std::fprintf(stderr, "menu: settings not saved: %s\n", error.c_str());
++  g_game.changed.clear();
++  g_game.hacks_changed = false;
++}
++
++// A code as one row: off, or on with one of its values. Codes that need a
++// typed value are the launcher's.
++menu::SettingsPage HacksMenu(const std::string &game_id) {
++  menu::SettingsPage page{"Hacks", {}};
++  static std::vector<HackDefinition> hacks;
++  hacks = LoadHacks(HacksFile(g_game.user_directory, game_id));
++  const auto find = [](auto &selection, const HackDefinition &hack) {
++    return std::find_if(selection.begin(), selection.end(), [&](const auto &item) {
++      return Lower(item.first) == Lower(hack.name);
++    });
++  };
++  for (const HackDefinition &hack : hacks) {
++    if (!hack.unsupported.empty() || (hack.takes_value && hack.options.empty()))
++      continue;
++    // 0: off; then on, or each value.
++    const auto index_of = [&hack, find]() -> int {
++      auto selection = ParseHackSelection(g_game.now.hacks);
++      const auto item = find(selection, hack);
++      if (item == selection.end())
++        return 0;
++      for (std::size_t i = 0; i < hack.options.size(); ++i)
++        if (Lower(hack.options[i].first) == Lower(item->second))
++          return static_cast<int>(i) + 1;
++      return 1;
++    };
++    menu::Setting row;
++    row.label = hack.name;
++    row.help = "Needs a restart. No leaderboards while a hack is on.";
++    row.value = [&hack, index_of]() -> std::string {
++      const int index = index_of();
++      return index == 0 ? "Off" : hack.options.empty() ? "On" : hack.options[index - 1].second;
++    };
++    row.change = [&hack, index_of, find](int direction) {
++      const int next =
++          Around(index_of(), direction, 1 + std::max<std::size_t>(hack.options.size(), 1));
++      auto selection = ParseHackSelection(g_game.now.hacks);
++      const auto item = find(selection, hack);
++      if (item != selection.end())
++        selection.erase(item);
++      if (next > 0)
++        selection.emplace_back(hack.name,
++                               hack.options.empty() ? "" : hack.options[next - 1].first);
++      g_game.now.hacks = FormatHackSelection(selection);
++      g_game.hacks_changed = true;
++    };
++    page.settings.push_back(std::move(row));
++  }
++  return page;
++}
++} // namespace
++
++void InstallGameMenu(const ConfigResult &config, const std::filesystem::path &user_directory,
++                     const std::string &game_id, bool online,
++                     std::function<void(const ConfigResult &)> apply) {
++  g_game = {config, config, user_directory, std::move(apply), {}, false};
++  std::vector<menu::SettingsPage> pages;
++  for (const PageInfo &info : kPages) {
++    if (info.page == Page::Hacks && !online) {
++      if (auto hacks = HacksMenu(game_id); !hacks.settings.empty())
++        pages.push_back(std::move(hacks));
++      continue;
++    }
++    if (info.page == Page::Online && LeaderboardUrl(config).empty())
++      continue;
++    menu::SettingsPage page{info.page == Page::Online ? "Leaderboards" : info.title, {}};
++    for (const Setting &setting : PageSettings(info.page)) {
++      using C = ConfigResult;
++      // Typed ones, and Android's own dialogs (drivers, touch controls).
++      if (!Offered(setting) || setting.kind == Setting::Kind::Path ||
++          setting.kind == Setting::Kind::GpuDriver || (setting.on & kDesktop) == 0)
++        continue;
++      // The host's choice online.
++      if (online && (setting.text == &C::aspect || setting.text == &C::skip_intro))
++        continue;
++      menu::Setting row;
++      row.label = setting.label;
++      row.help = setting.help;
++      if (setting.at_start)
++        row.help += std::string(row.help.empty() ? "" : " ") + "Needs a restart.";
++      row.value = [&setting] { return MenuValue(setting); };
++      row.change = [&setting](int direction) { MenuChange(setting, direction); };
++      row.next_start = [&setting] { return WaitsForStart(setting); };
++      page.settings.push_back(std::move(row));
++    }
++    if (!page.settings.empty())
++      pages.push_back(std::move(page));
++  }
++  menu::SetSettingsPages(std::move(pages), [] {
++    const bool fullscreen =
++        std::any_of(g_game.changed.begin(), g_game.changed.end(), [](const Setting *setting) {
++          return setting->flag == &ConfigResult::fullscreen;
++        });
++    SaveGameMenu();
++    if (fullscreen)
++      menu::SetFullscreen(g_game.now.fullscreen);
++    // 3D stays as it started (its hooks are put in then).
++    ConfigResult live = g_game.now;
++    live.stereo = g_game.started.stereo;
++    if (g_game.apply)
++      g_game.apply(live);
++  });
++}
++
+ } // namespace moderngekko::frontend::ui
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+index de5b3fd..4fa1cd1 100644
+--- a/tools/settings_ui.hpp
++++ b/tools/settings_ui.hpp
+@@ -10,6 +10,7 @@
+ 
+ #include <array>
+ #include <filesystem>
++#include <functional>
+ 
+ #include <imgui.h>
+ #include <string>
+@@ -110,6 +111,13 @@ bool DrawBackButton(SettingsState &state, float scale);
+ // Escape). Call once a frame, after the window's items.
+ bool BackPressed(SettingsState &state);
+ 
++// The in-game menu's settings pages (moderngekko/menu.hpp), from the same
++// tables. Changes are saved to config.ini; `apply` gets the settings as they
++// now are, for the running game. online: without what the host decides.
++void InstallGameMenu(const ConfigResult &config, const std::filesystem::path &user_directory,
++                     const std::string &game_id, bool online,
++                     std::function<void(const ConfigResult &)> apply);
++
+ // Scrolls the current window by dragging a finger on it (Dear ImGui scrolls
+ // with a wheel or a scrollbar only); call inside the window, after its items.
+ void TouchScroll();

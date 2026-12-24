@@ -802,3 +802,19 @@ recompiled code as ARM (NDK clang, qemu-aarch64) and x86 on the same inputs:
 - The native routines (grid row, sin/cos, floor) run as ARM match the recompiled
   code there too: 40,000 grid cells, 300,000 calls of each of the others.
 - Not tried yet: a real phone against a real PC.
+
+All settings in the in-game menu (2026-12-24, ModernGekko/0054,
+dolphin/0033). The menu had 6 of the launcher's settings; now it is built from
+the launcher's own table (tools/settings_ui.cpp, InstallGameMenu), so a new
+setting appears in both. A setting read only at the start is wrapped in
+AtStart() there. The menu applies changes 250 ms after the last one; alone,
+FrameHold also checks Dolphin's config so they show behind the open menu. The
+first 10 seconds say how to open it. Also:
+- fullscreen=true did nothing on Windows (a TODO in Dolphin's window code).
+- `build-windows.ps1 launch` could start an old module (the first folder, not
+  active-module.txt).
+- Linux and Android: the slow-game profiler could end the program: a sampling
+  signal arriving after its handler was removed met the default action.
+Checked on Linux with software Vulkan: each kind of setting, 16:9, 21:9 and
+4:3 windows, touch rows, 3D, and online with one player changing settings.
+Not yet run on Windows (its window code is only compile-checked) or a phone.

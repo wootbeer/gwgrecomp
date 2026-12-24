@@ -286,9 +286,11 @@ switch ($Step) {
         if (-not (Test-Path "$launcherUser/default-game.txt")) {
             Set-Content "$launcherUser/default-game.txt" (Resolve-Path $GameDir).Path
         }
-        $module = Get-ChildItem "$Modules/$GameId/*/g${GameId}_recomp.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $module) { throw 'No module yet; run: tools\build-windows.ps1 recompile' }
-        $env:STATICRECOMP_MODULE = $module.FullName
+        # The one the last recompile built (older builds keep their folders).
+        $active = "$Modules/$GameId/active-module.txt"
+        $module = if (Test-Path $active) { Get-Content $active -TotalCount 1 }
+        if (-not $module -or -not (Test-Path $module)) { throw 'No module yet; run: tools\build-windows.ps1 recompile' }
+        $env:STATICRECOMP_MODULE = (Resolve-Path $module).Path
         Invoke-Checked "$MgBuild/gwgrecomp.exe" @()
     }
 }

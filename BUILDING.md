@@ -338,6 +338,15 @@ the touch controls to Controls). Both draw them from one table of settings
 in ModernGekko's `tools/settings_ui.cpp`, so a new setting goes there once.
 Back (Escape, a gamepad's B, Android's Back) leaves a page.
 
+In the game, the Guide button, F10 (Android: Back) or View > Menu and
+Settings opens the same pages under **Settings**, for a gamepad, the
+keyboard, the mouse or touch. Changes are saved and show at once; the ones
+marked "Needs a restart" (3D mode, speakers, sound output, graphics backend,
+frame generation, intro screens, hacks, and going to or from the 4:3 mode)
+wait for the next start. Typed settings (names, folders, hex values) are
+only in the launcher. Online, what the host decides (screen shape, intro,
+hacks) is left out.
+
 ## Hacks
 
 The launcher's **Hacks** page lists the Gecko codes in `user/Hacks/RGLE7D.txt` with a
