@@ -685,12 +685,13 @@ advantage), which is a larger DolRecomp project.
 
 ## Wishlist
 
-- Custom music: let players replace the game's music tracks with their own
-  files, as paxdino, the Turok: Rage Wars port and conceptoflove's JSRF port
-  do (read those for how they find, name and loop the replacement tracks; the
-  conceptoflove checkout is read-only for us). The game streams its music as
-  .kRAW files from the disc (see "Disc reads"), so a replacement would hook
-  that stream. Players supply their own music; none goes in the repo.
+- Custom music: done (2026-12-24), `src/runtime/custom_music.cpp`. The game's
+  own stream goes on; the port's mixer swaps what is heard in the music stem.
+  A `.kRAW` file is an 8-byte header, then the sound in 32 KiB blocks, one
+  every half second. At boot the game reads the head of every track from
+  offset 0; a track that really starts is read from offset 8, a few
+  milliseconds before its voice comes on. The music voices' volume
+  (`NativeOutput::g_music_level`) carries the game's fades and pauses over.
 
 ## Drone Select morph, what it really costs (2026-12-21)
 

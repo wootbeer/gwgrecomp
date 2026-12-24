@@ -40,6 +40,7 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--sound <mode>` | `sound` | `stereo` (default), `surround`, `prologic` |
 | `--audio-output <output>` | `audio_output` | `native` (default), `dolphin` |
 | `--volume <n>` | `volume` | `0` to `100`, default `100` |
+| `--own-music`, `--no-own-music` | `own_music` | your own songs from the `Music` folder in place of the game's; default on |
 | `--music-volume <n>` | `music_volume` | `0` to `100`, default `100` |
 | `--effects-volume <n>` | `effects_volume` | `0` to `100`, default `100` |
 | `--skip-intro <mode>` | `skip_intro` | `press` (default: any button skips the safety and logo screens), `auto` (skip without a press), `off` |

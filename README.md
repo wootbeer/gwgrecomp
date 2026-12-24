@@ -17,6 +17,7 @@ Status: early work. Plays on Linux (built from source); Windows builds in CI but
 - Lossless Scaling frame generation (2x to 4x, 120 to 240 fps) with your own copy of Lossless Scaling (PC, Vulkan) (done)
 - Stereoscopic 3D with depth by layer (stars behind, playfield on the screen, HUD in front): side by side for 3D TVs, full side by side for VR headsets and viewers, top and bottom, red/cyan, passive
 - Native sound output (SDL3, float) with separate music and effects volume, and 5.1 from the game's surround mix (done)
+- Your own music in place of the game's: MP3, OGG, FLAC or WAV files in the `Music` folder, for the levels, the menus or single tracks
 - Gamepad twin-stick, keyboard and mouse, Wii Remote pointer, touch controls on Android
 - In-game menu (the controller's Guide button, F10 or Android's Back; gamepad, keyboard, mouse or touch) with the launcher's settings: display, picture, 3D, sound, hacks and more, changed while the game runs where they can be; Play online to host or find a game, and online a Netplay page with the players, their ping, the input delay and the chat
 - Netplay for up to 4 players: lockstep input exchange at the game's controller update, join by address or code, UPnP, the host's save shared, join codes and a public game browser (no IP addresses on screen), a version check so everyone runs the same build, chat and a player list in the lobby and in game (T / F2), kick and mute, leave and drop handling, hardened against forged packets and bad names, chat or saves ([tools/matchmaker/](tools/matchmaker/README.md) for codes; deploy with `tools/deploy-cloudflare.ps1`)
@@ -70,5 +71,6 @@ rebuilding).
 
 ## License
 GPL-3.0. See [COPYING](COPYING). `lib/lsfg` keeps its own licenses
-(`LICENSE-lsfg-vk.md`, `LICENSE-dxvk.txt`). Nothing from Lossless Scaling
+(`LICENSE-lsfg-vk.md`, `LICENSE-dxvk.txt`). Songs are decoded with miniaudio
+and stb_vorbis (public domain / MIT). Nothing from Lossless Scaling
 is in this repository or a release.

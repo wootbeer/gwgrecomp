@@ -312,12 +312,31 @@ opens.
 | `volume=` | 0-100, everything (default 100) |
 | `music_volume=` | 0-100, the music (native output) |
 | `effects_volume=` | 0-100, everything but the music (native output) |
+| `own_music=` | `true` (default) or `false`: your own songs in place of the game's music (native output) |
 
 The launcher has the three as sliders.
 
 Compiled shaders are kept in `user/Cache/Shaders`, so the stutter while new
 effects first show up only happens once. Delete that folder if a graphics
 driver update makes things look wrong.
+
+### Your own music
+
+The game makes a `Music` folder in its user folder (see "Where settings and
+saves go") with a `README.txt`. Put `.mp3`, `.ogg`, `.flac` or `.wav` files in:
+
+- `Music/Levels`: play in the levels, in a random order.
+- `Music/Menus`: play in the menus.
+- `Music` itself: a song (or a folder of songs) named after one of the game's
+  tracks plays for that one only: `Title`, `Galaxy`, `Mission Select`,
+  `Theme`, `In Game 1`, `In Game 2`, `Evolved`, `Co-op`, `Rock Remix`,
+  `Loop 1` to `Loop 8`. A number may follow (`Title 2.mp3`). A song with any
+  other name counts as one for the levels.
+
+They play at the volume the game gives its music, from the next time a track
+starts; tracks without a song keep the game's. Turn it off or on under
+Settings, Sound: **Your own music**. It changes nothing for other players
+online.
 
 ## Intro screens
 

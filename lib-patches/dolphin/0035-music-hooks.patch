@@ -1,0 +1,90 @@
+diff --git a/Source/Core/AudioCommon/NativeOutput.h b/Source/Core/AudioCommon/NativeOutput.h
+index b2f8339..2e22409 100644
+--- a/Source/Core/AudioCommon/NativeOutput.h
++++ b/Source/Core/AudioCommon/NativeOutput.h
+@@ -15,4 +15,9 @@ namespace AudioCommon::NativeOutput
+ using FrameCallback = void (*)(const float* effects, const float* music, int frames, int rate);
+ 
+ inline FrameCallback g_frame_callback = nullptr;
++
++// How loud the music voices were in the frame being handed over: the louder
++// side's volume, 1.0 as recorded, after the master volume. Below 0: no music
++// voice was running. Set before the callback, on its thread.
++inline float g_music_level = -1.0f;
+ }  // namespace AudioCommon::NativeOutput
+diff --git a/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.cpp b/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.cpp
+index 866072d..d95904e 100644
+--- a/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.cpp
++++ b/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.cpp
+@@ -471,6 +471,13 @@ void AXWiiUCode::ProcessPBList(u32 pb_addr)
+     {
+       buffers.main_left = m_samples_music_left;
+       buffers.main_right = m_samples_music_right;
++      if (pb.running)
++      {
++        const float side = std::max(pb.mixer.main_left.volume, pb.mixer.main_right.volume);
++        m_music_level = std::max(m_music_level, side / 32768.0f *
++                                                    std::max<s16>(pb.vol_env.cur_volume, 0) /
++                                                    32768.0f);
++      }
+     }
+ 
+     if (m_old_axwii &&
+@@ -628,6 +635,9 @@ void AXWiiUCode::OutputSamples(u32 lr_addr, u32 surround_addr, u16 volume, bool
+       music[2 * i] = m_samples_music_left[i] * gain;
+       music[2 * i + 1] = m_samples_music_right[i] * gain;
+     }
++    AudioCommon::NativeOutput::g_music_level =
++        m_music_level < 0 ? -1.0f : m_music_level * volume / 32768.0f;
++    m_music_level = -1.0f;
+     callback(effects.data(), music.data(), static_cast<int>(volume_ramp.size()), 32000);
+ 
+     // The game's own output is the sum, as without the split.
+diff --git a/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.h b/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.h
+index 92f4ebc..ebdd7bc 100644
+--- a/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.h
++++ b/Source/Core/Core/HW/DSPHLE/UCodes/AXWii.h
+@@ -28,6 +28,7 @@ protected:
+   // Wiimote buffers
+   // The music voices' own stem, for AudioCommon::NativeOutput.
+   int m_samples_music_left[32 * 3]{};
++  float m_music_level = -1.0f;  // for AudioCommon::NativeOutput
+   int m_samples_music_right[32 * 3]{};
+ 
+   int m_samples_wm0[6 * 3]{};
+diff --git a/Source/Core/DiscIO/DirectoryBlob.cpp b/Source/Core/DiscIO/DirectoryBlob.cpp
+index bb9fda5..e86a59a 100644
+--- a/Source/Core/DiscIO/DirectoryBlob.cpp
++++ b/Source/Core/DiscIO/DirectoryBlob.cpp
+@@ -572,6 +572,8 @@ BlobType DirectoryBlobReader::GetBlobType() const
+ 
+ bool DirectoryBlobReader::ReadFromFile(const std::string& path, u64 offset, u8* buffer, u64 size)
+ {
++  if (const auto hook = g_directory_read_hook.load(std::memory_order_relaxed))
++    hook(path, offset);
+   std::lock_guard lock(m_open_files->mutex);
+   auto& files = m_open_files->files;
+   auto it = std::find_if(files.begin(), files.end(),
+diff --git a/Source/Core/DiscIO/DirectoryBlob.h b/Source/Core/DiscIO/DirectoryBlob.h
+index 0dc5c4b..247ce15 100644
+--- a/Source/Core/DiscIO/DirectoryBlob.h
++++ b/Source/Core/DiscIO/DirectoryBlob.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <cstddef>
+ #include <functional>
+ #include <map>
+@@ -28,6 +29,10 @@ struct FSTEntry;
+ 
+ namespace DiscIO
+ {
++// The host app's: called for every read from a file of an extracted disc (its
++// path on the PC, the offset in it), on the reading thread.
++inline std::atomic<void (*)(const std::string& path, u64 offset)> g_directory_read_hook{nullptr};
++
+ enum class PartitionType : u32;
+ 
+ class DirectoryBlobReader;
