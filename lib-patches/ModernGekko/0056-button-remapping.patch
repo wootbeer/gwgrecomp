@@ -1,0 +1,895 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 51cea57..00f4668 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -360,7 +360,8 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     target_link_libraries(moderngekko PRIVATE core uicommon imgui)
+     # Online leaderboards (leaderboard.cpp): Dolphin's curl, or the system's.
+     target_sources(moderngekko PRIVATE src/runtime/leaderboard.cpp src/runtime/lockstep.cpp
+-        src/runtime/ingame_menu.cpp src/runtime/profiler.cpp)
++        src/runtime/ingame_menu.cpp src/runtime/button_map.cpp
++        src/runtime/profiler.cpp)
+     if(WIN32)
+         target_link_libraries(moderngekko PRIVATE dbghelp winmm)
+     endif()
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+index 84be10b..c1e3ba6 100644
+--- a/include/moderngekko/menu.hpp
++++ b/include/moderngekko/menu.hpp
+@@ -26,6 +26,8 @@ struct Setting
+   std::function<std::string()> value;
+   std::function<void(int)> change;
+   std::function<bool()> next_start;  // empty: never
++  // Instead of `change`: what A does (a button, or a value set another way).
++  std::function<void()> choose = {};
+ };
+ struct SettingsPage
+ {
+@@ -37,6 +39,10 @@ struct SettingsPage
+ // functions below.
+ void SetSettingsPages(std::vector<SettingsPage> pages, std::function<void()> apply);
+ 
++// The game's actions and the player's buttons for them, one page of settings
++// (src/runtime/button_map.cpp). `mouse`: the keyboard and mouse scheme.
++SettingsPage ButtonsPage(bool mouse);
++
+ // Netplay: its page in the menu. `draw` fills the page above its buttons
+ // (Dear ImGui, on the video thread: the players, their connections, the
+ // chat); `open_chat` opens the chat line. Both empty: no Netplay page.
+diff --git a/src/runtime/button_map.cpp b/src/runtime/button_map.cpp
+new file mode 100644
+index 0000000..580c808
+--- /dev/null
++++ b/src/runtime/button_map.cpp
+@@ -0,0 +1,608 @@
++// The Buttons page: each of the game's actions with its gamepad button and
++// its key, changed by pressing another. See button_map.hpp.
++#include "button_map.hpp"
++
++#include "moderngekko/menu.hpp"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <functional>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "Common/FileUtil.h"
++#include "Common/IniFile.h"
++#include "Core/HW/Wiimote.h"
++#include "Core/HW/WiimoteEmu/Extension/Classic.h"
++#include "Core/HW/WiimoteEmu/Extension/Nunchuk.h"
++#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
++#include "InputCommon/ControllerEmu/Control/Control.h"
++#include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
++#include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
++#include "InputCommon/ControllerEmu/ControllerEmu.h"
++#include "InputCommon/ControllerInterface/ControllerInterface.h"
++#include "InputCommon/ControllerInterface/CoreDevice.h"
++#include "InputCommon/ControllerInterface/MappingCommon.h"
++#include "InputCommon/InputConfig.h"
++
++namespace moderngekko::runtime::button_map
++{
++namespace
++{
++using ciface::Core::DeviceQualifier;
++using WiimoteEmu::ClassicGroup;
++using WiimoteEmu::NunchukGroup;
++using WiimoteEmu::WiimoteGroup;
++
++enum class On { Remote, Classic, Nunchuk };
++struct Place
++{
++  On on;
++  int group;
++  const char* control;
++};
++struct Action
++{
++  const char* id;  // in Buttons.ini
++  const char* label;
++  std::vector<Place> places;
++};
++
++Place R(WiimoteGroup group, const char* control)
++{
++  return {On::Remote, static_cast<int>(group), control};
++}
++Place C(ClassicGroup group, const char* control)
++{
++  return {On::Classic, static_cast<int>(group), control};
++}
++Place N(NunchukGroup group, const char* control)
++{
++  return {On::Nunchuk, static_cast<int>(group), control};
++}
++
++// The two ways to play: twin stick (a Classic Controller) and the mouse (a
++// Wii Remote and Nunchuk).
++const std::vector<Action>& Actions(bool mouse)
++{
++  static const std::vector<Action> twin = {
++      {"bomb", "Bomb", {C(ClassicGroup::Triggers, "L"), C(ClassicGroup::Triggers, "L-Analog")}},
++      {"move_up", "Move up", {C(ClassicGroup::LeftStick, "Up")}},
++      {"move_down", "Move down", {C(ClassicGroup::LeftStick, "Down")}},
++      {"move_left", "Move left", {C(ClassicGroup::LeftStick, "Left")}},
++      {"move_right", "Move right", {C(ClassicGroup::LeftStick, "Right")}},
++      {"aim_up", "Fire up", {C(ClassicGroup::RightStick, "Up")}},
++      {"aim_down", "Fire down", {C(ClassicGroup::RightStick, "Down")}},
++      {"aim_left", "Fire left", {C(ClassicGroup::RightStick, "Left")}},
++      {"aim_right", "Fire right", {C(ClassicGroup::RightStick, "Right")}},
++      {"pause", "Pause (+)",
++       {C(ClassicGroup::Buttons, "+"), R(WiimoteGroup::Buttons, "+")}},
++      {"a", "Choose (A)", {C(ClassicGroup::Buttons, "A"), R(WiimoteGroup::Buttons, "A")}},
++      {"b", "Back (B)", {C(ClassicGroup::Buttons, "B"), R(WiimoteGroup::Buttons, "B")}},
++      {"x", "X", {C(ClassicGroup::Buttons, "X")}},
++      {"y", "Y", {C(ClassicGroup::Buttons, "Y")}},
++      {"r", "R", {C(ClassicGroup::Triggers, "R"), C(ClassicGroup::Triggers, "R-Analog")}},
++      {"zl", "ZL", {C(ClassicGroup::Buttons, "ZL")}},
++      {"zr", "ZR", {C(ClassicGroup::Buttons, "ZR")}},
++      {"minus", "Minus (-)",
++       {C(ClassicGroup::Buttons, "-"), R(WiimoteGroup::Buttons, "-")}},
++      {"dpad_up", "D-pad up", {C(ClassicGroup::DPad, "Up")}},
++      {"dpad_down", "D-pad down", {C(ClassicGroup::DPad, "Down")}},
++      {"dpad_left", "D-pad left", {C(ClassicGroup::DPad, "Left")}},
++      {"dpad_right", "D-pad right", {C(ClassicGroup::DPad, "Right")}},
++  };
++  static const std::vector<Action> pointer = {
++      {"fire", "Fire (B)", {R(WiimoteGroup::Buttons, "B")}},
++      {"bomb", "Bomb (Z)", {N(NunchukGroup::Buttons, "Z")}},
++      {"move_up", "Move up", {N(NunchukGroup::Stick, "Up")}},
++      {"move_down", "Move down", {N(NunchukGroup::Stick, "Down")}},
++      {"move_left", "Move left", {N(NunchukGroup::Stick, "Left")}},
++      {"move_right", "Move right", {N(NunchukGroup::Stick, "Right")}},
++      {"pause", "Pause (+)", {R(WiimoteGroup::Buttons, "+")}},
++      {"a", "Choose (A)", {R(WiimoteGroup::Buttons, "A")}},
++      {"minus", "Minus (-)", {R(WiimoteGroup::Buttons, "-")}},
++      {"c", "C", {N(NunchukGroup::Buttons, "C")}},
++      {"dpad_up", "D-pad up", {R(WiimoteGroup::DPad, "Up")}},
++      {"dpad_down", "D-pad down", {R(WiimoteGroup::DPad, "Down")}},
++      {"dpad_left", "D-pad left", {R(WiimoteGroup::DPad, "Left")}},
++      {"dpad_right", "D-pad right", {R(WiimoteGroup::DPad, "Right")}},
++  };
++  return mouse ? pointer : twin;
++}
++
++const char* SectionName(bool mouse)
++{
++  return mouse ? "Mouse" : "TwinStick";
++}
++
++// One action's inputs, by their names on the device.
++using Inputs = std::vector<std::string>;
++struct Pair
++{
++  Inputs pad, key;
++  bool operator==(const Pair&) const = default;
++  Inputs& Of(bool is_key) { return is_key ? key : pad; }
++};
++// What the player changed; nothing: as the profile has it.
++struct Own
++{
++  std::optional<Inputs> pad, key;
++  std::optional<Inputs>& Of(bool is_key) { return is_key ? key : pad; }
++};
++
++struct Player
++{
++  bool mouse = false;
++  std::string pad_device;  // "SDL/0/..." ("" for none)
++  std::string key_device;
++  std::map<std::string, Pair> profile;
++};
++
++std::mutex g_mutex;
++std::string g_file;
++std::array<std::map<std::string, Own>, 2> g_own;  // twin stick, mouse
++std::array<Player, 4> g_players;
++int g_port = 0;  // the player whose page it is
++bool g_online = false;
++
++std::atomic<bool> g_listening{false};
++std::string g_action;  // what is being set
++std::unique_ptr<ciface::Core::InputDetector> g_detector;
++
++bool IsKeyboard(std::string_view device)
++{
++  return device.find("Keyboard") != std::string_view::npos ||
++         device.starts_with("XInput2/") || device.starts_with("DInput/0/Keyboard");
++}
++
++std::string Trimmed(std::string text)
++{
++  const std::size_t first = text.find_first_not_of(" \t");
++  if (first == std::string::npos)
++    return {};
++  return text.substr(first, text.find_last_not_of(" \t") - first + 1);
++}
++
++// "`Trigger L` | `XInput2/0/Virtual core pointer:space`": its inputs. False:
++// something written by hand that isn't a plain list, left alone.
++bool Split(const std::string& expression, std::vector<std::string>* terms)
++{
++  std::string term;
++  bool quoted = false;
++  const auto end = [&] {
++    if (std::string t = Trimmed(term); !t.empty())
++      terms->push_back(std::move(t));
++    term.clear();
++  };
++  for (const char c : expression)
++  {
++    if (c == '`')
++      quoted = !quoted;
++    else if (!quoted && c == '|')
++      end();
++    else if (!quoted && std::string_view("&!()@+*/%<>=,$?^").find(c) != std::string_view::npos)
++      return false;
++    else
++      term += c;
++  }
++  end();
++  return !quoted;
++}
++
++std::string Join(const Player& player, const std::string& default_device, const Pair& pair)
++{
++  std::string text;
++  const auto add = [&](const Inputs& inputs, const std::string& device) {
++    for (const std::string& input : inputs)
++    {
++      if (!text.empty())
++        text += " | ";
++      // No such device: as the profile has it, which reads nothing.
++      text += device.empty() || device == default_device ? "`" + input + "`" : "`" + device + ":" + input + "`";
++    }
++  };
++  add(pair.pad, player.pad_device);
++  add(pair.key, player.key_device);
++  return text;
++}
++
++ControllerEmu::Control* Find(int port, const Place& place)
++{
++  ControllerEmu::ControlGroup* group = nullptr;
++  switch (place.on)
++  {
++  case On::Remote:
++    group = Wiimote::GetWiimoteGroup(port, static_cast<WiimoteGroup>(place.group));
++    break;
++  case On::Classic:
++    group = Wiimote::GetClassicGroup(port, static_cast<ClassicGroup>(place.group));
++    break;
++  case On::Nunchuk:
++    group = Wiimote::GetNunchukGroup(port, static_cast<NunchukGroup>(place.group));
++    break;
++  }
++  if (group)
++  {
++    for (const auto& control : group->controls)
++      if (control->name == place.control)
++        return control.get();
++  }
++  return nullptr;
++}
++
++Pair Now(int port, const Action& action)
++{
++  const Player& player = g_players[port];
++  Pair pair;
++  if (const auto found = player.profile.find(action.id); found != player.profile.end())
++    pair = found->second;
++  const auto& own = g_own[player.mouse];
++  if (const auto found = own.find(action.id); found != own.end())
++  {
++    if (found->second.pad)
++      pair.pad = *found->second.pad;
++    // The keyboard is the page's player's alone.
++    if (found->second.key && port == g_port)
++      pair.key = *found->second.key;
++  }
++  return pair;
++}
++
++// The player's choices into Dolphin's controls.
++void Put(int port)
++{
++  InputConfig* const config = Wiimote::GetConfig();
++  auto* const controller = config->GetController(port);
++  if (!controller)
++    return;
++  const Player& player = g_players[port];
++  const std::string device = controller->GetDefaultDevice().ToString();
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++  for (const Action& action : Actions(player.mouse))
++  {
++    if (!player.profile.contains(action.id))
++      continue;
++    const std::string text = Join(player, device, Now(port, action));
++    for (const Place& place : action.places)
++    {
++      ControllerEmu::Control* const control = Find(port, place);
++      if (!control || control->control_ref->GetExpression() == text)
++        continue;
++      control->control_ref->SetExpression(text);
++      controller->UpdateSingleControlReference(g_controller_interface,
++                                               control->control_ref.get());
++    }
++  }
++}
++
++void PutAll()
++{
++  for (int port = 0; port < 4; ++port)
++    if (!g_online || port == g_port)
++      Put(port);
++}
++
++// A gamepad's inputs, by what they are called with it in hand.
++const std::map<std::string, const char*, std::less<>>& PadNames()
++{
++  static const std::map<std::string, const char*, std::less<>> names = {
++      {"Button S", "Bottom button"}, {"Button E", "Right button"},
++      {"Button W", "Left button"},   {"Button N", "Top button"},
++      {"Shoulder L", "Left bumper"}, {"Shoulder R", "Right bumper"},
++      {"Trigger L", "Left trigger"}, {"Trigger R", "Right trigger"},
++      {"Thumb L", "Left stick click"}, {"Thumb R", "Right stick click"},
++      {"Pad N", "D-pad up"},         {"Pad S", "D-pad down"},
++      {"Pad W", "D-pad left"},       {"Pad E", "D-pad right"},
++      {"Left Y+", "Left stick up"},  {"Left Y-", "Left stick down"},
++      {"Left X-", "Left stick left"}, {"Left X+", "Left stick right"},
++      {"Right Y+", "Right stick up"}, {"Right Y-", "Right stick down"},
++      {"Right X-", "Right stick left"}, {"Right X+", "Right stick right"},
++      {"Back", "Back / Select"},     {"Start", "Start"},
++      {"Guide", "Guide"},
++  };
++  return names;
++}
++
++constexpr std::string_view kNone = "none";
++
++void Load()
++{
++  g_own = {};
++  Common::IniFile ini;
++  if (g_file.empty() || !ini.Load(g_file))
++    return;
++  for (const bool mouse : {false, true})
++  {
++    const Common::IniFile::Section* section = ini.GetSection(SectionName(mouse));
++    if (!section)
++      continue;
++    for (const Action& action : Actions(mouse))
++    {
++      for (const bool key : {false, true})
++      {
++        std::string text;
++        if (!section->Get(std::string(action.id) + (key ? "_key" : "_pad"), &text) ||
++            text.empty() || text.size() > 200)
++          continue;
++        std::vector<std::string> inputs;
++        if (text != kNone && !Split(text, &inputs))
++          continue;
++        g_own[mouse][action.id].Of(key) = std::move(inputs);
++      }
++    }
++  }
++}
++
++void Save()
++{
++  if (g_file.empty())
++    return;
++  Common::IniFile ini;
++  for (const bool mouse : {false, true})
++  {
++    for (auto& [id, own] : g_own[mouse])
++    {
++      for (const bool key : {false, true})
++      {
++        const auto& inputs = own.Of(key);
++        if (!inputs)
++          continue;
++        std::string text;
++        for (const std::string& input : *inputs)
++          text += (text.empty() ? "`" : " | `") + input + "`";
++        ini.GetOrCreateSection(SectionName(mouse))
++            ->Set(id + (key ? "_key" : "_pad"), text.empty() ? std::string(kNone) : text);
++      }
++    }
++  }
++  File::CreateFullPath(g_file);
++  ini.Save(g_file);
++}
++
++// Sets an action's button or key. An action that had it gets this one's old
++// one, so nothing the menu needs is ever left without any.
++void Set(const std::string& id, bool key, const std::string& input)
++{
++  Player& player = g_players[g_port];
++  const auto& actions = Actions(player.mouse);
++  const auto action =
++      std::ranges::find_if(actions, [&](const Action& a) { return id == a.id; });
++  if (action == actions.end())
++    return;
++  const Inputs before = Now(g_port, *action).Of(key);
++  if (before == Inputs{input})
++    return;
++  auto& own = g_own[player.mouse];
++  for (const Action& other : actions)
++  {
++    if (id == other.id)
++      continue;
++    Inputs theirs = Now(g_port, other).Of(key);
++    const auto at = std::ranges::find(theirs, input);
++    if (at == theirs.end())
++      continue;
++    theirs.erase(at);
++    if (theirs.empty())
++      theirs = before;
++    std::erase(theirs, input);
++    own[other.id].Of(key) = theirs;
++  }
++  own[id].Of(key) = Inputs{input};
++  Save();
++  PutAll();
++}
++
++// What the inputs are called on the controller and keyboard in hand.
++std::string Spoken(const std::string& input, bool key)
++{
++  static const std::map<std::string, const char*, std::less<>> keys = {
++#ifdef _WIN32
++      {"Click 0", "Left click"},  {"Click 1", "Right click"}, {"Click 2", "Middle click"},
++      {"RETURN", "Enter"},        {"BACK", "Backspace"},      {"ESCAPE", "Esc"},
++      {"SPACE", "Space"},         {"LSHIFT", "Left Shift"},   {"RSHIFT", "Right Shift"},
++      {"LCONTROL", "Left Ctrl"},  {"RCONTROL", "Right Ctrl"}, {"LMENU", "Left Alt"},
++      {"UP", "Up arrow"},         {"DOWN", "Down arrow"},     {"LEFT", "Left arrow"},
++      {"RIGHT", "Right arrow"},   {"TAB", "Tab"},
++#else
++      {"Click 1", "Left click"},  {"Click 3", "Right click"}, {"Click 2", "Middle click"},
++      {"Return", "Enter"},        {"BackSpace", "Backspace"}, {"Escape", "Esc"},
++      {"space", "Space"},         {"Shift_L", "Left Shift"},  {"Shift_R", "Right Shift"},
++      {"Control_L", "Left Ctrl"}, {"Control_R", "Right Ctrl"}, {"Alt_L", "Left Alt"},
++      {"Up", "Up arrow"},         {"Down", "Down arrow"},     {"Left", "Left arrow"},
++      {"Right", "Right arrow"},
++#endif
++  };
++  const auto& names = key ? keys : PadNames();
++  if (const auto found = names.find(input); found != names.end())
++    return found->second;
++  return input;
++}
++
++std::string Value(std::size_t index)
++{
++  std::lock_guard lock(g_mutex);
++  const Player& player = g_players[g_port];
++  const auto& actions = Actions(player.mouse);
++  if (index >= actions.size())
++    return "";
++  const Action& action = actions[index];
++  if (g_listening && g_action == action.id)
++    return "press a button or key...";
++  const Pair pair = Now(g_port, action);
++  std::string text;
++  const auto add = [&](const Inputs& inputs, bool key) {
++    std::string part;
++    for (const std::string& input : inputs)
++      part += (part.empty() ? "" : " or ") + Spoken(input, key);
++    if (!part.empty())
++      text += (text.empty() ? "" : "  /  ") + part;
++  };
++  if (!player.pad_device.empty())
++    add(pair.pad, false);
++  if (!player.key_device.empty())
++    add(pair.key, true);
++  return text.empty() ? "-" : text;
++}
++
++void Listen(std::size_t index)
++{
++  std::lock_guard lock(g_mutex);
++  const auto& actions = Actions(g_players[g_port].mouse);
++  if (index >= actions.size())
++    return;
++  g_action = actions[index].id;
++  g_detector.reset();
++  g_listening = true;
++}
++
++void Reset()
++{
++  std::lock_guard lock(g_mutex);
++  g_own[g_players[g_port].mouse].clear();
++  Save();
++  PutAll();
++}
++}  // namespace
++
++void SetUserDirectory(const std::filesystem::path& user_directory)
++{
++  std::lock_guard lock(g_mutex);
++  g_file = user_directory.empty() ? std::string() :
++                                    PathToString(user_directory / "Config" / "Buttons.ini");
++  Load();
++}
++
++void Apply(bool online, int port)
++{
++  std::lock_guard lock(g_mutex);
++  g_online = online;
++  g_port = std::clamp(port, 0, 3);
++  g_listening = false;
++  g_detector.reset();
++  for (int i = 0; i < 4; ++i)
++  {
++    Player& player = g_players[i];
++    player = {};
++    auto* const controller = Wiimote::GetConfig()->GetController(i);
++    if (!controller || (online && i != g_port))
++      continue;
++    // What the profile plugs in (nothing is, yet).
++    const auto* const attachments = static_cast<ControllerEmu::Attachments*>(
++        Wiimote::GetWiimoteGroup(i, WiimoteGroup::Attachments));
++    player.mouse = attachments && attachments->GetSelectedAttachment() ==
++                                      static_cast<u32>(WiimoteEmu::ExtensionNumber::NUNCHUK);
++    const std::string device = controller->GetDefaultDevice().ToString();
++    (IsKeyboard(device) ? player.key_device : player.pad_device) = device;
++    const auto lock_state = ControllerEmu::EmulatedController::GetStateLock();
++    for (const Action& action : Actions(player.mouse))
++    {
++      const ControllerEmu::Control* const control = Find(i, action.places.front());
++      std::vector<std::string> terms;
++      if (!control || !Split(control->control_ref->GetExpression(), &terms))
++        continue;  // written by hand: as it is, and not on the page's say
++      Pair pair;
++      for (const std::string& term : terms)
++      {
++        const std::size_t colon = term.rfind(':');
++        const std::string on = colon == std::string::npos ? device : term.substr(0, colon);
++        std::string input = colon == std::string::npos ? term : term.substr(colon + 1);
++        const bool key = IsKeyboard(on) && !PadNames().contains(input);
++        std::string& known = key ? player.key_device : player.pad_device;
++        if (known.empty() && key == IsKeyboard(on))
++          known = on;
++#ifndef _WIN32
++        // Profiles written before had small letters, which X11's keys aren't.
++        if (key && input.size() == 1 && input[0] >= 'a' && input[0] <= 'z')
++          input[0] = static_cast<char>(input[0] - 'a' + 'A');
++#endif
++        pair.Of(key).push_back(input);
++      }
++      player.profile[action.id] = std::move(pair);
++    }
++  }
++  PutAll();
++}
++
++bool Listening()
++{
++  return g_listening.load(std::memory_order_relaxed);
++}
++
++void Cancel()
++{
++  std::lock_guard lock(g_mutex);
++  g_listening = false;
++  g_detector.reset();
++}
++
++void Update(bool menu_held)
++{
++  using namespace std::chrono_literals;
++  std::lock_guard lock(g_mutex);
++  if (!g_listening)
++    return;
++  const Player& player = g_players[g_port];
++  const auto lock_state = ControllerEmu::EmulatedController::GetStateLock();
++  if (!g_detector)
++  {
++    if (menu_held)
++      return;
++    std::vector<std::string> devices;
++    for (const std::string& device : {player.pad_device, player.key_device})
++      if (!device.empty())
++        devices.push_back(device);
++    g_detector = std::make_unique<ciface::Core::InputDetector>();
++    g_detector->Start(g_controller_interface, devices);
++  }
++  g_detector->Update(6s, 0ms, 8s);
++  if (!g_detector->IsComplete() && g_detector->GetResults().empty())
++    return;
++  // A trigger can come as two inputs at once: a moment for both, then the
++  // one that is a control by itself.
++  if (!g_detector->IsComplete() &&
++      Clock::now() - g_detector->GetResults().front().press_time < 80ms)
++    return;
++  auto results = g_detector->TakeResults();
++  g_detector.reset();
++  g_listening = false;
++  ciface::MappingCommon::RemoveSpuriousTriggerCombinations(&results);
++  if (results.empty())
++    return;
++  DeviceQualifier device;
++  device.FromDevice(results.front().device.get());
++  Set(g_action, IsKeyboard(device.ToString()), results.front().input->GetName());
++}
++}  // namespace moderngekko::runtime::button_map
++
++namespace moderngekko::menu
++{
++SettingsPage ButtonsPage(bool mouse)
++{
++  namespace map = moderngekko::runtime::button_map;
++  SettingsPage page{"Buttons", {}};
++  const auto& actions = map::Actions(mouse);
++  for (std::size_t i = 0; i < actions.size(); ++i)
++  {
++    Setting row;
++    row.label = actions[i].label;
++    row.help = "Choose it, then press the new button or key. One already in use trades places.";
++    row.value = [i] { return map::Value(i); };
++    row.choose = [i] { map::Listen(i); };
++    page.settings.push_back(std::move(row));
++  }
++  Setting reset;
++  reset.label = "All back to the defaults";
++  reset.value = [] { return std::string(); };
++  reset.choose = [] { map::Reset(); };
++  page.settings.push_back(std::move(reset));
++  return page;
++}
++}  // namespace moderngekko::menu
+diff --git a/src/runtime/button_map.hpp b/src/runtime/button_map.hpp
+new file mode 100644
+index 0000000..90559b5
+--- /dev/null
++++ b/src/runtime/button_map.hpp
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <filesystem>
++
++// The player's own buttons and keys (the in-game menu's Buttons page, whose
++// rows are moderngekko::menu::ButtonsPage()). Kept in
++// <user>/Config/Buttons.ini, apart from Dolphin's controller profile, and put
++// over it each time it loads: they stay when the gamepad or the profile
++// changes.
++namespace moderngekko::runtime::button_map
++{
++// Before the controllers load.
++void SetUserDirectory(const std::filesystem::path& user_directory);
++// After Dolphin's profile has loaded (each time): remembers what it says and
++// puts the player's own over it. `online`: only Wii Remote `port` is a player
++// of this PC.
++void Apply(bool online, int port);
++// Waiting for the player to press something.
++bool Listening();
++// Sixty times a second while Listening(), once the devices are read.
++// `menu_held`: a button that works the menu is still down (the one that began
++// it doesn't count).
++void Update(bool menu_held);
++void Cancel();
++}  // namespace moderngekko::runtime::button_map
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index eefe3dd..af5f4b2 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -7,6 +7,7 @@
+ #include "android_perf.hpp"
+ #endif
+ #include "leaderboard.hpp"
++#include "button_map.hpp"
+ #include "ingame_menu.hpp"
+ #include "moderngekko/menu.hpp"
+ #include "lockstep.hpp"
+@@ -1430,6 +1431,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   }
+ 
+   const WindowSystemInfo wsi = impl->platform->GetWindowSystemInfo();
++  runtime::button_map::SetUserDirectory(impl->config.user_directory);
+   UICommon::InitControllers(wsi);
+   if (moderngekko::lockstep::Active() && moderngekko::lockstep::LocalPort() != 0)
+   {
+@@ -1444,6 +1446,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+       wiimotes->GetController(0)->SaveConfig(&section);
+       wiimotes->GetController(port)->LoadConfig(&section);
+       wiimotes->GetController(port)->UpdateReferences(g_controller_interface);
++      runtime::button_map::Apply(true, port);
+     };
+     move();
+     Wiimote::SetAfterLoadConfig(move);
+@@ -1452,7 +1455,10 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   }
+   else
+   {
+-    Wiimote::SetAfterLoadConfig(nullptr);
++    const bool online = moderngekko::lockstep::Active();
++    const auto own = [online] { runtime::button_map::Apply(online, 0); };
++    own();
++    Wiimote::SetAfterLoadConfig(own);
+   }
+   impl->controllers_initialized = true;
+   EnsureAutomationDirectories(impl->config.automation.directory);
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index 8f8f31f..8cae2f2 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -9,6 +9,8 @@
+ // button: it would open the Wii's HOME Menu on one PC only.
+ #include "ingame_menu.hpp"
+ 
++#include "button_map.hpp"
++
+ #include "moderngekko/lockstep.hpp"
+ #include "moderngekko/menu.hpp"
+ 
+@@ -211,6 +213,7 @@ void Close(State& s)
+   if (!s.open)
+     return;
+   ApplyChanges(s);
++  button_map::Cancel();
+   s.open = false;
+   s.closed_at = clock::now();
+   if (s.paused_by_us)
+@@ -257,6 +260,12 @@ std::vector<Item> Items(const State& s)
+         item.help = setting.help;
+         if (setting.next_start && setting.next_start())
+           item.help = "Restart the game to see this change.";
++        if (setting.choose)
++        {
++          item.choose = [choose = setting.choose](State&) { choose(); };
++          items.push_back(std::move(item));
++          continue;
++        }
+         item.change = [change = setting.change](State& st, int direction) {
+           change(direction);
+           st.changed = true;
+@@ -380,12 +389,13 @@ Buttons Read(int port)
+   auto* buttons = Wiimote::GetClassicGroup(port, ClassicGroup::Buttons);
+   auto* dpad = Wiimote::GetClassicGroup(port, ClassicGroup::DPad);
+   auto* stick = Wiimote::GetClassicGroup(port, ClassicGroup::LeftStick);
++  auto* aim = Wiimote::GetClassicGroup(port, ClassicGroup::RightStick);  // the arrow keys
+   auto* remote = Wiimote::GetWiimoteGroup(port, WiimoteGroup::Buttons);
+   auto* remote_dpad = Wiimote::GetWiimoteGroup(port, WiimoteGroup::DPad);
+-  b.up = Held(dpad, "Up") || Held(stick, "Up") || Held(remote_dpad, "Up");
+-  b.down = Held(dpad, "Down") || Held(stick, "Down") || Held(remote_dpad, "Down");
+-  b.left = Held(dpad, "Left") || Held(stick, "Left") || Held(remote_dpad, "Left");
+-  b.right = Held(dpad, "Right") || Held(stick, "Right") || Held(remote_dpad, "Right");
++  b.up = Held(dpad, "Up") || Held(stick, "Up") || Held(aim, "Up") || Held(remote_dpad, "Up");
++  b.down = Held(dpad, "Down") || Held(stick, "Down") || Held(aim, "Down") || Held(remote_dpad, "Down");
++  b.left = Held(dpad, "Left") || Held(stick, "Left") || Held(aim, "Left") || Held(remote_dpad, "Left");
++  b.right = Held(dpad, "Right") || Held(stick, "Right") || Held(aim, "Right") || Held(remote_dpad, "Right");
+   b.a = Held(buttons, "A") || Held(remote, "A");
+   b.b = Held(buttons, "B") || Held(remote, "B");
+   b.home = Held(buttons, "Home") || Held(remote, "Home");
+@@ -487,6 +497,15 @@ void Poll(std::stop_token stop)
+       port = g_state.port;
+     }
+     const Buttons now_held = Read(port);
++    if (button_map::Listening())
++    {
++      // The Buttons page takes the next press, whatever it does in the menu.
++      button_map::Update(now_held.a || now_held.left || now_held.right);
++      last = Read(port);  // as mapped now: the press just taken isn't one here
++      std::lock_guard lock(g_mutex);
++      g_state.tapped = g_state.pointed = false;
++      continue;
++    }
+     if (first)
+     {
+       // A button held at the start doesn't count as a press.
+@@ -575,7 +594,9 @@ bool OnKey(PlatformInput::Key key, const char*)
+   if (key != PlatformInput::Key::Menu)
+     return false;
+   std::lock_guard lock(g_mutex);
+-  if (!g_state.open)
++  if (button_map::Listening())
++    button_map::Cancel();
++  else if (!g_state.open)
+     Open(g_state);
+   else
+     Close(g_state);
+@@ -617,7 +638,7 @@ std::span<const char* const> ControlsLines()
+       "Change a setting: left and right",
+       "Fullscreen: Alt+Enter",
+       "Netplay chat: T    Players: F2",
+-      "Your game buttons are set in the launcher: Controls.",
++      "Your game buttons and keys: Settings, Buttons.",
+   };
+   if (g_touch.load())
+     return touch;
+@@ -702,7 +723,9 @@ void Draw()
+       widest = std::max(widest, ImGui::CalcTextSize(text).x * font_scale + line * 2.2f);
+   }
+   const bool touch = g_touch.load();
+-  const char* footer = !touch && page >= kSettings ?
++  const bool changes = selected >= 0 && selected < static_cast<int>(items.size()) &&
++                       items[selected].change != nullptr;
++  const char* footer = !touch && page >= kSettings && changes ?
+                            (online ? "Left/Right change   B back   (the game plays on)" :
+                                      "Left/Right change   B back   Guide/F10 close") :
+                        touch ? (page != kMain ? "Tap to choose   Back: go back" :
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index daedb86..357a86e 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -76,17 +76,17 @@ void WriteClassicController(std::ostream &output, std::string_view device,
+          << "Rumble/Motor = Motor\n"
+          << "Classic/Buttons/A = " << both("`Button S`", MG_KEY("RETURN", "Return", "Return")) << '\n'
+          << "Classic/Buttons/B = " << both("`Button E`", MG_KEY("BACK", "BackSpace", "Backspace")) << '\n'
+-         << "Classic/Buttons/X = " << both("`Button W`", MG_KEY("X", "x", "X")) << '\n'
+-         << "Classic/Buttons/Y = " << both("`Button N`", MG_KEY("Y", "y", "Y")) << '\n'
+-         << "Classic/Buttons/ZL = " << both("`Shoulder L`", MG_KEY("Q", "q", "Q")) << '\n'
+-         << "Classic/Buttons/ZR = " << both("`Shoulder R`", MG_KEY("E", "e", "E")) << '\n'
++         << "Classic/Buttons/X = " << both("`Button W`", MG_KEY("X", "X", "X")) << '\n'
++         << "Classic/Buttons/Y = " << both("`Button N`", MG_KEY("Y", "Y", "Y")) << '\n'
++         << "Classic/Buttons/ZL = " << both("`Shoulder L`", MG_KEY("Q", "Q", "Q")) << '\n'
++         << "Classic/Buttons/ZR = " << both("`Shoulder R`", MG_KEY("E", "E", "E")) << '\n'
+          << "Classic/Buttons/- = " << both("Back", MG_KEY("TAB", "Tab", "Tab")) << '\n'
+          << "Classic/Buttons/+ = " << both("Start", MG_KEY("ESCAPE", "Escape", "Escape")) << '\n'
+          << "Classic/Buttons/Home = Guide\n"
+-         << "Classic/Left Stick/Up = " << both("`Left Y+`", MG_KEY("W", "w", "W")) << '\n'
+-         << "Classic/Left Stick/Down = " << both("`Left Y-`", MG_KEY("S", "s", "S")) << '\n'
+-         << "Classic/Left Stick/Left = " << both("`Left X-`", MG_KEY("A", "a", "A")) << '\n'
+-         << "Classic/Left Stick/Right = " << both("`Left X+`", MG_KEY("D", "d", "D")) << '\n'
++         << "Classic/Left Stick/Up = " << both("`Left Y+`", MG_KEY("W", "W", "W")) << '\n'
++         << "Classic/Left Stick/Down = " << both("`Left Y-`", MG_KEY("S", "S", "S")) << '\n'
++         << "Classic/Left Stick/Left = " << both("`Left X-`", MG_KEY("A", "A", "A")) << '\n'
++         << "Classic/Left Stick/Right = " << both("`Left X+`", MG_KEY("D", "D", "D")) << '\n'
+          << "Classic/Left Stick/Calibration = 100.00\n"
+          << "Classic/Right Stick/Up = " << both("`Right Y+`", MG_KEY("UP", "Up", "Up Arrow")) << '\n'
+          << "Classic/Right Stick/Down = " << both("`Right Y-`", MG_KEY("DOWN", "Down", "Down Arrow")) << '\n'
+@@ -97,10 +97,10 @@ void WriteClassicController(std::ostream &output, std::string_view device,
+          << "Classic/Triggers/R = " << both("`Trigger R`", MG_KEY("LSHIFT", "Shift_L", "Left Shift")) << '\n'
+          << "Classic/Triggers/L-Analog = " << both("`Trigger L`", MG_KEY("SPACE", "space", "Space")) << '\n'
+          << "Classic/Triggers/R-Analog = " << both("`Trigger R`", MG_KEY("LSHIFT", "Shift_L", "Left Shift")) << '\n'
+-         << "Classic/D-Pad/Up = " << both("`Pad N`", MG_KEY("I", "i", "I")) << '\n'
+-         << "Classic/D-Pad/Down = " << both("`Pad S`", MG_KEY("K", "k", "K")) << '\n'
+-         << "Classic/D-Pad/Left = " << both("`Pad W`", MG_KEY("J", "j", "J")) << '\n'
+-         << "Classic/D-Pad/Right = " << both("`Pad E`", MG_KEY("L", "l", "L")) << '\n';
++         << "Classic/D-Pad/Up = " << both("`Pad N`", MG_KEY("I", "I", "I")) << '\n'
++         << "Classic/D-Pad/Down = " << both("`Pad S`", MG_KEY("K", "K", "K")) << '\n'
++         << "Classic/D-Pad/Left = " << both("`Pad W`", MG_KEY("J", "J", "J")) << '\n'
++         << "Classic/D-Pad/Right = " << both("`Pad E`", MG_KEY("L", "L", "L")) << '\n';
+ }
+ 
+ // Player 1 on keyboard and mouse: a Wii Remote with a Nunchuk, the game's
+@@ -135,10 +135,10 @@ void WriteMouseController(std::ostream &output, std::string_view pad) {
+             "IR/Right = `Cursor X+`\n"
+          << "Nunchuk/Buttons/Z = " << with_pad("`" MG_KEY("Click 1", "Click 3", "Right Click") "` | `" MG_KEY("SPACE", "space", "Space") "`", "Trigger L") << '\n'
+          << "Nunchuk/Buttons/C = " << with_pad("`" MG_KEY("LSHIFT", "Shift_L", "Left Shift") "`", "Shoulder L") << '\n'
+-         << "Nunchuk/Stick/Up = " << with_pad("`" MG_KEY("W", "w", "W") "`", "Left Y+") << '\n'
+-         << "Nunchuk/Stick/Down = " << with_pad("`" MG_KEY("S", "s", "S") "`", "Left Y-") << '\n'
+-         << "Nunchuk/Stick/Left = " << with_pad("`" MG_KEY("A", "a", "A") "`", "Left X-") << '\n'
+-         << "Nunchuk/Stick/Right = " << with_pad("`" MG_KEY("D", "d", "D") "`", "Left X+") << '\n'
++         << "Nunchuk/Stick/Up = " << with_pad("`" MG_KEY("W", "W", "W") "`", "Left Y+") << '\n'
++         << "Nunchuk/Stick/Down = " << with_pad("`" MG_KEY("S", "S", "S") "`", "Left Y-") << '\n'
++         << "Nunchuk/Stick/Left = " << with_pad("`" MG_KEY("A", "A", "A") "`", "Left X-") << '\n'
++         << "Nunchuk/Stick/Right = " << with_pad("`" MG_KEY("D", "D", "D") "`", "Left X+") << '\n'
+          << "Nunchuk/Stick/Calibration = 100.00\n"
+          << "Rumble/Motor = " << with_pad("", "Motor") << '\n';
+ }
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 4586a0e..6c0a24a 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -1430,6 +1430,8 @@ void InstallGameMenu(const ConfigResult &config, const std::filesystem::path &us
+     }
+     if (!page.settings.empty())
+       pages.push_back(std::move(page));
++    if (info.page == Page::Controls)
++      pages.push_back(menu::ButtonsPage(config.control_scheme == "mouse"));
+   }
+   menu::SetSettingsPages(std::move(pages), [] {
+     const bool fullscreen =

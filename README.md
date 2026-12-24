@@ -25,6 +25,7 @@ Status: early work. Plays on Linux (built from source); Windows builds in CI but
 - True widescreen and ultrawide (more of the playfield, nothing stretched), and 4:3 (done)
 - Skip the safety and logo screens with a button press, or automatically (done)
 - Portable by default: settings and saves next to the program (done)
+- Button and key remapping in the in-game menu (done)
 - Hacks page with Gecko codes to toggle (infinite lives, infinite bombs, weapon modifier, or your own) (done)
 - A launcher in the game's neon-on-black look, with big text for a TV across the room that grows with the window, laid out for 4:3, 16:9, ultrawide and phones; an About page with the version, an update check and links (done)
 - Every setting on the command line too, see [COMMAND_LINE.md](COMMAND_LINE.md) (done)

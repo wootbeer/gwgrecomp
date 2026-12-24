@@ -125,6 +125,12 @@ connected at that run. Delete the file to get the defaults again.
 | + / - | Start / Back | Esc / Tab |
 | D-pad | D-pad | I J K L |
 
+To change any of them, open the in-game menu (Guide or F10): Settings,
+Buttons. Choose an action and press the new button or key; one already in use
+trades places. They are kept in `user/Config/Buttons.ini`, apart from the
+profile above, so they stay when the gamepad or the profile changes. The
+gamepad ones apply to every local player.
+
 On Android, touch controls stand in for a gamepad: see
 [android/README.md](android/README.md#controls).
 
