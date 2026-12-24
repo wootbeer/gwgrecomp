@@ -102,10 +102,13 @@ To do (Android unless noted):
   after 60 pictures turns the driver off at the next start if it never
   showed one. Not yet tried on a device.
 - **Fast cores / performance hints** for the CPU and GPU threads (warecomp:
-  36-55 fps to 51-59 on a Moto G 5G 2024).
+  36-55 fps to 51-59 on a Moto G 5G 2024): done
+  (`src/runtime/android_perf.cpp`). Not yet measured on a phone.
 - **Lighter defaults on phones** (warecomp): 1x or 2x resolution, no MSAA;
   check the glow still looks right at 1x.
-- **Log the GPU and driver**, and put them in crash reports (all three).
+- **Log the GPU and driver**, and put them in crash reports: done for every
+  platform (2026-12-24, `dolphin/0036`, `ModernGekko/0064`). Direct3D gives
+  the GPU's name only.
 - **Steady 30 fps option** for weak GPUs (ortarecomp): the game runs at full
   speed and every other frame is shown. Only worth it if 60 drops a lot on
   real devices.

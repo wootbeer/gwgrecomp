@@ -1,0 +1,119 @@
+diff --git a/Source/Core/VideoBackends/OGL/OGLConfig.cpp b/Source/Core/VideoBackends/OGL/OGLConfig.cpp
+index ce1b7a5..6094cad 100644
+--- a/Source/Core/VideoBackends/OGL/OGLConfig.cpp
++++ b/Source/Core/VideoBackends/OGL/OGLConfig.cpp
+@@ -18,6 +18,7 @@
+ #include "VideoBackends/OGL/OGLTexture.h"
+ 
+ #include "VideoCommon/DriverDetails.h"
++#include "VideoCommon/DriverInfo.h"
+ #include "VideoCommon/FramebufferManager.h"
+ #include "VideoCommon/OnScreenDisplay.h"
+ #include "VideoCommon/VideoConfig.h"
+@@ -280,6 +281,8 @@ bool PopulateConfig(GLContext* m_main_gl_context)
+ 
+   // Copy the GPU name to g_Config, so Analytics can see it.
+   g_backend_info.AdapterName = g_ogl_config.gl_renderer;
++  std::snprintf(DriverInfo::g_description, sizeof(DriverInfo::g_description), "OpenGL %s",
++                g_ogl_config.gl_version);
+ 
+   g_backend_info.bSupportsDualSourceBlend = (GLExtensions::Supports("GL_ARB_blend_func_extended") ||
+                                              GLExtensions::Supports("GL_EXT_blend_func_extended"));
+diff --git a/Source/Core/VideoBackends/Vulkan/VKMain.cpp b/Source/Core/VideoBackends/Vulkan/VKMain.cpp
+index 662f682..7a328c3 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKMain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKMain.cpp
+@@ -6,6 +6,8 @@
+ #endif
+ #include "VideoBackends/Vulkan/VideoBackend.h"
+ 
++#include <cstdio>
++
+ #include "Common/Logging/LogManager.h"
+ #include "Common/MsgHandler.h"
+ 
+@@ -19,6 +21,7 @@
+ #include "VideoBackends/Vulkan/VKVertexManager.h"
+ #include "VideoBackends/Vulkan/VulkanContext.h"
+ 
++#include "VideoCommon/DriverInfo.h"
+ #include "VideoCommon/TextureCacheBase.h"
+ #include "VideoCommon/VideoConfig.h"
+ 
+@@ -185,6 +188,13 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
+                                              g_vulkan_context->GetDeviceInfo());
+   VulkanContext::PopulateBackendInfoMultisampleModes(
+       &g_backend_info, g_vulkan_context->GetPhysicalDevice(), g_vulkan_context->GetDeviceInfo());
++  {
++    const auto& device = g_vulkan_context->GetDeviceInfo();
++    std::snprintf(DriverInfo::g_description, sizeof(DriverInfo::g_description),
++                  "%.60s %.120s (driver 0x%08X, Vulkan %u.%u)", device.driverName,
++                  device.driverInfo, device.driverVersion, VK_API_VERSION_MAJOR(device.apiVersion),
++                  VK_API_VERSION_MINOR(device.apiVersion));
++  }
+   g_backend_info.bSupportsExclusiveFullscreen =
+       enable_surface && g_vulkan_context->SupportsExclusiveFullscreen(wsi, surface);
+ 
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+index a2f52f4..7b9bfb9 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+@@ -61,6 +61,8 @@ VulkanContext::PhysicalDeviceInfo::PhysicalDeviceInfo(VkPhysicalDevice device)
+     if (apiVersion >= VK_API_VERSION_1_2)
+     {
+       driverID = properties_vk12.driverID;
++      memcpy(driverName, properties_vk12.driverName, sizeof(driverName));
++      memcpy(driverInfo, properties_vk12.driverInfo, sizeof(driverInfo));
+     }
+ 
+     subgroupSize = properties_subgroup.subgroupSize;
+@@ -80,6 +82,7 @@ VulkanContext::PhysicalDeviceInfo::PhysicalDeviceInfo(VkPhysicalDevice device)
+   memcpy(deviceName, properties.deviceName, sizeof(deviceName));
+   memcpy(pipelineCacheUUID, properties.pipelineCacheUUID, sizeof(pipelineCacheUUID));
+   vendorID = properties.vendorID;
++  driverVersion = properties.driverVersion;
+   deviceID = properties.deviceID;
+   minUniformBufferOffsetAlignment =
+       std::max<VkDeviceSize>(properties.limits.minUniformBufferOffsetAlignment, 1);
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanContext.h b/Source/Core/VideoBackends/Vulkan/VulkanContext.h
+index f59c742..b9d73eb 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanContext.h
++++ b/Source/Core/VideoBackends/Vulkan/VulkanContext.h
+@@ -40,6 +40,8 @@ public:
+     float maxSamplerAnisotropy;
+     u32 subgroupSize = 1;
+     VkDriverId driverID = static_cast<VkDriverId>(0);
++    char driverName[VK_MAX_DRIVER_NAME_SIZE] = "";
++    char driverInfo[VK_MAX_DRIVER_INFO_SIZE] = "";
+     bool dualSrcBlend;
+     bool geometryShader;
+     bool samplerAnisotropy;
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index 42b0d65..7266aed 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -57,6 +57,7 @@ add_library(videocommon
+   CPUCullImpl.h
+   DriverDetails.cpp
+   DriverDetails.h
++  DriverInfo.h
+   EFBInterface.cpp
+   EFBInterface.h
+   Fifo.cpp
+diff --git a/Source/Core/VideoCommon/DriverInfo.h b/Source/Core/VideoCommon/DriverInfo.h
+new file mode 100644
+index 0000000..7063c2b
+--- /dev/null
++++ b/Source/Core/VideoCommon/DriverInfo.h
+@@ -0,0 +1,11 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++// The graphics driver's name and version, for the log and crash reports.
++// Written by the video backend as it starts; empty if it doesn't say.
++namespace DriverInfo
++{
++inline char g_description[256] = "";
++}

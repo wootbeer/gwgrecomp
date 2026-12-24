@@ -1,0 +1,129 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 503a8c6..191c883 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -63,11 +63,11 @@ if(MODERNGEKKO_APP_VERSION)
+     add_compile_definitions(MODERNGEKKO_APP_VERSION="${MODERNGEKKO_APP_VERSION}")
+ endif()
+ # The source commit the programs were built from, printed first in the game's
+-# log (which build a log came from). Only that one file sees it, so a new
++# log (which build a log came from). Only those two files see it, so a new
+ # commit doesn't rebuild everything.
+ set(MODERNGEKKO_BUILD_COMMIT "" CACHE STRING "Source commit of this build")
+ if(MODERNGEKKO_BUILD_COMMIT)
+-    set_property(SOURCE tools/moderngekko_run.cpp APPEND PROPERTY COMPILE_DEFINITIONS
++    set_property(SOURCE tools/moderngekko_run.cpp tools/crash_report.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                  MODERNGEKKO_BUILD_COMMIT="${MODERNGEKKO_BUILD_COMMIT}")
+ endif()
+ set(MODERNGEKKO_RELEASES_REPO "" CACHE STRING "GitHub owner/repo of the port's releases")
+@@ -818,6 +818,7 @@ if(WIN32)
+     foreach(_moderngekko_windows_target
+             moderngekko
+             moderngekko-module-info
++            moderngekko-self-test
+             moderngekko-run
+             moderngekko-launcher
+             moderngekko-port)
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index b862e8e..5cd38e5 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -172,6 +172,10 @@ struct RuntimeError
+   std::string message;
+ };
+ 
++// The graphics backend, GPU and driver in use, for crash reports; empty until
++// about a second into the game. Readable from a crash handler.
++const char* GraphicsDescription();
++
+ enum class RuntimeExitReason
+ {
+   Stopped,
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index cf2c44c..7522471 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -56,6 +56,7 @@
+ #include "Common/DynamicLibrary.h"
+ #include "Core/Config/SYSCONFSettings.h"
+ #include "UICommon/UICommon.h"
++#include "VideoCommon/DriverInfo.h"
+ #include "VideoCommon/FrameDumper.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+ #include "VideoCommon/Present.h"
+@@ -1676,6 +1677,8 @@ std::mutex s_alert_mutex;
+ std::string s_first_alert;
+ std::atomic<bool> s_game_started{false};
+ 
++char s_graphics_description[512] = "";
++
+ bool OnAlert([[maybe_unused]] const char *caption, const char *text,
+              [[maybe_unused]] bool yes_no, [[maybe_unused]] Common::MsgType style) {
+   std::cerr << text << std::endl;
+@@ -1697,6 +1700,8 @@ bool OnAlert([[maybe_unused]] const char *caption, const char *text,
+ }
+ } // namespace
+ 
++const char *GraphicsDescription() { return s_graphics_description; }
++
+ RuntimeRunResult Runtime::Run() {
+   if (m_impl->running.exchange(true))
+     return {RuntimeExitReason::BootFailed,
+@@ -1867,10 +1872,13 @@ RuntimeRunResult Runtime::Run() {
+         if (adapter.empty() && g_ActiveConfig.iAdapter >= 0 &&
+             g_ActiveConfig.iAdapter < static_cast<int>(g_backend_info.Adapters.size()))
+           adapter = g_backend_info.Adapters[g_ActiveConfig.iAdapter];
++        const std::string gpu = fmt::format(
++            "{} on {}{}{}", g_video_backend->GetDisplayName(),
++            adapter.empty() ? "the default GPU" : adapter,
++            DriverInfo::g_description[0] != '\0' ? ", " : "", DriverInfo::g_description);
++        std::snprintf(s_graphics_description, sizeof(s_graphics_description), "%s", gpu.c_str());
+         std::cout << fmt::format(
+-                         "graphics: {} on {}, internal resolution {}, {}",
+-                         g_video_backend->GetDisplayName(),
+-                         adapter.empty() ? "the default GPU" : adapter,
++                         "graphics: {}, internal resolution {}, {}", gpu,
+                          Config::Get(Config::GFX_EFB_SCALE) == 0 ?
+                              std::string("matching the window") :
+                              fmt::format("{}x", Config::Get(Config::GFX_EFB_SCALE)),
+diff --git a/tools/crash_report.cpp b/tools/crash_report.cpp
+index 0457009..b4cba81 100644
+--- a/tools/crash_report.cpp
++++ b/tools/crash_report.cpp
+@@ -3,6 +3,7 @@
+ #include "crash_report.hpp"
+ 
+ #include "moderngekko/cpu_state.h"
++#include "moderngekko/runtime.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -342,8 +343,14 @@ void Report(FILE* out, const Fault& fault)
+   char when[64] = "";
+   strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S UTC", gmtime(&now));
+   fprintf(out, "Geometry Wars: Galaxies Recompiled crashed.\n");
++#if defined(MODERNGEKKO_BUILD_COMMIT)
++  fprintf(out, "Version: %s, commit %s\n", MODERNGEKKO_APP_VERSION, MODERNGEKKO_BUILD_COMMIT);
++#else
+   fprintf(out, "Version: %s\n", MODERNGEKKO_APP_VERSION);
++#endif
+   fprintf(out, "Time: %s\n", when);
++  if (GraphicsDescription()[0] != '\0')
++    fprintf(out, "Graphics: %s\n", GraphicsDescription());
+   fprintf(out, "Exception: %s (code 0x%08X)\n", fault.what, fault.code);
+   if (fault.detail != nullptr && fault.detail[0] != '\0')
+     fprintf(out, "Details: %s\n", fault.detail);
+diff --git a/tools/run_again.cpp b/tools/run_again.cpp
+index 5278755..a6d2685 100644
+--- a/tools/run_again.cpp
++++ b/tools/run_again.cpp
+@@ -14,7 +14,9 @@
+ #include <iostream>
+ 
+ #ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
++#endif
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
