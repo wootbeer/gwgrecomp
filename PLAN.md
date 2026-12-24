@@ -88,8 +88,10 @@ Done:
   menu; check on an Intel PC.
 
 To do (Android unless noted):
-- **Unsupported GPU message** instead of a black screen (snprecomp, Mali-G52):
-  say which Vulkan feature is missing and fall back to OpenGL ES.
+- **Unsupported GPU message** (snprecomp, Mali-G52): done for every platform
+  (2026-12-24, `ModernGekko/0063`): a start that fails says why in a window
+  and exits with 3, and a custom GPU driver that failed is dropped at the
+  next start. Still open: falling back to OpenGL ES.
 - **Turnip** custom driver for older Adreno (ortarecomp): done (2026-12-15).
   Advanced > GPU driver, Adreno only (libadrenotools needs `/dev/kgsl-3d0`).
   The Java side (GpuDriverInstaller, from ortarecomp) unpacks a picked zip
