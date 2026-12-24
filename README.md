@@ -8,7 +8,7 @@ a runtime built on [Dolphin](https://dolphin-emu.org/).
 Unofficial, and not affiliated with the rights holders. **No game data is
 included.** You need your own dump of the game to build or play this.
 
-Status: early work. Plays on Linux (built from source); Windows builds in CI but is untested with the game. See [PLAN.md](PLAN.md).
+Status: early work. Plays on Windows and Linux (built from source); the Android app builds but has seen little testing. See [PLAN.md](PLAN.md).
 
 ## Planned features
 - Windows, Linux and Steam Deck (one-script setup, adds itself to Steam); Android in progress (builds, first device test to come)

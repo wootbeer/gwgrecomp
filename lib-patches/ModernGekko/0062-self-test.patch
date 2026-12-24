@@ -1,0 +1,416 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5d96e6a..503a8c6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -520,6 +520,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     target_sources(moderngekko-run PRIVATE
+         tools/moderngekko_run.cpp
+         tools/crash_report.cpp
++        tools/run_again.cpp
+         tools/disc_extract.cpp
+         tools/netplay_compatibility.cpp
+         tools/netplay_session.cpp
+@@ -656,6 +657,22 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+                     "$<TARGET_FILE_DIR:moderngekko-run>/Sys/GameSettings/${_moderngekko_settings_name}")
+     endif()
+ 
++    # Checks what it can without the game (CI builds and runs it).
++    add_executable(moderngekko-self-test EXCLUDE_FROM_ALL
++        tests/port_self_test.cpp tools/run_again.cpp tools/crash_report.cpp)
++    target_include_directories(moderngekko-self-test PRIVATE
++        "${CMAKE_CURRENT_SOURCE_DIR}/tools"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src"
++        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Core"
++        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/GXRuntime/include")
++    get_target_property(_runner_definitions moderngekko-run COMPILE_DEFINITIONS)
++    target_compile_definitions(moderngekko-self-test PRIVATE ${_runner_definitions})
++    target_link_libraries(moderngekko-self-test PRIVATE
++        ModernGekko::Runtime core uicommon imgui ${_moderngekko_sdl_target})
++    if(WIN32)
++        target_link_libraries(moderngekko-self-test PRIVATE dbghelp)
++    endif()
++
+     add_executable(moderngekko-launcher
+         tools/moderngekko_launcher.cpp
+         tools/frontend_config.cpp
+diff --git a/tests/port_self_test.cpp b/tests/port_self_test.cpp
+new file mode 100644
+index 0000000..8f03c52
+--- /dev/null
++++ b/tests/port_self_test.cpp
+@@ -0,0 +1,160 @@
++// What can be checked of the port on a machine without the game (CI): starting
++// itself again with its log kept, and the player's own music.
++//   moderngekko-self-test <empty folder>
++#include "crash_report.hpp"
++#include "moderngekko/menu.hpp"
++#include "run_again.hpp"
++#include "runtime/custom_music.hpp"
++
++#include "DiscIO/DirectoryBlob.h"
++
++#include <SDL3/SDL_main.h>
++
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace fs = std::filesystem;
++using namespace moderngekko;
++
++namespace {
++int g_failed = 0;
++
++void Check(bool ok, const char *what) {
++  std::fprintf(stderr, "self-test: %s: %s\n", ok ? "ok" : "FAILED", what);
++  if (!ok)
++    ++g_failed;
++}
++
++const std::vector<std::string> &Awkward() {
++  static const std::vector<std::string> arguments = {
++      "", "two words", "a \"quote\"", "back\\slash \\", "Beyonc\xc3\xa9", "--netplay-host"};
++  return arguments;
++}
++
++void Put(std::ofstream &out, unsigned value, int bytes) {
++  for (int i = 0; i < bytes; ++i)
++    out.put(static_cast<char>(value >> (8 * i)));
++}
++
++// Five seconds of a 440 Hz tone, stereo, 16-bit, 44.1 kHz.
++void WriteTone(const fs::path &path) {
++  constexpr unsigned rate = 44100, frames = rate * 5;
++  std::ofstream out(path, std::ios::binary);
++  out << "RIFF";
++  Put(out, 36 + frames * 4, 4);
++  out << "WAVEfmt ";
++  Put(out, 16, 4);
++  Put(out, 1, 2);
++  Put(out, 2, 2);
++  Put(out, rate, 4);
++  Put(out, rate * 4, 4);
++  Put(out, 4, 2);
++  Put(out, 16, 2);
++  out << "data";
++  Put(out, frames * 4, 4);
++  for (unsigned i = 0; i < frames; ++i) {
++    const int v = static_cast<int>(16000 * std::sin(i * 2 * 3.14159265358979 * 440 / rate));
++    Put(out, static_cast<unsigned>(v), 2);
++    Put(out, static_cast<unsigned>(v), 2);
++  }
++}
++
++// Half a second of what the mixer hears, a frame of the game's at a time.
++struct Heard {
++  double level = 0;
++  int crossings = 0;
++};
++Heard Listen() {
++  Heard heard;
++  float last = 0;
++  int count = 0;
++  for (int frame = 0; frame < 167; ++frame) {
++    std::vector<float> music(96 * 2, 0.0f); // the game's own: silence
++    custom_music::Fill(music.data(), 96, 32000, 0.5f);
++    for (int i = 0; i < 96; ++i) {
++      const float v = music[static_cast<std::size_t>(i) * 2];
++      heard.level += v * v;
++      heard.crossings += last < 0 && v >= 0;
++      last = v;
++      ++count;
++    }
++  }
++  heard.level = std::sqrt(heard.level / count);
++  return heard;
++}
++
++void TestMusic(const fs::path &folder) {
++  fs::create_directories(folder / "Music" / "Menus");
++  WriteTone(folder / "Music" / "Menus" / fs::path(u8"Beyonc\u00e9 \u2013 D\u00e9j\u00e0.wav"));
++  custom_music::Start(folder, false);
++  menu::UseOwnMusic(true); // as the menu turns it on
++  Check(fs::exists(folder / "Music" / "README.txt"), "the Music folder has its README");
++  const auto read = [](const char *file, u64 offset) {
++    if (const auto hook = DiscIO::g_directory_read_hook.load())
++      hook(file, offset);
++  };
++  const auto wait = [] { std::this_thread::sleep_for(std::chrono::seconds(1)); };
++  // Reading a track's head at boot plays nothing.
++  read("files/GWG Title Screen - Main Menus_Left.kRAW", 0);
++  wait();
++  Check(Listen().level == 0, "no song before a track starts");
++  read("files/GWG Title Screen - Main Menus_Left.kRAW", 8);
++  wait();
++  const Heard song = Listen();
++  std::fprintf(stderr, "self-test: level %.3f, %d waves in half a second\n", song.level,
++               song.crossings);
++  // 16000/32768 at half volume, as a sine's RMS; 220 waves in half a second.
++  Check(std::fabs(song.level - 0.1726) < 0.005 && std::abs(song.crossings - 220) <= 3,
++        "a song with accents in its name plays, at the game's volume");
++  // A level's track, with no song for it.
++  read("files/Loop4 (Classic)_Left.kRAW", 8);
++  wait();
++  Check(Listen().level == 0, "a track without a song keeps the game's music");
++  custom_music::Stop();
++}
++
++std::string ReadFile(const fs::path &path) {
++  std::ifstream in(path, std::ios::binary);
++  return {std::istreambuf_iterator<char>(in), {}};
++}
++} // namespace
++
++int main(int argc, char **argv) {
++  frontend::crash_report::Install();
++  const std::vector<std::string> arguments = frontend::CommandLine(argc, argv);
++  if (arguments.size() < 2) {
++    std::fprintf(stderr, "usage: moderngekko-self-test <empty folder>\n");
++    return 2;
++  }
++  const fs::path folder(std::u8string(arguments[1].begin(), arguments[1].end()));
++  frontend::crash_report::SetUserDirectory(folder);
++
++  if (arguments.size() == 2) {
++    TestMusic(folder);
++    if (g_failed)
++      return 1;
++    std::fprintf(stderr, "self-test: the first run's last line\n");
++    std::vector<std::string> again = arguments;
++    again.insert(again.end(), Awkward().begin(), Awkward().end());
++    return frontend::RunAgain(std::move(again));
++  }
++
++  Check(std::vector<std::string>(arguments.begin() + 2, arguments.end()) == Awkward(),
++        "the second run gets the same arguments");
++  std::this_thread::sleep_for(std::chrono::milliseconds(500));
++  Check(ReadFile(folder / "log-previous.txt").find("the first run's last line") !=
++            std::string::npos,
++        "the first run's log is kept, whole");
++  Check(ReadFile(folder / "log.txt").find("the second run gets") != std::string::npos,
++        "the second run keeps a log of its own");
++  // An exit code of its own, which has to come back through the first.
++  return g_failed ? 1 : 42;
++}
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 02edc28..9e3afd6 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -11,6 +11,7 @@
+ #include "moderngekko/menu.hpp"
+ #include "moderngekko/runtime.hpp"
+ #include "netplay_session.hpp"
++#include "run_again.hpp"
+ #include "settings_ui.hpp"
+ 
+ #include "Common/FileUtil.h"
+@@ -18,7 +19,6 @@
+ 
+ #include <SDL3/SDL_error.h>
+ #include <SDL3/SDL_messagebox.h>
+-#include <SDL3/SDL_process.h>
+ 
+ #include <algorithm>
+ #include <cerrno>
+@@ -54,10 +54,6 @@
+ #define NOMINMAX
+ #include <windows.h>
+ #endif
+-#if !defined(_WIN32) && !defined(__ANDROID__)
+-#include <fcntl.h>
+-#include <unistd.h>
+-#endif
+ 
+ namespace {
+ #ifndef MODERNGEKKO_RUNNER_NAME
+@@ -77,18 +73,10 @@ void HandleStopSignal(int) { s_stop_requested = 1; }
+ // arguments, once this run has ended (main). Empty: no.
+ std::optional<std::vector<std::string>> g_run_again;
+ 
+-std::vector<std::string> CommandLine([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
+-#ifdef _WIN32
+-  return Common::CommandLineToUtf8Argv(GetCommandLineW());
+-#else
+-  return {argv, argv + argc};
+-#endif
+-}
+-
+ // The same command line, without what chose this run's netplay or savestate.
+ std::vector<std::string> ArgumentsAlone(int argc, char **argv) {
+   std::vector<std::string> kept;
+-  const std::vector<std::string> all = CommandLine(argc, argv);
++  const std::vector<std::string> all = moderngekko::frontend::CommandLine(argc, argv);
+   for (std::size_t i = 0; i < all.size(); ++i) {
+     const std::string &arg = all[i];
+     if (arg == "--netplay-host" || arg == "--netplay-browse" || arg == "--netplay-private" ||
+@@ -103,46 +91,6 @@ std::vector<std::string> ArgumentsAlone(int argc, char **argv) {
+   return kept;
+ }
+ 
+-// Runs it. On Linux in this process's place; on Windows as a child this one
+-// waits for, so whoever started the first (the launcher) waits for both.
+-int RunAgain(std::vector<std::string> arguments) {
+-  std::cout << std::flush;
+-  std::cerr << std::flush;
+-  moderngekko::frontend::crash_report::StopCapture();
+-#if defined(_WIN32)
+-  std::wstring path(32768, L'\0');
+-  path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
+-  arguments[0] = WStringToUTF8(path);
+-#elif defined(__linux__)
+-  std::error_code ec;
+-  if (const auto self = std::filesystem::read_symlink("/proc/self/exe", ec); !ec)
+-    arguments[0] = PathToString(self);
+-#endif
+-  std::vector<char *> list;
+-  for (std::string &argument : arguments)
+-    list.push_back(argument.data());
+-  list.push_back(nullptr);
+-#ifndef _WIN32
+-  // Nothing open but the terminal goes along (sockets, the disc, the GPU).
+-  for (int fd = 3; fd < 1024; ++fd)
+-    if (const int flags = fcntl(fd, F_GETFD); flags >= 0)
+-      fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+-  execv(list[0], list.data());
+-  std::cerr << "couldn't start again: " << std::strerror(errno) << '\n';
+-  return 1;
+-#else
+-  SDL_Process *process = SDL_CreateProcess(const_cast<const char *const *>(list.data()), false);
+-  if (!process) {
+-    std::cerr << "couldn't start again: " << SDL_GetError() << '\n';
+-    return 1;
+-  }
+-  int exit_code = 1;
+-  SDL_WaitProcess(process, true, &exit_code);
+-  SDL_DestroyProcess(process);
+-  return exit_code;
+-#endif
+-}
+-
+ void InstallPlayOnline(int argc, char **argv) {
+   const auto row = [argc, argv](const char *label, const char *help,
+                                 std::vector<std::string> with) {
+@@ -1156,7 +1104,7 @@ int main(int argc, char **argv) {
+     const int result = RunMain(argc, argv);
+ #ifndef __ANDROID__
+     if (g_run_again)
+-      return RunAgain(std::move(*g_run_again));
++      return moderngekko::frontend::RunAgain(std::move(*g_run_again));
+ #endif
+     return result;
+   } catch (const std::exception &error) {
+diff --git a/tools/run_again.cpp b/tools/run_again.cpp
+new file mode 100644
+index 0000000..5278755
+--- /dev/null
++++ b/tools/run_again.cpp
+@@ -0,0 +1,77 @@
++#include "run_again.hpp"
++
++#ifndef __ANDROID__
++#include "crash_report.hpp"
++
++#include "Common/StringUtil.h"
++
++#include <SDL3/SDL_error.h>
++#include <SDL3/SDL_process.h>
++
++#include <cerrno>
++#include <cstring>
++#include <filesystem>
++#include <iostream>
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#else
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
++namespace moderngekko::frontend {
++
++std::vector<std::string> CommandLine([[maybe_unused]] int argc,
++                                     [[maybe_unused]] char **argv) {
++#ifdef _WIN32
++  return Common::CommandLineToUtf8Argv(GetCommandLineW());
++#else
++  return {argv, argv + argc};
++#endif
++}
++
++int RunAgain(std::vector<std::string> arguments) {
++  std::cout << std::flush;
++  std::cerr << std::flush;
++  crash_report::StopCapture();
++#if defined(_WIN32)
++  std::wstring path(32768, L'\0');
++  path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
++  arguments[0] = WStringToUTF8(path);
++#elif defined(__linux__)
++  std::error_code ec;
++  if (const auto self = std::filesystem::read_symlink("/proc/self/exe", ec); !ec)
++    arguments[0] = PathToString(self);
++#endif
++  std::vector<char *> list;
++  for (std::string &argument : arguments)
++    list.push_back(argument.data());
++  list.push_back(nullptr);
++#ifndef _WIN32
++  // Nothing open but the terminal goes along (sockets, the disc, the GPU).
++  for (int fd = 3; fd < 1024; ++fd)
++    if (const int flags = fcntl(fd, F_GETFD); flags >= 0)
++      fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
++  execv(list[0], list.data());
++  std::cerr << "couldn't start again: " << std::strerror(errno) << '\n';
++  return 1;
++#else
++  SDL_Process *process = SDL_CreateProcess(const_cast<const char *const *>(list.data()), false);
++  if (!process) {
++    std::cerr << "couldn't start again: " << SDL_GetError() << '\n';
++    return 1;
++  }
++  int exit_code = 1;
++  SDL_WaitProcess(process, true, &exit_code);
++  SDL_DestroyProcess(process);
++  return exit_code;
++#endif
++}
++
++} // namespace moderngekko::frontend
++#endif
+diff --git a/tools/run_again.hpp b/tools/run_again.hpp
+new file mode 100644
+index 0000000..f89d863
+--- /dev/null
++++ b/tools/run_again.hpp
+@@ -0,0 +1,19 @@
++#pragma once
++
++// Starting this program again with other arguments (Play online in the
++// in-game menu, and back). Not on Android, where the app starts the runner.
++
++#include <string>
++#include <vector>
++
++namespace moderngekko::frontend {
++
++// The arguments main got, in UTF-8 on Windows too.
++std::vector<std::string> CommandLine(int argc, char **argv);
++
++// Runs it. On Linux in this process's place; on Windows as a child this one
++// waits for, so whoever started the first (the launcher) waits for both.
++// Returns the exit code to end with. arguments[0] is filled in.
++int RunAgain(std::vector<std::string> arguments);
++
++} // namespace moderngekko::frontend

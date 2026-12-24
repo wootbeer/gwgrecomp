@@ -67,7 +67,7 @@ jobs:
             -DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON -DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON \
             -DGWG_LSFG_DIR=$PWD/lib/lsfg -DGWG_SPIRV_HEADERS=$PWD/external/SPIRV-Headers/include \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          cmake --build build/moderngekko --target moderngekko-port moderngekko-run dolphin-tool
+          cmake --build build/moderngekko --target moderngekko-port moderngekko-run moderngekko-launcher moderngekko-self-test dolphin-tool
 
       - name: Submodules and tools (Windows)
         if: runner.os == 'Windows'
@@ -78,4 +78,17 @@ jobs:
             -DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON -DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON `
             "-DGWG_LSFG_DIR=$($PWD.Path -replace '\\','/')/lib/lsfg" "-DGWG_SPIRV_HEADERS=$($PWD.Path -replace '\\','/')/external/SPIRV-Headers/include" `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          cmake --build build/moderngekko --target moderngekko-port moderngekko-run dolphin-tool
+          cmake --build build/moderngekko --target moderngekko-port moderngekko-run moderngekko-launcher moderngekko-self-test dolphin-tool
+
+      # Starting itself again (Play online) and the player's own music. The
+      # second run ends with 42, which has to come back through the first.
+      - name: Self-test
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set +e
+          build/moderngekko/moderngekko-self-test "$RUNNER_TEMP/self test"
+          code=$?
+          echo "exit code $code"
+          echo "--- log.txt"; cat "$RUNNER_TEMP/self test/log.txt"
+          [ $code -eq 42 ]
