@@ -1,0 +1,13 @@
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index 4ad8497..b5859f1 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -865,7 +865,7 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+            : " -DRECOMPCORE_MODULE_OPT_LEVEL=" + options.opt_level) +
+       (module_profile.empty() ? std::string() :
+                                 " -DRECOMPCORE_MODULE_ENABLE_IPO=OFF -DRECOMPCORE_MODULE_PROFILE=" +
+-                                    Quote(module_profile)) +
++                                    QuoteText(moderngekko::pgo::ClangPathText(module_profile))) +
+       " -DCHASSIS_ABI_DIR=" +
+       Quote(source_root / "vendor/dolphin/Source/Core/Core/PowerPC/StaticRecomp");
+   if (!pgo_compile_flags.empty())
