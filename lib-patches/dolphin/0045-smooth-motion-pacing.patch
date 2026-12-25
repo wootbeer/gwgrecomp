@@ -1,0 +1,195 @@
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index b41f2bd..42155c3 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -19,6 +19,7 @@
+ #include "Common/Swap.h"
+ #include "Common/Thread.h"
+ #include "Common/Timer.h"
++#include "Core/Core.h"
+ #include "Core/System.h"
+ #include "VideoCommon/AbstractGfx.h"
+ #include "VideoCommon/AbstractTexture.h"
+@@ -41,6 +42,7 @@ namespace
+ using SteadyClock = std::chrono::steady_clock;
+ 
+ constexpr double kGameRate = 60.0;
++constexpr double kField = 1e9 / 59.94;  // ns
+ // How far apart (in the game's 640 wide picture) two things may be and still
+ // be one: half of it is the cost of leaving one of them without a partner.
+ constexpr float kUnmatched = 20.0f;
+@@ -160,6 +162,8 @@ int s_late = 0;
+ int s_divide = 1;
+ int s_hold = 0;
+ int s_hold_for = 600;
++bool s_tried = false;
++int s_steady = 0;  // fields without trouble
+ 
+ s64 Now()
+ {
+@@ -384,6 +388,9 @@ float Scale(const Run& run)
+ class Aligner
+ {
+ public:
++  // A new frame: how much it may compare in all (a few ms at the most).
++  void Begin() { m_budget = 3'000'000; }
++
+   void Align(const Element* before, u32 count_before, const Element* now, u32 count_now,
+              float scale)
+   {
+@@ -392,8 +399,9 @@ public:
+     if (count_before == count_now && OneToOne(before, now, count_now, scale))
+       return;
+     const s64 cells = static_cast<s64>(count_now) * BandOf(count_before, count_now);
+-    if (count_before == 0 || count_now == 0 || cells > 3'000'000)
++    if (count_before == 0 || count_now == 0 || cells > m_budget)
+       return;
++    m_budget -= cells;
+     Load(before, count_before, scale);
+     const int width = static_cast<int>(BandOf(count_before, count_now));
+     const int n = static_cast<int>(count_before);
+@@ -572,6 +580,7 @@ private:
+     }
+   }
+ 
++  s64 m_budget = 0;
+   std::array<std::vector<float>, 6> m_columns;
+   std::vector<std::array<u8, 8>> m_colors;
+   std::vector<std::array<float, 2>> m_textures;
+@@ -617,8 +626,9 @@ void MatchFrames()
+   s_run_matches.assign(s_now.runs.size(), {});
+   const int n = static_cast<int>(s_before.runs.size());
+   const int m = static_cast<int>(s_now.runs.size());
+-  if (n == 0 || m == 0 || n > 3000 || m > 3000)
++  if (n == 0 || m == 0 || static_cast<s64>(n) * m > 400'000)
+     return;
++  s_aligner.Begin();
+   const int width = n + 1;
+   static std::vector<float> cost;
+   static std::vector<u8> step;
+@@ -928,7 +938,9 @@ std::shared_ptr<TCacheEntry> DrawAgain()
+ double WantedRate()
+ {
+   const double rate = s_rate.load(std::memory_order_relaxed);
++  // (Not while the game runs as fast as it can: its start.)
+   return rate > kGameRate * 1.02 && !HalfFrameRate::g_wanted && !FrameGeneration::Wanted() &&
++                 !Core::GetIsThrottlerTempDisabled() &&
+                  Core::System::GetInstance().IsDualCoreMode() ?
+              rate :
+              0;
+@@ -1005,6 +1017,43 @@ void DrawPictures(const std::shared_ptr<TCacheEntry>& entry)
+   }
+ }
+ 
++// Every field, also while there are no pictures in between (they come back
++// from here): fewer of them when the GPU thread gets to its fields late,
++// again and again. Waiting for the screen makes it late by up to a picture.
++void Pace(s64 late_ns, double rate)
++{
++  const s64 most = std::max<s64>(7'000'000, static_cast<s64>(1.25e9 / rate));
++  s_late = std::max(0, late_ns > most ? s_late + 3 : s_late - 1);
++  if (s_late > 45)
++  {
++    s_late = 0;
++    s_steady = 0;
++    // (No further than the game's own pictures alone.)
++    if (rate / s_divide > kGameRate * 1.02)
++      s_divide *= 2;
++    // More were tried and it was too much again: longer until the next try.
++    if (std::exchange(s_tried, false))
++      s_hold_for = std::min(s_hold_for * 2, 7200);
++    s_hold = s_hold_for;
++  }
++  else if (s_divide > 1)
++  {
++    if (--s_hold <= 0)
++    {
++      s_divide /= 2;
++      s_hold = s_hold_for;
++      s_tried = true;
++    }
++  }
++  else if (++s_steady >= 3600)
++  {
++    // A minute without trouble: the next time is a new one.
++    s_steady = 0;
++    s_hold_for = 600;
++    s_tried = false;
++  }
++}
++
+ std::shared_ptr<TCacheEntry> s_copied;  // the XFB copy just made by the game
+ }  // namespace
+ 
+@@ -1125,6 +1174,8 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+ {
+   ++s_fields;
+   *nothing_now = false;
++  if (const double rate = WantedRate(); rate != 0)
++    Pace(now_ns - when_ns, rate);
+   const auto found = std::ranges::find_if(
+       s_ready, [&entry](const Ready& ready) { return ready.frame == entry; });
+   if (found == s_ready.end())
+@@ -1140,23 +1191,6 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+     Drop(*it);
+   s_ready.erase(s_ready.begin(), found + 1);
+   s_on_screen = ready.frame;
+-  // Behind: the GPU thread got to this field late, again and again.
+-  s_late = std::max(0, now_ns - when_ns > 7'000'000 ? s_late + 3 : s_late - 1);
+-  if (s_late > 45)
+-  {
+-    s_late = 0;
+-    if (s_divide < 8)
+-      s_divide *= 2;
+-    s_hold = s_hold_for;
+-    s_hold_for = std::min(s_hold_for * 2, 18000);
+-  }
+-  else if (s_divide > 1 && --s_hold <= 0)
+-  {
+-    s_divide /= 2;
+-    s_hold = s_hold_for;
+-  }
+-
+-  constexpr double kField = 1e9 / 59.94;
+   const s64 start = now_ns - when_ns < 4'000'000 ? when_ns : now_ns;
+   const auto due = [&](const Picture& picture) {
+     return start + static_cast<s64>(picture.at * kField);
+@@ -1167,7 +1201,8 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+   const bool at_once = ready.pictures.empty() || due(ready.pictures.front()) <= now_ns + 500'000;
+   for (Due& waiting : before)
+   {
+-    if (!at_once && waiting.due_ns < due(ready.pictures.front()) - static_cast<s64>(ready.step * kField * 0.5))
++    if (!at_once && waiting.due_ns < due(ready.pictures.front()) -
++                                         static_cast<s64>(ready.step * kField * 0.5))
+       s_waiting.push_back(std::move(waiting));
+     else if (waiting.ours)
+       Recycle(std::move(waiting.entry));
+@@ -1205,8 +1240,17 @@ void Poll(bool now)
+ {
+   if (s_waiting.empty() || (!now && (++s_polls & 15) != 0))
+     return;
+-  if (Now() + 300'000 < s_waiting.front().due_ns)
++  const s64 soon = Now() + 300'000;
++  if (soon < s_waiting.front().due_ns)
+     return;
++  // Behind by a whole picture (a screen a little slower than this waits for
++  // each one): that one is left out, and the rest are on time.
++  while (s_waiting.size() > 1 && s_waiting[1].due_ns <= soon)
++  {
++    if (s_waiting.front().ours)
++      Recycle(std::move(s_waiting.front().entry));
++    s_waiting.pop_front();
++  }
+   const Due due = std::move(s_waiting.front());
+   s_waiting.pop_front();
+   if (!s_waiting.empty())
+@@ -1242,6 +1286,9 @@ void Shutdown()
+   s_spare.clear();
+   s_late = 0;
+   s_divide = 1;
++  s_hold = 0;
+   s_hold_for = 600;
++  s_steady = 0;
++  s_tried = false;
+ }
+ }  // namespace SmoothMotion

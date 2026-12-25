@@ -1,0 +1,35 @@
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 1887e09..6ca9d50 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -297,7 +297,15 @@ void TakeSysDirectory(int &argc, char **argv) {
+ // many as the screen shows): never more than a screen here can show.
+ double ScreenRate(int setting) {
+ #ifdef __ANDROID__
+-  // Phones show an app 60 a second unless it asks for more.
++  // Phones show an app 60 a second unless it asks for more. (30 is every other
++  // of the game's 60: the screen's own slow modes would be uneven.)
++  static bool asked = false;
++  if (setting == 30 || setting == 60) {
++    if (!asked)
++      return 60;
++    setting = 60;
++  }
++  asked = setting != 60;
+   double rate = setting;
+   JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+   jobject activity = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
+@@ -384,9 +392,10 @@ void SetGraphics(const moderngekko::frontend::ConfigResult &config,
+   g.custom_textures = config.texture_pack;
+   g.dump_textures = config.dump_textures;
+   g.half_frame_rate = config.frame_rate == 30;
+-  g.smooth_rate = config.frame_rate == 0 || config.frame_rate > 60
+-                      ? ScreenRate(config.frame_rate)
+-                      : 0;
++  // (Asked at any setting: on a PC the screens are looked up at the start, for
++  // a change made while the game runs; a phone's screen goes back to 60.)
++  const double screen_rate = ScreenRate(config.frame_rate);
++  g.smooth_rate = config.frame_rate == 0 || config.frame_rate > 60 ? screen_rate : 0;
+   g.shader_compile = config.shader_compile;
+   g.bloom = config.bloom == "high"     ? 3
+             : config.bloom == "medium" ? 2

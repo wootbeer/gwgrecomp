@@ -949,3 +949,11 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   ubershaders compile while the game runs once a start knows the last run's
   shaders. The game's loading runs unthrottled up to its first screen. From 14.7 s
   to 1.1 s until the game runs here.
+- A second look (ModernGekko/0076, dolphin/0045): one bad spell of 2 s cut the
+  extra pictures for a quarter of an hour (now 10 s, longer only if it happens
+  again right after); waiting for vsync counted as being late; pictures a whole
+  step behind are left out instead of all coming late; matching two very
+  different frames has a limit in all, not for each draw; nothing extra is
+  drawn while a start runs unthrottled; the PC's screens are looked up at the
+  start, not first when the setting changes in the game; a phone's screen goes
+  back to 60, and never to a 30 or 48 Hz mode.
