@@ -1,0 +1,471 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 55cc6a5..cf299d3 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1842,7 +1842,13 @@ RuntimeRunResult Runtime::Run() {
+                                      0x0001000052474c45, Common::FromWhichRoot::Configured)) /
+                                      "gwgsave.dat",
+                                  hacks_on});
+-  State::SetOnAfterLoadCallback([] {
++  State::SetOnSaveFailedCallback(
++      [] { runtime::ingame_menu::ShowNotice("Couldn't save the state (is the disk full?)"); });
++  State::SetOnAfterLoadCallback([](bool loaded) {
++    if (!loaded) {
++      runtime::ingame_menu::ShowNotice("That state is damaged: not loaded");
++      return;
++    }
+     runtime::leaderboard::NotEarned();
+     runtime::ingame_menu::ShowNotice("Loaded");
+   });
+@@ -2081,6 +2087,7 @@ RuntimeRunResult Runtime::Run() {
+     RemoveGpuDriverGuard(m_impl->gpu_driver_guard_set, m_impl->config.graphics);
+   g_leaderboard = false;
+   State::SetOnAfterLoadCallback(nullptr);
++  State::SetOnSaveFailedCallback(nullptr);
+   runtime::leaderboard::Shutdown();
+   runtime::lockstep::Shutdown();
+   closing_next("stopping the sound");
+diff --git a/src/runtime/profiler.cpp b/src/runtime/profiler.cpp
+index 213c536..9367561 100644
+--- a/src/runtime/profiler.cpp
++++ b/src/runtime/profiler.cpp
+@@ -833,15 +833,19 @@ void OnSample(int, siginfo_t*, void* raw)
+   g_slot.done.store(true, std::memory_order_release);
+ }
+ 
+-bool Readable(uintptr_t addr, size_t size)
++// What is at addr if that many bytes can be read there, or null. A copy: the
++// address is a guess, perhaps another thread's stack, gone a moment later.
++const CPUState* CopyOfState(uintptr_t addr)
+ {
+   if (addr == 0 || (addr & 7) != 0)
+-    return false;
+-  static char buffer[sizeof(CPUState)];
+-  size = std::min(size, sizeof(buffer));
+-  struct iovec local{buffer, size};
+-  struct iovec remote{reinterpret_cast<void*>(addr), size};
+-  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
++    return nullptr;
++  alignas(CPUState) static char buffer[sizeof(CPUState)];
++  struct iovec local{buffer, sizeof(buffer)};
++  struct iovec remote{reinterpret_cast<void*>(addr), sizeof(buffer)};
++  if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) !=
++      static_cast<ssize_t>(sizeof(buffer)))
++    return nullptr;
++  return reinterpret_cast<const CPUState*>(buffer);
+ }
+ 
+ bool GuestAddress(uint32_t a)
+@@ -988,12 +992,12 @@ std::string Run(int milliseconds)
+         for (int i = 0; i < 16 && w.guest == nullptr; i++)
+         {
+           const uintptr_t p = g_slot.regs[i].load();
+-          if (!Readable(p, sizeof(CPUState)))
++          const CPUState* const st = CopyOfState(p);
++          if (st == nullptr)
+             continue;
+-          const auto* st = reinterpret_cast<const CPUState*>(p);
+           if (GuestAddress(st->pc) && GuestAddress(st->gpr[1]) && st->ram != nullptr &&
+               st->ram_size >= 0x01800000u && st->instruction_fallback != nullptr)
+-            w.guest = st;
++            w.guest = reinterpret_cast<const CPUState*>(p);
+         }
+       }
+       if (w.guest != nullptr)
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 9d31201..907046d 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -8,6 +8,7 @@
+ #include <cstdio>
+ #include <fstream>
+ #include <locale>
++#include <optional>
+ #include <sstream>
+ #include <string_view>
+ 
+@@ -244,6 +245,21 @@ const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends() {
+   return backends;
+ }
+ 
++namespace {
++// Dolphin's scale for a resolution setting, or none for one there isn't.
++std::optional<int> ScaleOf(const std::string &resolution) {
++  for (const ResolutionOption &option : SupportedResolutions())
++    if (resolution == option.text)
++      return option.dolphin_scale;
++  // Dolphin also accepts exact raw EFB multiples even when they do not have a
++  // common display label.
++  for (int scale = 1; scale <= 12; ++scale)
++    if (resolution == std::to_string(640 * scale) + "x" + std::to_string(528 * scale))
++      return scale;
++  return std::nullopt;
++}
++} // namespace
++
+ ConfigResult LoadConfig(const fs::path &user_directory,
+                         bool create_if_missing,
+                         const std::vector<std::pair<std::string, std::string>>
+@@ -541,6 +557,16 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+       return unknown(key);
+     return true;
+   };
++  // A line that can't be read costs that setting only, never the start of the
++  // game: it is as if it weren't there. The file is kept as it was, by another
++  // name, as the next save writes a good one.
++  int wrong = 0;
++  std::string first_wrong;
++  const auto note = [&](const std::string &what) {
++    if (wrong++ == 0)
++      for (const char c : what.substr(0, 120))
++        first_wrong += c >= ' ' && c <= '~' ? c : '?'; // it may be anything
++  };
+   std::string line;
+   while (std::getline(file, line)) {
+     if (!line.empty() && line.back() == '\r')
+@@ -550,11 +576,45 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+         trimmed[0] == '[')
+       continue;
+     const std::size_t separator = trimmed.find('=');
+-    if (separator == std::string::npos)
+-      return {.error = "invalid config.ini line: " + trimmed};
++    if (separator == std::string::npos) {
++      note("not a setting: " + trimmed);
++      continue;
++    }
++    ConfigResult before = config;
+     if (!apply(Lower(Trim(trimmed.substr(0, separator))),
+-               Trim(trimmed.substr(separator + 1))))
+-      return {.error = "config.ini: " + error};
++               Trim(trimmed.substr(separator + 1)))) {
++      config = std::move(before);
++      note(error);
++    }
++  }
++  file.close();
++  const ConfigResult defaults;
++  if (config.netplay_nickname.empty() || config.netplay_nickname.size() > 30) {
++    config.netplay_nickname = defaults.netplay_nickname;
++    note("netplay nickname must have 1 to 30 characters");
++  }
++  if (!ValidNetplayAddress(config.netplay_address)) {
++    config.netplay_address = defaults.netplay_address;
++    note("netplay address must be an IPv4 address or hostname");
++  }
++  if (!ScaleOf(config.resolution)) {
++    note(config.resolution.empty() ? "no resolution"
++                                   : "unsupported resolution " + config.resolution);
++#ifdef __ANDROID__
++    config.resolution = "1280x720";
++#else
++    config.resolution = "auto";
++#endif
++  }
++  if (wrong > 0) {
++    std::error_code ec;
++    const bool kept = fs::copy_file(path, user_directory / "config-damaged.ini",
++                                    fs::copy_options::overwrite_existing, ec);
++    config.notice = (wrong == 1 ? "A setting in config.ini couldn't be read and is back to its "
++                                  "default ("
++                                : std::to_string(wrong) + " settings in config.ini couldn't be "
++                                  "read and are back to their defaults (first: ") +
++                    first_wrong + ")." + (kept ? " The old file is config-damaged.ini." : "");
+   }
+   strict = true;
+   for (const auto &[key, value] : overrides) {
+@@ -576,22 +636,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+   if (!ValidNetplayAddress(config.netplay_address))
+     return {.error = "netplay address must be an IPv4 address or hostname"};
+ 
+-  for (const ResolutionOption &option : SupportedResolutions()) {
+-    if (config.resolution == option.text) {
+-      config.dolphin_scale = option.dolphin_scale;
+-      return config;
+-    }
+-  }
+-
+-  // Dolphin also accepts exact raw EFB multiples even when they do not have a
+-  // common display label.
+-  for (int scale = 1; scale <= 12; ++scale) {
+-    const std::string raw =
+-        std::to_string(640 * scale) + "x" + std::to_string(528 * scale);
+-    if (config.resolution == raw) {
+-      config.dolphin_scale = scale;
+-      return config;
+-    }
++  if (const auto scale = ScaleOf(config.resolution)) {
++    config.dolphin_scale = *scale;
++    return config;
+   }
+ 
+   return {.error = "unsupported Dolphin internal resolution '" +
+@@ -747,12 +794,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+       *error = "can't create user directory: " + ec.message();
+     return false;
+   }
+-  std::ofstream file(user_directory / "config.ini", std::ios::trunc);
+-  if (!file) {
+-    if (error)
+-      *error = "can't write " + (user_directory / "config.ini").string();
+-    return false;
+-  }
++  std::ostringstream file;
++  file.imbue(std::locale::classic());
+   file << "# ModernGekko frontend settings\n"
+           "# This is Dolphin's internal render target, not the window size.\n"
+           "[Video]\n"
+@@ -793,7 +836,29 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
+        << "listed=" << (config.netplay_public ? 1 : 0) << '\n';
+   if (!config.netplay_lobby_name.empty())
+     file << "lobby_name=" << config.netplay_lobby_name << '\n';
+-  return true;
++
++  // Written beside it, then put in its place: a crash, a power cut or a full
++  // disk leaves the old one whole.
++  const fs::path path = user_directory / "config.ini";
++  const fs::path part = user_directory / "config.ini.part";
++  const auto write = [&file](const fs::path &to) {
++    std::ofstream out(to, std::ios::trunc);
++    out << file.str();
++    out.close();
++    return !out.fail();
++  };
++  bool written = write(part);
++  if (written) {
++    fs::rename(part, path, ec);
++    // Something has the old one open (a virus scanner, an editor).
++    if (ec)
++      written = write(path);
++  }
++  std::error_code ignored;
++  fs::remove(part, ignored);
++  if (!written && error)
++    *error = "can't write " + path.string() + " (is the disk full?)";
++  return written;
+ }
+ 
+ bool SaveConfig(const fs::path &user_directory, std::string_view resolution,
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index bc14871..39c2a4e 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -116,6 +116,8 @@ struct ConfigResult {
+   bool netplay_public = false;
+   std::string netplay_lobby_name;
+   std::string error;
++  // What LoadConfig found wrong in config.ini and put right, for the player.
++  std::string notice;
+ 
+   explicit operator bool() const { return error.empty(); }
+ };
+diff --git a/tools/launcher_android.cpp b/tools/launcher_android.cpp
+index a472406..f372886 100644
+--- a/tools/launcher_android.cpp
++++ b/tools/launcher_android.cpp
+@@ -70,14 +70,11 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+     return std::vector<std::string>{};
+   }
+   ConfigResult config = LoadConfig(user_directory, true);
+-  std::string config_error;
+-  if (!config) {
+-    // A config.ini that doesn't load: say so and start from the defaults
+-    // (saved over it only once a setting is changed).
+-    config_error = config.error;
+-    config = {};
+-    config.resolution = "1920x1080";
+-    config.dolphin_scale = 3;
++  if (!config) { // the file can't be opened at all
++    config.notice = config.error;
++    config.error.clear();
++    config.resolution = "1280x720";
++    config.dolphin_scale = 2;
+   }
+ 
+   Renderer renderer;
+@@ -164,9 +161,11 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+       }
+       ui::DrawBackButton(settings, scale);
+     } else {
+-      if (!config_error.empty())
+-        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "config.ini: %s",
+-                           config_error.c_str());
++      if (!config.notice.empty()) {
++        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
++        ImGui::TextWrapped("%s", config.notice.c_str());
++        ImGui::PopStyleColor();
++      }
+       if (const std::string &notice = ui::GpuDriverNotice(settings, user_directory);
+           !notice.empty())
+         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", notice.c_str());
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index 9878273..8a904ac 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -1182,6 +1182,12 @@ int main(int argc, char** argv)
+     ImGui::Spacing();
+     draw_steam();
+     draw_messages();
++    if (!config.notice.empty())
++    {
++      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
++      ImGui::TextWrapped("%s", config.notice.c_str());
++      ImGui::PopStyleColor();
++    }
+ 
+     ImGui::Spacing();
+     ImGui::Separator();
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 07129f9..fee24c4 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -699,6 +699,8 @@ int RunMain(int argc, char **argv) {
+     std::cerr << "settings error: " << frontend_config.error << '\n';
+     return 2;
+   }
++  if (!frontend_config.notice.empty())
++    std::cerr << "settings: " << frontend_config.notice << '\n';
+   if (config.graphics.backend.empty())
+     config.graphics.backend = frontend_config.graphics_backend;
+   SetGraphics(frontend_config, config.graphics);
+diff --git a/tools/save_backup.cpp b/tools/save_backup.cpp
+index 3690e71..62376ab 100644
+--- a/tools/save_backup.cpp
++++ b/tools/save_backup.cpp
+@@ -4,10 +4,15 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstring>
+ #include <ctime>
+ #include <fstream>
+ #include <optional>
+ 
++#include "Core/HW/WiiSaveStructs.h"
++#include "Core/IOS/Uids.h"
++#include "Core/IOS/IOSC.h"
++
+ namespace moderngekko::frontend::save_backup {
+ namespace {
+ namespace fs = std::filesystem;
+@@ -15,15 +20,20 @@ namespace fs = std::filesystem;
+ constexpr std::size_t kSaveSize = 5568; // always
+ constexpr std::uint8_t kVersion[4] = {0, 0, 0, 7};
+ constexpr std::size_t kKept = 20;
++constexpr std::uint64_t kTitle = 0x0001000052474C45; // RGLE
+ 
+ using Bytes = std::vector<char>;
+ 
+-std::optional<Bytes> Read(const fs::path &path) {
++// Up to most bytes of a file; empty when it can't be read.
++Bytes ReadUpTo(const fs::path &path, std::size_t most) {
+   std::ifstream file(path, std::ios::binary);
+-  Bytes bytes(kSaveSize + 1);
+-  if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) && file.gcount() == 0)
+-    return std::nullopt;
+-  bytes.resize(static_cast<std::size_t>(file.gcount()));
++  Bytes bytes(most);
++  file.read(bytes.data(), static_cast<std::streamsize>(most));
++  bytes.resize(static_cast<std::size_t>(std::max<std::streamsize>(file.gcount(), 0)));
++  return bytes;
++}
++
++std::optional<Bytes> Checked(Bytes bytes) {
+   if (bytes.size() != kSaveSize ||
+       !std::equal(std::begin(kVersion), std::end(kVersion), bytes.begin(),
+                   [](std::uint8_t a, char b) { return a == static_cast<std::uint8_t>(b); }))
+@@ -31,6 +41,53 @@ std::optional<Bytes> Read(const fs::path &path) {
+   return bytes;
+ }
+ 
++std::optional<Bytes> Read(const fs::path &path) {
++  return Checked(ReadUpTo(path, kSaveSize + 1));
++}
++
++// The save in a data.bin, as a Wii copies it to an SD card (and Dolphin
++// exports it): a banner, a list header, then each file behind a header of its
++// own, encrypted with the key every Wii shares for this. What the file says of
++// itself is checked before use: it may be anything.
++std::optional<Bytes> ReadExported(const fs::path &path) {
++  const Bytes all = ReadUpTo(path, 4 << 20);
++  WiiSave::BkHeader list;
++  std::size_t at = sizeof(WiiSave::Header);
++  if (all.size() < at + sizeof(list))
++    return std::nullopt;
++  std::memcpy(&list, all.data() + at, sizeof(list));
++  at += sizeof(list);
++  if (list.magic != WiiSave::BK_HDR_MAGIC || list.tid != kTitle)
++    return std::nullopt;
++  WiiSave::FileHDR entry;
++  while (all.size() - at >= sizeof(entry)) {
++    std::memcpy(&entry, all.data() + at, sizeof(entry));
++    at += sizeof(entry);
++    if (entry.magic != WiiSave::FILE_HDR_MAGIC)
++      break;
++    if (entry.type != 1) // a folder: only its header
++      continue;
++    const std::uint32_t size = entry.size;
++    const std::size_t stored = (std::size_t{size} + WiiSave::BLOCK_SZ - 1) / WiiSave::BLOCK_SZ *
++                               WiiSave::BLOCK_SZ;
++    if (stored > all.size() - at)
++      break;
++    const std::string_view name(entry.name.data(), strnlen(entry.name.data(), entry.name.size()));
++    if (name == "gwgsave.dat" && size == kSaveSize) {
++      Bytes save(stored);
++      IOS::HLE::IOSC keys;
++      if (keys.Decrypt(IOS::HLE::IOSC::HANDLE_SD_KEY, entry.iv.data(),
++                       reinterpret_cast<const u8 *>(all.data() + at), stored,
++                       reinterpret_cast<u8 *>(save.data()), IOS::PID_ES) != 0)
++        break;
++      save.resize(size);
++      return Checked(std::move(save));
++    }
++    at += stored;
++  }
++  return std::nullopt;
++}
++
+ // Whole or not at all: under another name first.
+ bool Write(const fs::path &path, const Bytes &bytes) {
+   std::error_code ec;
+@@ -121,9 +178,11 @@ bool Keep(const fs::path &user_directory, int save_file) {
+ bool Use(const fs::path &user_directory, int save_file, const fs::path &source,
+          std::string *error) {
+   // Read before Keep, which may remove the oldest copy: this one, perhaps.
+-  const auto save = Read(source);
++  auto save = Read(source);
++  if (!save)
++    save = ReadExported(source);
+   if (!save) {
+-    *error = "that isn't a Geometry Wars: Galaxies save (gwgsave.dat, USA)";
++    *error = "that isn't a save of the USA version of Geometry Wars: Galaxies";
+     return false;
+   }
+   if (!Keep(user_directory, save_file)) {
+diff --git a/tools/save_backup.hpp b/tools/save_backup.hpp
+index 4b8bead..cfad8f5 100644
+--- a/tools/save_backup.hpp
++++ b/tools/save_backup.hpp
+@@ -25,7 +25,7 @@ bool Keep(const std::filesystem::path &user_directory, int save_file);
+ // Newest first.
+ std::vector<Backup> List(const std::filesystem::path &user_directory, int save_file);
+ 
+-// Puts a save in place of the one in use, after keeping a copy of that. False
++// Puts a save (gwgsave.dat, or a Wii's data.bin) in place of the one in use, after keeping a copy of that. False
+ // and why when it isn't Geometry Wars: Galaxies' save or can't be written; the
+ // one in use is then as it was.
+ bool Use(const std::filesystem::path &user_directory, int save_file,
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 28c5e69..cf70971 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -334,8 +334,8 @@ const std::vector<Setting> &PageSettings(Page page) {
+                          "states. The first is the one you had.")),
+       {Setting::Kind::Saves, "Save backups",
+        "The save is copied each time the game starts with new progress; the last 20 are kept. "
+-       "You can also bring one from Dolphin: gwgsave.dat, in its Wii folder under "
+-       "title/00010000/52474c45/data."},
++       "You can also bring one: gwgsave.dat from Dolphin (in its Wii folder, under "
++       "title/00010000/52474c45/data), or data.bin from a Wii's SD card (private/wii/title/RGLE)."},
+       Pick("When you switch away", &C::background,
+            {{"play", "Keep playing"}, {"mute", "Mute"}, {"pause", "Pause"}},
+            "While another window is in front. An online game never pauses.", kDesktop),

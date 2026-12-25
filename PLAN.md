@@ -911,3 +911,20 @@ Headphones, save backups (2026-12-24, ModernGekko/0073):
 - tools/save_backup.cpp: Keep() at each start (moderngekko_run.cpp), List() and
   Use() for the Gameplay page. A save is 5,568 bytes and starts with 7; anything
   else is refused. A Wii's exported data.bin (encrypted) isn't read.
+
+Random input and damaged files (2026-12-25, ModernGekko/0074, dolphin/0043):
+- A build with AddressSanitizer (`-O1 -g1 -fsanitize=address
+  -D_GLIBCXX_ASSERTIONS`, run with `ASAN_OPTIONS=handle_segv=0:
+  allow_user_segv_handler=1:detect_leaks=0:detect_stack_use_after_return=0`),
+  given random clicks and keys: launcher, game, menu and its settings, restart,
+  lobby, closing at nine awkward moments. No errors in the port's code there.
+- A two-player game through a relay adding damaged packets: no crash.
+- Found with damaged files and a full disk, and fixed: one bad line in
+  config.ini kept the launcher from opening; config.ini was emptied before it
+  was written; a damaged save state could end the game (sizes in the file were
+  trusted; states now carry a CRC in the header's unused bytes, 0 in older
+  ones); a state that didn't fit on the disk replaced the good one.
+- SDL's Linux message box reads past the end on text that isn't UTF-8; none of
+  ours is now.
+- save_backup.cpp reads a Wii's data.bin. Tested on ones Dolphin's code wrote,
+  not one from a real Wii.

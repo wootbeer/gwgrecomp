@@ -32,7 +32,7 @@ Status: early work. Plays on Windows and Linux (built from source); the Android 
 - Portable by default: settings and saves next to the program (done)
 - Button and key remapping in the in-game menu, stick dead zone and swapped sticks (done)
 - Pauses when a gamepad disconnects, and if you like when you switch to another window (or just mutes); an FPS counter in the picture (done)
-- Save backups to go back to, and saves brought over from Dolphin (done)
+- Save backups to go back to, and saves brought over from Dolphin or a Wii's SD card (done)
 - Hacks page with Gecko codes to toggle (infinite lives, infinite bombs, weapon modifier, all galaxies open, plenty of Geoms, or your own) (done)
 - Up to 4 players on one PC, each with a gamepad or one on the keyboard, set on the launcher's Controls page
 - A launcher in the game's neon-on-black look, with big text for a TV across the room that grows with the window, laid out for 4:3, 16:9, ultrawide and phones; an About page with the version, an update check and links (done)

@@ -430,8 +430,12 @@ hacks) is left out.
   without menus or notices, at the resolution setting's size).
 - **Save backups:** each time the game starts with new progress, its save is
   copied to `SaveBackups` in the user folder; the last 20 are kept. Gameplay >
-  Save backups goes back to one, or uses a save from Dolphin (`gwgsave.dat`).
+  Save backups goes back to one, or uses a save from Dolphin (`gwgsave.dat`) or
+  a Wii's SD card (`data.bin`).
   The save it replaces is kept there too.
+- **Damaged files:** a line of `config.ini` that can't be read costs that
+  setting only; the launcher says so and keeps the file as `config-damaged.ini`.
+  A damaged save state isn't loaded, and the game goes on.
 - **Save files:** Gameplay > Save file picks one of three saves, from the next
   Play. File 1 is `user/Wii` and `user/StateSaves`, file 2 `user/Wii-2` and
   `user/StateSaves-2`, and so on. A hosted online game uses the host's
