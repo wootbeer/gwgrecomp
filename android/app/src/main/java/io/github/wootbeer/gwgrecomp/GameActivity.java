@@ -115,6 +115,42 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         }
     }
 
+    /**
+     * Asks the phone to show this many pictures a second (0: as many as it can), at the size it
+     * uses now. Says how many it will.
+     */
+    @SuppressWarnings("deprecation")  // getDefaultDisplay: for Android before 11
+    public static float askForRate(float wanted) {
+        if (mSingleton == null) {
+            return 60;
+        }
+        android.view.Display display = mSingleton.getWindowManager().getDefaultDisplay();
+        android.view.Display.Mode now = display.getMode();
+        android.view.Display.Mode best = now;
+        for (android.view.Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() != now.getPhysicalWidth()
+                    || mode.getPhysicalHeight() != now.getPhysicalHeight()) {
+                continue;
+            }
+            float rate = mode.getRefreshRate();
+            float so_far = best.getRefreshRate();
+            // Enough for what is wanted and no more, or else the most there is.
+            boolean enough = wanted > 0 && rate >= wanted - 1;
+            boolean had_enough = wanted > 0 && so_far >= wanted - 1;
+            if (enough ? !had_enough || rate < so_far : !had_enough && rate > so_far) {
+                best = mode;
+            }
+        }
+        final int id = best.getModeId();
+        mSingleton.runOnUiThread(() -> {
+            android.view.WindowManager.LayoutParams attributes =
+                    mSingleton.getWindow().getAttributes();
+            attributes.preferredDisplayModeId = id;
+            mSingleton.getWindow().setAttributes(attributes);
+        });
+        return best.getRefreshRate();
+    }
+
     /** SDL is linked into libmain.so, so that is the only library to load. */
     @Override
     protected String[] getLibraries() {

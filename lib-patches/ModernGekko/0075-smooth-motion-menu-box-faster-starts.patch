@@ -1,0 +1,728 @@
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index 79bc0f4..9e3bfc8 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -56,6 +56,8 @@ struct GraphicsSettings
+   bool fxaa = false;
+   // Draw and show every other frame; the game still runs at full speed.
+   bool half_frame_rate = false;
++  // Pictures a second, with ones drawn in between the game's (0: its own 60).
++  double smooth_rate = 0;
+   // What is drawn while an effect's shader is still being made: "ubershaders"
+   // (the effect, by one big slow shader), "background" (nothing, for a
+   // moment) or "wait" (the picture waits for it).
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index cf299d3..09a461f 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -60,6 +60,7 @@
+ #include "VideoCommon/DriverInfo.h"
+ #include "VideoCommon/FrameDumper.h"
+ #include "VideoCommon/HalfFrameRate.h"
++#include "VideoCommon/SmoothMotion.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+ #include "VideoCommon/Present.h"
+ #include "picture_shader.hpp"
+@@ -115,6 +116,7 @@ bool s_show_fps_in_title = true;
+ std::mutex s_volumes_mutex;
+ std::array<int, 3> s_volumes{100, 100, 100};
+ bool s_silent = false;
++std::atomic<bool> s_starting = false;  // silent too: faststart, below
+ bool s_external_ui_common = false;
+ std::unique_ptr<BootSessionData> s_boot_session_data;
+ u64 s_previous_net_wait_ns = 0;
+@@ -847,6 +849,54 @@ bool Install(const std::string& disc_id, double aspect)
+ }
+ }  // namespace widescreen
+ 
++// The game's start, as fast as the PC can go and without sound: its loading,
++// up to the intro screens (with them skipped, to the title). At a Wii's speed
++// that was most of the wait at each start.
++namespace faststart
++{
++const auto g_program_start = std::chrono::steady_clock::now();
++std::chrono::steady_clock::time_point g_boot;
++u32 g_frames = 0;
++
++void Finish(const char* where)
++{
++  if (!s_starting.exchange(false))
++    return;
++  Core::SetIsThrottlerTempDisabled(false);
++  menu::SetSilent(false);
++  if (!where)
++    return;
++  const auto seconds = [](auto from, auto to) {
++    return std::chrono::duration<double>(to - from).count();
++  };
++  std::fprintf(stderr, "start: %.1f s for the program, %.1f s for the game to get to %s (%.1f s on a Wii)\n",
++               seconds(g_program_start, g_boot),
++               seconds(g_boot, std::chrono::steady_clock::now()), where, g_frames / 59.94);
++}
++
++void Frame(const Core::CPUThreadGuard& guard)
++{
++  ++g_frames;
++  const bool intro = PowerPC::MMU::HostRead<u32>(guard, introskip::kSplashActive) != 0;
++  const introskip::State& skip = introskip::g_state;
++  if (skip.mode == introskip::Mode::Auto ? skip.finished : intro)
++    Finish(intro ? "its first screen" : "the title");
++  else if (g_frames > 60 * 60)
++    Finish("nowhere known");
++}
++
++void Begin(const std::string& disc_id)
++{
++  g_frames = 0;
++  g_boot = std::chrono::steady_clock::now();
++  if (disc_id != "RGLE7D")
++    return;
++  s_starting = true;
++  menu::SetSilent(true);
++  Core::SetIsThrottlerTempDisabled(true);
++}
++}  // namespace faststart
++
+ bool g_intro_skip = false;
+ std::atomic<bool> g_widescreen = false;
+ bool g_leaderboard = false;
+@@ -857,6 +907,8 @@ void FrameHook(const Core::CPUThreadGuard& guard)
+     runtime::ingame_menu::FrameHold();
+   if (g_intro_skip)
+     introskip::Frame(guard);
++  if (s_starting.load(std::memory_order_relaxed))
++    faststart::Frame(guard);
+   if (g_widescreen)
+     widescreen::Frame(guard);
+   gecko::Frame(guard);
+@@ -872,6 +924,7 @@ void FrameHook(const Core::CPUThreadGuard& guard)
+ void SetPicture(const GraphicsSettings& g)
+ {
+   HalfFrameRate::g_wanted = g.half_frame_rate;
++  SmoothMotion::SetRate(g.half_frame_rate ? 0 : g.smooth_rate);
+   if (g.internal_resolution_scale)
+     Config::SetBase(Config::GFX_EFB_SCALE, *g.internal_resolution_scale);
+   if (g.msaa)
+@@ -1662,6 +1715,7 @@ Runtime::~Runtime() {
+   RequestStop();
+   StopAutomation();
+   runtime::ingame_menu::Uninstall();
++  faststart::Finish(nullptr);
+   if (m_impl->booted) {
+     Core::Stop(Core::System::GetInstance());
+     Core::Shutdown(Core::System::GetInstance());
+@@ -1797,6 +1851,9 @@ RuntimeRunResult Runtime::Run() {
+         if (state == Core::State::Uninitialized && m_impl->platform)
+           m_impl->platform->Stop();
+       });
++  // (Online every PC runs at the same speed.)
++  if (!moderngekko::lockstep::Active() && !m_impl->config.load_state_path)
++    faststart::Begin(m_impl->metadata.disc_id);
+   if (!BootManager::BootCore(Core::System::GetInstance(), std::move(boot),
+                              m_impl->platform->GetWindowSystemInfo())) {
+     m_impl->running = false;
+@@ -1845,6 +1902,7 @@ RuntimeRunResult Runtime::Run() {
+   State::SetOnSaveFailedCallback(
+       [] { runtime::ingame_menu::ShowNotice("Couldn't save the state (is the disk full?)"); });
+   State::SetOnAfterLoadCallback([](bool loaded) {
++    faststart::Finish(nullptr);
+     if (!loaded) {
+       runtime::ingame_menu::ShowNotice("That state is damaged: not loaded");
+       return;
+@@ -1857,7 +1915,7 @@ RuntimeRunResult Runtime::Run() {
+   PatchEngine::SetFrameHook(FrameHook);
+ #else
+   PatchEngine::SetFrameHook(
+-      g_menu || g_intro_skip || g_widescreen || g_leaderboard || !gecko::g_codes.empty()
++      g_menu || g_intro_skip || s_starting || g_widescreen || g_leaderboard || !gecko::g_codes.empty()
+           ? FrameHook
+                                                                               : nullptr);
+ #endif
+@@ -2211,6 +2269,7 @@ void ApplyVolumes(int volume, int music, int effects)
+ void SetSilent(bool silent)
+ {
+   std::lock_guard lock(s_volumes_mutex);
++  silent = silent || s_starting;
+   if (std::exchange(s_silent, silent) != silent)
+     PutVolumes();
+ }
+diff --git a/src/runtime/game.cpp b/src/runtime/game.cpp
+index 85860a5..2046b0c 100644
+--- a/src/runtime/game.cpp
++++ b/src/runtime/game.cpp
+@@ -69,6 +69,79 @@ std::optional<std::string> HashDirectorySha256(const std::filesystem::path& root
+   return Sha256(std::move(manifest));
+ }
+ 
++namespace
++{
++// Names, sizes and times of a directory's files: while they are the same, so is
++// its hash.
++std::string DirectoryStamp(const std::filesystem::path& root)
++{
++  std::error_code ec;
++  std::vector<std::string> lines;
++  std::filesystem::recursive_directory_iterator iterator(root, ec);
++  const std::filesystem::recursive_directory_iterator end;
++  while (!ec && iterator != end)
++  {
++    if (iterator->is_regular_file(ec) && !ec)
++    {
++      const auto size = iterator->file_size(ec);
++      if (ec)
++        return {};
++      const auto time = iterator->last_write_time(ec);
++      if (ec)
++        return {};
++      lines.push_back(iterator->path().lexically_relative(root).generic_string() + '\n' +
++                      std::to_string(size) + ' ' +
++                      std::to_string(static_cast<long long>(time.time_since_epoch().count())) + '\n');
++    }
++    iterator.increment(ec);
++  }
++  if (ec || lines.empty())
++    return {};
++  std::ranges::sort(lines);
++  std::vector<std::uint8_t> all;
++  for (const std::string& line : lines)
++    all.insert(all.end(), line.begin(), line.end());
++  return Sha256(std::move(all));
++}
++
++bool IsSha256(const std::string& text)
++{
++  return text.size() == 64 &&
++         std::ranges::all_of(text, [](unsigned char c) { return std::isxdigit(c) != 0; });
++}
++
++// The hash of the game's files (350 MB: seconds, at every start), worked out
++// once and kept beside them for as long as they don't change.
++std::optional<std::string> AssetsSha256(const std::filesystem::path& root)
++{
++  const std::string stamp = DirectoryStamp(root / "files");
++  const auto kept = root / "files.sha256";
++  if (!stamp.empty())
++  {
++    std::ifstream in(kept);
++    std::string kept_stamp, hash;
++    if (in >> kept_stamp >> hash && kept_stamp == stamp && IsSha256(hash))
++      return hash;
++  }
++  auto hash = HashDirectorySha256(root / "files");
++  if (hash && !stamp.empty())
++  {
++    // Written whole under another name first. A folder that can't be written
++    // to is only slower.
++    const auto part = root / "files.sha256.part";
++    std::error_code ec;
++    std::ofstream out(part, std::ios::trunc);
++    out << stamp << '\n' << *hash << '\n';
++    out.close();
++    if (out)
++      std::filesystem::rename(part, kept, ec);
++    if (!out || ec)
++      std::filesystem::remove(part, ec);
++  }
++  return hash;
++}
++}  // namespace
++
+ GameInspectResult InspectGame(const std::filesystem::path& input_root)
+ {
+   std::error_code ec;
+@@ -143,7 +216,7 @@ GameInspectResult InspectGame(const std::filesystem::path& input_root)
+       return {{}, "can't hash files/_Main.rel"};
+     metadata.rel_sha256 = *rel_hash;
+   }
+-  const auto assets_hash = HashDirectorySha256(root / "files");
++  const auto assets_hash = AssetsSha256(root);
+   if (!assets_hash)
+     return {{}, "can't hash the files directory"};
+   metadata.assets_sha256 = *assets_hash;
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index e3acb49..cbfe8a5 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -48,6 +48,7 @@
+ #include "VideoCommon/AsyncRequests.h"
+ #include "VideoCommon/OnScreenDisplay.h"
+ #include "VideoCommon/Present.h"
++#include "VideoCommon/SmoothMotion.h"
+ #include "VideoCommon/VideoConfig.h"
+ 
+ namespace moderngekko::menu
+@@ -871,7 +872,24 @@ void DrawFps()
+ {
+   const ImVec2 display = ImGui::GetIO().DisplaySize;
+   const float size = std::max(ImGui::GetFontSize(), display.y * 0.026f);
+-  const double fps = Core::System::GetInstance().GetPerfMetrics().GetFPS();
++  double fps = Core::System::GetInstance().GetPerfMetrics().GetFPS();
++  if (SmoothMotion::Rate() > 0)
++  {
++    // The pictures in between count too.
++    static clock::time_point since{};
++    static u64 counted = 0;
++    static double shown = 0;
++    const auto now = clock::now();
++    const double seconds = std::chrono::duration<double>(now - since).count();
++    if (seconds >= 0.5)
++    {
++      const u64 count = SmoothMotion::PicturesShown();
++      shown = seconds < 2 ? static_cast<double>(count - counted) / seconds : fps;
++      counted = count;
++      since = now;
++    }
++    fps = shown;
++  }
+   const std::string text = std::to_string(static_cast<int>(fps + 0.5)) + " FPS";
+   // The widest there is, so it doesn't jump about.
+   const ImVec2 area = ImGui::GetFont()->CalcTextSizeA(size, 10000.0f, 0.0f, "000 FPS");
+@@ -884,6 +902,27 @@ void DrawFps()
+                 IM_COL32(115, 255, 115, 255), text.c_str());
+ }
+ 
++// The menu's box. A page's height is known once it has been laid out, so the
++// box glides from the last page's size to the new one's.
++struct Box
++{
++  bool open = false;
++  int page = -1;
++  ImVec2 display{};
++  float widest = 0;    // of the pages seen since it opened: it doesn't get narrower
++  float width = 0;     // as drawn
++  float height = 0;
++  float target = 0;    // the page's own height (0: not laid out yet)
++  float fade = 0;      // the page's text, 0 to 1
++};
++Box g_box;  // (the video thread's)
++
++float Glide(float from, float to, float seconds)
++{
++  const float next = from + (to - from) * (1.0f - std::exp(-seconds * 22.0f));
++  return std::abs(to - next) < 0.75f ? to : next;
++}
++
+ void Draw()
+ {
+   if (!g_installed.load())
+@@ -905,6 +944,7 @@ void Draw()
+   }
+   if (items.empty())
+   {
++    g_box = {};
+     DrawHint();
+     return;
+   }
+@@ -928,7 +968,7 @@ void Draw()
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(line * 0.9f, line * 0.7f));
+   Shown shown;
+   // Wide enough for the longest row (label and value), within the screen.
+-  float widest = line * 18.0f;
++  float widest = line * 25.0f;
+   for (const Item& item : items)
+   {
+     const std::string value = item.change ? "< " + item.value + " >" : item.value;
+@@ -953,7 +993,25 @@ void Draw()
+                        online ? "A choose   B back   Guide/F10 close   (the game plays on)"
+                               : "A choose   B back   Guide/F10 close";
+   widest = std::max(widest, ImGui::CalcTextSize(footer).x * font_scale + line * 2.2f);
+-  const float width = std::min(display.x * 0.92f, widest);
++  if (g_box.display.x != display.x || g_box.display.y != display.y)
++    g_box = {};
++  const float seconds = std::min(ImGui::GetIO().DeltaTime, 0.05f);
++  g_box.widest = std::max(g_box.widest, std::min(display.x * 0.92f, widest));
++  if (!g_box.open)
++  {
++    g_box.width = g_box.widest;
++  }
++  else
++  {
++    g_box.width = Glide(g_box.width, g_box.widest, seconds);
++    g_box.height = Glide(g_box.height, g_box.target, seconds);
++  }
++  if (g_box.page != page)
++    g_box.fade = 0;
++  else
++    g_box.fade = std::min(1.0f, g_box.fade + seconds / 0.12f);
++  g_box.page = page;
++  g_box.display = display;
+   // A settings page's rows that fit, around the chosen one (two lines of help
+   // below them).
+   const float gap = touch ? line * 0.9f : ImGui::GetStyle().ItemSpacing.y;  // a fingertip a row
+@@ -970,13 +1028,18 @@ void Draw()
+   }
+   ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
+                           ImVec2(0.5f, 0.5f));
+-  ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, display.y * 0.94f));
++  // Just opened, its height isn't known: laid out once, not seen.
++  ImGui::SetNextWindowSize(ImVec2(g_box.width, g_box.open ? g_box.height : display.y * 0.94f),
++                           ImGuiCond_Always);
++  // (ImGui lays nothing out at 0)
++  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, g_box.open ? 1.0f : 0.001f);
+   constexpr ImGuiWindowFlags flags =
+       ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+-      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
++      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings |
+       ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
+   if (ImGui::Begin("##ingame_menu", nullptr, flags))
+   {
++    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, g_box.open ? g_box.fade : 0.0f);
+     ImGui::SetWindowFontScale(font_scale);
+     ImGui::TextColored(green, "%s", PageTitle(page).c_str());
+     ImGui::Separator();
+@@ -1014,7 +1077,7 @@ void Draw()
+         ImGui::GetWindowDrawList()->AddRectFilled(
+             ImVec2(at.x - line * 0.3f, at.y - line * 0.08f),
+             ImVec2(at.x + right + line * 0.3f, at.y + line * 1.08f),
+-            IM_COL32(40, 200, 255, 70), line * 0.15f);
++            ImGui::GetColorU32(IM_COL32(40, 200, 255, 70)), line * 0.15f);
+       }
+       ImGui::TextColored(on ? cyan : ImVec4(0.85f, 0.88f, 0.95f, 1.0f), "%s%s",
+                          on ? "> " : "  ", item.label.c_str());
+@@ -1044,6 +1107,16 @@ void Draw()
+         ImGui::TextDisabled("%d of %d", std::min(selected + 1, count), count);
+     }
+     ImGui::TextDisabled("%s", footer);
++    // Down to the last line, and the edge below it.
++    g_box.target = std::min(display.y * 0.94f,
++                            std::ceil(ImGui::GetItemRectMax().y - ImGui::GetWindowPos().y +
++                                      ImGui::GetStyle().WindowPadding.y));
++    if (!g_box.open)
++    {
++      g_box.height = g_box.target;
++      g_box.open = true;
++    }
++    ImGui::PopStyleVar();
+     const ImVec2 at = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+     shown.left = at.x / display.x;
+     shown.top = at.y / display.y;
+@@ -1051,7 +1124,7 @@ void Draw()
+     shown.bottom = (at.y + size.y) / display.y;
+   }
+   ImGui::End();
+-  ImGui::PopStyleVar(3);
++  ImGui::PopStyleVar(4);
+   ImGui::PopStyleColor(2);
+   std::lock_guard lock(g_mutex);
+   if (g_state.open)
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 907046d..935c73b 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -396,9 +396,14 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+         { error = "antialiasing must be off, msaa2, msaa4, msaa8, ssaa2, ssaa4 or ssaa8"; return false; }
+       config.antialiasing = value;
+     } else if (key == "frame_rate") {
+-      if (value != "30" && value != "60")
+-        { error = "frame_rate must be 30 or 60"; return false; }
+-      config.frame_rate = value == "30" ? 30 : 60;
++      int rate = 0;
++      if (value != "screen") {
++        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), rate);
++        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
++            (rate != 30 && rate < 60) || rate > 500)
++          { error = "frame_rate must be 30, 60 to 500, or screen"; return false; }
++      }
++      config.frame_rate = rate;
+     } else if (key == "shader_compile") {
+       if (value != "ubershaders" && value != "background" && value != "wait")
+         { error = "shader_compile must be ubershaders, background or wait"; return false; }
+@@ -661,8 +666,8 @@ std::string AudioLines(const ConfigResult &config) {
+     out << "music_volume=" << config.music_volume << '\n';
+   if (config.effects_volume != 100)
+     out << "effects_volume=" << config.effects_volume << '\n';
+-  if (!config.custom_music)
+-    out << "own_music=false\n";
++  if (config.custom_music)
++    out << "own_music=true\n";
+   const std::string lines = out.str();
+   return lines.empty() ? lines : "[Audio]\n" + lines;
+ }
+@@ -713,7 +718,8 @@ std::string PictureLines(const ConfigResult &config) {
+   flag("texture_pack", config.texture_pack, defaults.texture_pack);
+   flag("dump_textures", config.dump_textures, defaults.dump_textures);
+   if (config.frame_rate != defaults.frame_rate)
+-    out << "frame_rate=" << config.frame_rate << '\n';
++    out << "frame_rate="
++        << (config.frame_rate == 0 ? "screen" : std::to_string(config.frame_rate)) << '\n';
+   text("shader_compile", config.shader_compile, defaults.shader_compile);
+   if (config.anisotropy != defaults.anisotropy)
+     out << "anisotropy=" << config.anisotropy << '\n';
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index 39c2a4e..f7daf2c 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -44,7 +44,7 @@ struct ConfigResult {
+   int volume = 100;
+   int music_volume = 100;
+   int effects_volume = 100;
+-  bool custom_music = true;  // the songs in <user>/Music
++  bool custom_music = false;  // the songs in <user>/Music
+   // The safety and logo screens at boot: "press" (any button skips them),
+   // "auto" (skipped without a press) or "off".
+   std::string skip_intro = "press";
+@@ -61,9 +61,12 @@ struct ConfigResult {
+   // "msaa4", "msaa8", "ssaa2", "ssaa4" or "ssaa8".
+   std::string antialiasing = "msaa4";
+   bool fxaa = false;
+-  bool texture_pack = true;    // packs in <user>/Textures
++  bool texture_pack = false;   // packs in <user>/Textures
+   bool dump_textures = false;  // for making one
+-  int frame_rate = 60;                    // 60, or 30: every other frame drawn, the same game speed
++  // 60, or 30: every other frame drawn. More: pictures drawn in between the
++  // game's, up to this many a second; 0 is as many as the screen shows. The
++  // game's speed is the same with all of them.
++  int frame_rate = 60;
+   // While an effect's shader is made: "ubershaders", "background" or "wait"
+   // (GraphicsSettings::shader_compile).
+   std::string shader_compile = "ubershaders";
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index fee24c4..1887e09 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -19,7 +19,10 @@
+ #include "Common/StringUtil.h"
+ 
+ #include <SDL3/SDL_error.h>
++#include <SDL3/SDL_init.h>
++#include <SDL3/SDL_stdinc.h>
+ #include <SDL3/SDL_messagebox.h>
++#include <SDL3/SDL_video.h>
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -97,7 +100,7 @@ std::vector<std::string> ArgumentsAlone(int argc, char **argv) {
+   for (std::size_t i = 0; i < all.size(); ++i) {
+     const std::string &arg = all[i];
+     if (arg == "--netplay-host" || arg == "--netplay-browse" || arg == "--netplay-private" ||
+-        arg == "--from-menu")
++        arg == "--from-menu" || arg == "--restarted")
+       continue;
+     if (arg == "--netplay-join" || arg == "--netplay-public" || arg == "--load-state") {
+       ++i;
+@@ -160,7 +163,7 @@ void Usage() {
+                "       [--leaderboard | --no-leaderboard] [--leaderboard-url <url>]\n"
+                "       [--leaderboard-name <name>]\n"
+                "       [--scale <1-12>] [--antialiasing <off|msaa2|msaa4|msaa8|ssaa2|ssaa4|ssaa8>]\n"
+-               "       [--frame-rate <60|30>] [--shader-compile <ubershaders|background|wait>]\n"
++               "       [--frame-rate <30|60-500|screen>] [--shader-compile <ubershaders|background|wait>]\n"
+                "       [--texture-pack | --no-texture-pack] [--dump-textures | --no-dump-textures]\n"
+                "       [--fxaa | --no-fxaa] [--anisotropy <1|2|4|8|16>]\n"
+                "       [--texture-filter <game|smooth|sharp>] [--upscale-filter <filter>]\n"
+@@ -290,6 +293,72 @@ void TakeSysDirectory(int &argc, char **argv) {
+ }
+ #endif
+ 
++// Pictures a second for a frame rate setting above the game's 60, or 0 (as
++// many as the screen shows): never more than a screen here can show.
++double ScreenRate(int setting) {
++#ifdef __ANDROID__
++  // Phones show an app 60 a second unless it asks for more.
++  double rate = setting;
++  JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
++  jobject activity = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
++  if (activity) {
++    jclass cls = env->GetObjectClass(activity);
++    if (const jmethodID method = env->GetStaticMethodID(cls, "askForRate", "(F)F")) {
++      const float got = env->CallStaticFloatMethod(cls, method, static_cast<jfloat>(setting));
++      rate = setting == 0 ? got : std::min<double>(setting, got);
++    }
++    if (env->ExceptionCheck())
++      env->ExceptionClear();
++    env->DeleteLocalRef(cls);
++    env->DeleteLocalRef(activity);
++  }
++  return rate;
++#else
++  // Asked once, at the start: the video system isn't ours while the game runs.
++  // The main screen's, and the fastest one's (the window may be on that).
++  static const std::pair<double, double> screens = [] {
++    double main = 60, fastest = 0;
++#ifdef _WIN32
++    DISPLAY_DEVICEW device{};
++    device.cb = sizeof(device);
++    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &device, 0); ++i) {
++      DEVMODEW mode{};
++      mode.dmSize = sizeof(mode);
++      if (!(device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
++          !EnumDisplaySettingsW(device.DeviceName, ENUM_CURRENT_SETTINGS, &mode) ||
++          mode.dmDisplayFrequency <= 1)
++        continue;
++      fastest = std::max<double>(fastest, mode.dmDisplayFrequency);
++      if (device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)
++        main = mode.dmDisplayFrequency;
++    }
++#else
++    if (SDL_InitSubSystem(SDL_INIT_VIDEO)) {
++      int count = 0;
++      const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
++      if (SDL_DisplayID *displays = SDL_GetDisplays(&count)) {
++        for (int i = 0; i < count; ++i) {
++          const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(displays[i]);
++          if (!mode || mode->refresh_rate <= 1)
++            continue;
++          fastest = std::max<double>(fastest, mode->refresh_rate);
++          if (displays[i] == primary)
++            main = mode->refresh_rate;
++        }
++        SDL_free(displays);
++      }
++      SDL_QuitSubSystem(SDL_INIT_VIDEO);
++    }
++#endif
++    return std::pair{main, fastest};
++  }();
++  if (setting == 0)
++    return screens.first;
++  // Not known: as asked. (59.94 calls itself 59 on Windows, 143.9 is 143.)
++  return screens.second > 0 ? std::min<double>(setting, screens.second + 1) : setting;
++#endif
++}
++
+ // The picture settings as the runtime takes them.
+ void SetGraphics(const moderngekko::frontend::ConfigResult &config,
+                  moderngekko::GraphicsSettings &g) {
+@@ -315,6 +384,9 @@ void SetGraphics(const moderngekko::frontend::ConfigResult &config,
+   g.custom_textures = config.texture_pack;
+   g.dump_textures = config.dump_textures;
+   g.half_frame_rate = config.frame_rate == 30;
++  g.smooth_rate = config.frame_rate == 0 || config.frame_rate > 60
++                      ? ScreenRate(config.frame_rate)
++                      : 0;
+   g.shader_compile = config.shader_compile;
+   g.bloom = config.bloom == "high"     ? 3
+             : config.bloom == "medium" ? 2
+@@ -431,6 +503,7 @@ int RunMain(int argc, char **argv) {
+   std::string netplay_buffer;
+   std::vector<std::string> netplay_controllers;
+   [[maybe_unused]] bool from_menu = false;
++  bool restarted = false;  // from the in-game menu
+   bool netplay_browse = false;
+   std::optional<bool> netplay_listed;
+   std::string netplay_lobby_name;
+@@ -646,6 +719,8 @@ int RunMain(int argc, char **argv) {
+       netplay_lobby_name = value("--netplay-public");
+     } else if (arg == "--from-menu") {
+       from_menu = true;
++    } else if (arg == "--restarted") {
++      restarted = true;
+     } else if (arg == "--netplay-private") {
+       netplay_listed = false;
+     } else if (arg == "--netplay-port") {
+@@ -713,6 +788,9 @@ int RunMain(int argc, char **argv) {
+   config.audio.effects_volume = frontend_config.effects_volume;
+   config.audio.custom_music = frontend_config.custom_music;
+   config.intro_skip = frontend_config.skip_intro;
++  // Seen a moment ago.
++  if (restarted && config.intro_skip == "press")
++    config.intro_skip = "auto";
+   config.vibration = frontend_config.vibration;
+   config.stick_dead_zone = frontend_config.stick_dead_zone;
+   config.swap_sticks = frontend_config.swap_sticks;
+@@ -1026,7 +1104,10 @@ int RunMain(int argc, char **argv) {
+   }
+ #ifndef __ANDROID__
+   InstallPlayOnline(argc, argv);
+-  moderngekko::menu::SetRestart([argc, argv] { g_run_again = ArgumentsAlone(argc, argv); });
++  moderngekko::menu::SetRestart([argc, argv] {
++    g_run_again = ArgumentsAlone(argc, argv);
++    g_run_again->emplace_back("--restarted");
++  });
+ #else
+   moderngekko::menu::SetRestart([] { g_restart = true; });
+ #endif
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index cf70971..c7d967b 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -131,7 +131,7 @@ int QualityOf(const ConfigResult &c) {
+   for (int i = 0; i < static_cast<int>(std::size(kQualities)); ++i) {
+     const Quality &q = kQualities[i];
+     if (c.resolution == q.resolution && c.antialiasing == q.antialiasing && c.fxaa == q.fxaa &&
+-        c.anisotropy == q.anisotropy && c.frame_rate == q.frame_rate)
++        c.anisotropy == q.anisotropy && (c.frame_rate == 30) == (q.frame_rate == 30))
+       return i;
+   }
+   return -1;
+@@ -142,7 +142,9 @@ void SetQuality(ConfigResult &c, const Quality &q) {
+   c.antialiasing = q.antialiasing;
+   c.fxaa = q.fxaa;
+   c.anisotropy = q.anisotropy;
+-  c.frame_rate = q.frame_rate;
++  // More than 60 is the player's own choice, and stays.
++  if (q.frame_rate == 30 || c.frame_rate == 30)
++    c.frame_rate = q.frame_rate;
+ }
+ 
+ // A resolution's name.
+@@ -218,8 +220,18 @@ const std::vector<Setting> &PageSettings(Page page) {
+             {"stretch", "16:9 stretched to fill"}},
+            "Auto shows more of the playfield on screens wider than 16:9."),
+       Toggle("Fullscreen", &C::fullscreen, "Kept for the next start. Alt+Enter switches too.", kDesktop),
+-      PickNumber("Frame rate", &C::frame_rate, {{"60", "60"}, {"30", "30 (half the work)"}},
+-                 "30 is steadier on a slow graphics chip. The game's speed is the same."),
++      PickNumber("Frame rate", &C::frame_rate, {{"30", "30 (half the work)"},
++                  {"60", "60 (the game's own)"},
++                  {"90", "90"},
++                  {"120", "120"},
++                  {"144", "144"},
++                  {"165", "165"},
++                  {"180", "180"},
++                  {"240", "240"},
++                  {"0", "As many as the screen shows"}},
++                 "Above 60, everything is drawn again in between the game's frames: smoother, "
++                 "more work for the graphics chip. The game's speed is the same. Never more than "
++                 "your screen shows."),
+       Toggle("VSync", &C::vsync, "Wait for the display. Off can tear."),
+       Pick("Anti-aliasing", &C::antialiasing,
+            {{"off", "Off"},
+@@ -711,7 +723,7 @@ void SameLineIfFits(const char *button) {
+     ImGui::SameLine();
+ }
+ 
+-void DrawSongs(SettingsState &state, const fs::path &user_directory) {
++void DrawSongs(SettingsState &state, const fs::path &user_directory, bool on) {
+   const fs::path music = user_directory / "Music";
+   std::vector<std::string> picked;
+   bool menus = false;
+@@ -754,7 +766,8 @@ void DrawSongs(SettingsState &state, const fs::path &user_directory) {
+     ImGui::TextUnformatted("None yet: the game's own music plays");
+   } else {
+     const std::string count = std::to_string(state.songs.size()) +
+-                              (state.songs.size() == 1 ? " song" : " songs");
++                              (state.songs.size() == 1 ? " song" : " songs") +
++                              (on ? "" : " (off: tick Your own music to hear them)");
+     const float line = ImGui::GetFrameHeightWithSpacing();
+     ImGui::TextUnformatted(count.c_str());
+     ImGui::BeginChild("songs", ImVec2(0, line * std::min<float>(5, state.songs.size()) + line / 2),
+@@ -822,7 +835,7 @@ void SDLCALL OnPackPicked(void *, const char *const *files, int) {
+ }
+ #endif
+ 
+-void DrawTextures(SettingsState &state, const fs::path &user_directory) {
++void DrawTextures(SettingsState &state, const fs::path &user_directory, bool on) {
+   const fs::path folder = user_directory / "Textures";
+   std::error_code ec;
+ #ifdef __ANDROID__
+@@ -854,7 +867,8 @@ void DrawTextures(SettingsState &state, const fs::path &user_directory) {
+   if (state.textures == 0)
+     ImGui::TextUnformatted("None yet");
+   else
+-    ImGui::Text("%d texture%s", state.textures, state.textures == 1 ? "" : "s");
++    ImGui::Text("%d texture%s%s", state.textures, state.textures == 1 ? "" : "s",
++                on ? "" : " (off: tick Texture pack to use them)");
+ #ifdef __ANDROID__
+   if (ImGui::Button("Add a pack (.zip)..."))
+     SDL_ShowOpenFileDialog(OnPackPicked, nullptr, nullptr, nullptr, 0, nullptr, false);
+@@ -1168,9 +1182,9 @@ void DrawSettings(SettingsState &state, ConfigResult &config, const fs::path &us
+       Save(state, user_directory, config);
+ #endif
+     if (setting.kind == Setting::Kind::Songs)
+-      DrawSongs(state, user_directory);
++      DrawSongs(state, user_directory, config.custom_music);
+     if (setting.kind == Setting::Kind::Textures)
+-      DrawTextures(state, user_directory);
++      DrawTextures(state, user_directory, config.texture_pack);
+     if (setting.kind == Setting::Kind::Saves)
+       DrawSaves(state, config, user_directory);
+     if (DrawControl(setting, config))

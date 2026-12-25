@@ -928,3 +928,24 @@ Random input and damaged files (2026-12-25, ModernGekko/0074, dolphin/0043):
   ours is now.
 - save_backup.cpp reads a Wii's data.bin. Tested on ones Dolphin's code wrote,
   not one from a real Wii.
+
+More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, dolphin/0044):
+- VideoCommon/SmoothMotion.cpp: records each frame's GX commands (display lists
+  flattened, without the draw-done and token signals), matches its draws and
+  their elements with the last frame's, and replays them after the frame's XFB copy
+  with positions, colours, texture coordinates, matrices and projection part
+  of the way. No signals to the game and no writes to its memory while
+  replaying. The game draws its next frame before the last is on the screen,
+  so the pictures wait in a queue by frame (s_ready).
+- Replayed at 100%, the picture equals the game's own exactly (0 pixels differ) in play, drone
+  select and the title. The menus draw on top of a copy of the last frame (light
+  trails): Carried keeps and restores those copies, and marks the larger
+  textures Dolphin builds out of them.
+- Pacing measured with the game's clock slowed 25 to 50 times (software
+  rendering): 90, 120 and 144 within a few percent of even. Not measured on a real graphics chip.
+- ingame_menu.cpp: one width while it's open; the height glides.
+- Starts: the game's files were hashed twice at each one (350 MB): the hash is
+  kept in game/<id>/files.sha256 with the files' names, sizes and times. The
+  ubershaders compile while the game runs once a start knows the last run's
+  shaders. The game's loading runs unthrottled up to its first screen. From 14.7 s
+  to 1.1 s until the game runs here.

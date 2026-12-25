@@ -18,10 +18,10 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--aspect <shape>` | `aspect` | `auto` (default: true widescreen at the window's shape), `21:9` or any shape of 16:9 or wider, `16:9`, `4:3`, `stretch` |
 | `--scale <1-12>` | `resolution` | the internal resolution as a multiple of the Wii's 640x528 |
 | `--antialiasing <mode>` | `antialiasing` | `off`, `msaa2`, `msaa4` (default), `msaa8`, `ssaa2`, `ssaa4`, `ssaa8` |
-| `--texture-pack`, `--no-texture-pack` | `texture_pack` | texture packs in the `Textures` folder, default on |
+| `--texture-pack`, `--no-texture-pack` | `texture_pack` | texture packs in the `Textures` folder, default off |
 | `--dump-textures`, `--no-dump-textures` | `dump_textures` | saves the game's textures to `Dump/Textures`, default off |
 | `--fxaa`, `--no-fxaa` | `fxaa` | `true`, `false` |
-| `--frame-rate <n>` | `frame_rate` | `60` (default), `30`: every other frame is drawn, the game's speed is the same |
+| `--frame-rate <n>` | `frame_rate` | `60` (default), `61`-`500` or `screen`: pictures drawn in between the game's (never more than the screen shows), `30`: every other frame is drawn; the game's speed is the same |
 | `--shader-compile <mode>` | `shader_compile` | `ubershaders` (default), `background` (new effects are left out until their shader is ready), `wait` |
 | `--anisotropy <n>` | `anisotropy` | `1`, `2`, `4`, `8`, `16` (default) |
 | `--texture-filter <mode>` | `texture_filter` | `game` (default), `smooth`, `sharp` |
@@ -50,7 +50,7 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--sound <mode>` | `sound` | `stereo` (default), `headphones`, `surround`, `prologic` |
 | `--audio-output <output>` | `audio_output` | `native` (default), `dolphin` |
 | `--volume <n>` | `volume` | `0` to `100`, default `100` |
-| `--own-music`, `--no-own-music` | `own_music` | your own songs from the `Music` folder in place of the game's; default on |
+| `--own-music`, `--no-own-music` | `own_music` | your own songs from the `Music` folder in place of the game's; default off |
 | `--music-volume <n>` | `music_volume` | `0` to `100`, default `100` |
 | `--effects-volume <n>` | `effects_volume` | `0` to `100`, default `100` |
 | `--vibration <n>` | `vibration` | the gamepad's, `0` (off) to `100`, default `100` |

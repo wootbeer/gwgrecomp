@@ -207,7 +207,7 @@ Under `[Video]` in `config.ini`, or on the command line (see
 | `resolution` | `auto` (default: matches the window; phones start at `1280x720`), `1920x1080`, `2560x1440`, `3840x2160`... | The internal render size (Dolphin's integer scales of the Wii's 640x528). `--scale 1`-`12` sets the multiple directly. |
 | `antialiasing` | `off`, `msaa2`, `msaa4` (default), `msaa8`, `ssaa2`, `ssaa4`, `ssaa8` | Smooths the game's thin vector lines. SSAA also shades every sample: sharper, much heavier. |
 | `fxaa` | `false` (default), `true` | Edge smoothing on the finished picture, for weak GPUs instead of MSAA. |
-| `frame_rate` | `60` (default), `30` | `30` draws and shows every other frame: about half the work for the graphics chip, and steadier on a slow one than a rate that keeps dropping from 60. The game's speed is the same. |
+| `frame_rate` | `60` (default), `30`, any rate from 61 to 500, `screen` | Above 60: smoother motion, [below](#more-than-60-frames-a-second). `30` draws and shows every other frame: about half the work for the graphics chip, and steadier on a slow one than a rate that keeps dropping from 60. The game's speed is the same. |
 | `shader_compile` | `ubershaders` (default), `background` (phones start with it), `wait` | What is drawn while a new effect's shader is being made: the effect, by one big shader that is slow on weak chips; nothing, for a moment; or the picture waits. Advanced > New effects. |
 | `anisotropy` | `1`, `2`, `4`, `8`, `16` (default) | Anisotropic texture filtering. |
 | `texture_filter` | `game` (default), `smooth`, `sharp` | Force smooth (linear) or sharp (nearest) texture filtering. |
@@ -245,6 +245,28 @@ resolution=2560x1440
 antialiasing=msaa8
 bloom=low
 ```
+
+### More than 60 frames a second
+
+The game runs at 60 steps a second and draws one picture for each. With
+`frame_rate=120` (Display > Frame rate, in the launcher or in the game) the port
+draws pictures in between as well: it keeps the drawing commands of the
+last two frames, finds each line, shape and spark of one in the other, and
+has the graphics chip draw the scene again with everything part of the way.
+They're real pictures at full resolution, not guesses from finished ones, so
+nothing smears; what has no partner (it just appeared) shows up with its own
+frame.
+
+- Any rate works, also ones that aren't a multiple of 60 (90, 144, 165).
+  `frame_rate=screen` takes the screen's. It is never more than the screen shows.
+- The game itself is untouched: speed, controls, scores, saves and online games
+  are the same, and the players of one game can each use their own rate.
+- What you see is up to one game frame (a 60th of a second) later, as with any
+  in-between pictures.
+- Each picture is another drawing of the scene for the graphics chip. When the PC can't keep
+  up, there are fewer of them for a while and the game keeps its speed.
+- It works with every backend, on Android too (on a phone with a fast
+  screen), and not together with Lossless Scaling's.
 
 ### Frame generation (Lossless Scaling)
 
@@ -348,7 +370,7 @@ opens.
 | `volume=` | 0-100, everything (default 100) |
 | `music_volume=` | 0-100, the music (native output) |
 | `effects_volume=` | 0-100, everything but the music (native output) |
-| `own_music=` | `true` (default) or `false`: your own songs in place of the game's music (native output) |
+| `own_music=` | `false` (default) or `true`: your own songs in place of the game's music (native output) |
 
 The launcher has the three as sliders.
 
@@ -372,7 +394,7 @@ saves go") with a `README.txt`. Put `.mp3`, `.ogg`, `.flac` or `.wav` files in:
   other name counts as one for the levels.
 
 They play at the volume the game gives its music, from the next time a track
-starts; tracks without a song keep the game's. Turn it off or on under
+starts; tracks without a song keep the game's. It is off at first: turn it on under
 Settings, Sound: **Your own music**. It changes nothing for other players
 online.
 
@@ -382,6 +404,9 @@ The Wii Remote safety screens and the logos are skipped when you press any
 button (`skip_intro=press`, the default). `skip_intro=auto` skips them
 without a press; `skip_intro=off` shows them all as on the Wii. It goes in
 `config.ini`, or use `--skip-intro` for one run.
+
+The game's loading before them runs as fast as the PC can go, without sound.
+The log's `start:` line says how long a start took.
 
 ## Where settings and saves go
 
@@ -440,11 +465,13 @@ hacks) is left out.
   Play. File 1 is `user/Wii` and `user/StateSaves`, file 2 `user/Wii-2` and
   `user/StateSaves-2`, and so on. A hosted online game uses the host's
   current file.
-- **Restart the game:** in the in-game menu, for the settings that need it.
+- **Restart the game:** in the in-game menu, for the settings that need it. It goes
+  to the title by itself, past the screens you saw a moment ago.
 - **Texture packs:** unpack one into `user/Textures`, in a folder of any name
   (Android: Display > Textures > Add a pack, a zip). Dolphin's format: PNG or
-  DDS files named `tex1_...`. Display > Texture pack turns them off and on, also
-  while playing. To make one, Advanced > Save the game's textures writes each
+  DDS files named `tex1_...`. Tick Display > Texture pack to
+  use them (off at first; also
+  while playing). To make one, Advanced > Save the game's textures writes each
   texture the game shows to `user/Dump/Textures`; change the picture and keep
   the name.
 - **Android logs:** long-press the app icon > Share log. After a crash the app
