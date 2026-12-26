@@ -125,6 +125,23 @@ Build steps are in [README.md](README.md).
   Android's launcher built for Linux at a phone's scale (2400x1080, 2.75x):
   layout, pages, Play handing over to the runner.
 
+## Gaps found against the sibling ports (2026-12-26, not yet run on a device)
+
+- **Window lost on the way to the background** (ortarecomp ef8fcf0): the renderer
+  tried to make a swap chain without a window, then drew with none, and never came
+  back. It now draws nothing until the next window (dolphin/0050); the window is
+  also taken when Android swaps it without a pause. Reproduced on Linux with a
+  stand-in Vulkan library: before, no picture ever again; after, back 15 of 15 times.
+- **Fast cores**: without performance hints, all the game's threads were kept on
+  the one fastest core of chips that have just one (Snapdragon 8, Exynos, Tensor).
+  Now the next kind of core too, so there are at least two.
+- **Frame rates above 60**: the window always asked for a 60 Hz screen; it now asks
+  for the rate in the settings.
+- **Custom drivers on Mali and Xclipse** were offered, but Dolphin loaded them on
+  Adreno only and said nothing.
+- Not needed here: ortarecomp's Mali pipeline fixes (its interpreter shaders never
+  finished compiling; phones here build each scene's own shaders in the background).
+
 ## Step 5 so far (performance, not yet measured on a device)
 
 - Frame pacing hints from warecomp (`src/game/perf.cpp`, measured there on

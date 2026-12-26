@@ -83,7 +83,7 @@ code gives the same results on both (tested with an ARM emulator); not yet tried
 game runs in step, so a phone below full speed slows everyone down. In netplay every player skips the safety
 and logo screens, the same way on every device. See PLAN.md, "Netplay".
 
-## GPU drivers (Snapdragon)
+## GPU drivers
 
 On phones and handhelds with an Adreno GPU (Snapdragon), **Advanced > GPU driver** can load a
 custom Vulkan driver, such as a Turnip build, in place of the phone's own; newer drivers often
@@ -94,10 +94,12 @@ through libadrenotools, as in Dolphin's own app.
 
 If the game shows no picture with it (the app closes, or the screen stays black and you close
 it), the next start goes back to the phone's own driver and the launcher says so. **Remove**
-deletes the chosen driver. The row isn't shown on other GPUs (Mali and others), which can't
-load custom drivers. It needs the Vulkan backend.
+deletes the chosen driver. It needs the Vulkan backend. Drivers made for Mali and Samsung's
+Xclipse GPUs can be added the same way, but none has been tried here.
 
 ## Logs
+
+Without a computer: hold the app's icon and choose **Share log** to send the latest run's log.
 
 `adb logcat -s moderngekko` shows the game's log, with a line every 10 seconds of play: the
 frame rate, the longest frame, how many took over 50 ms and the busiest threads. That is what

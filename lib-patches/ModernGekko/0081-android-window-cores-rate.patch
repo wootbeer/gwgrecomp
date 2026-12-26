@@ -1,0 +1,134 @@
+diff --git a/src/runtime/android_perf.cpp b/src/runtime/android_perf.cpp
+index 3464a17..5151138 100644
+--- a/src/runtime/android_perf.cpp
++++ b/src/runtime/android_perf.cpp
+@@ -219,7 +219,7 @@ namespace {
+     Hint hint;
+ 
+     // --- The fast cores: where performance hints aren't supported, the threads the frames depend on
+-    // are kept on the phone's fastest cores (the ones with the highest top clock), so Android doesn't
++    // are kept on the phone's fastest cores (by top clock, at least two), so Android doesn't
+     // park them on its slow ones. Only where the cores differ; a thread already moved stays moved. ---
+     struct FastCores {
+         bool looked_up = false;
+@@ -247,8 +247,25 @@ namespace {
+                 }
+                 std::fclose(f);
+             }
++            // The fastest kind alone is one core on most flagship chips (Snapdragon 8, Exynos,
++            // Tensor), too few for the game, GPU and audio threads: then the next kind too.
++            long lowest = best;
++            for (;;) {
++                const auto fast = std::count_if(cpus.begin(), cpus.end(),
++                    [&](const auto& c) { return c.second >= lowest; });
++                if (fast >= 2 || fast == (long)cpus.size()) {
++                    break;
++                }
++                long next = 0;
++                for (const auto& [cpu, khz] : cpus) {
++                    if (khz < lowest) {
++                        next = std::max(next, khz);
++                    }
++                }
++                lowest = next;
++            }
+             for (const auto& [cpu, khz] : cpus) {
+-                if (khz == best) {
++                if (khz >= lowest) {
+                     CPU_SET(cpu, &set);
+                     count++;
+                     list += (list.empty() ? "" : ",") + std::to_string(cpu);
+@@ -258,7 +275,8 @@ namespace {
+                 count = 0; // all alike (or unknown): nothing to do
+                 return;
+             }
+-            std::printf("[GWG] fast cores: cpu %s of %zu (%ld MHz)\n", list.c_str(), cpus.size(), best / 1000);
++            std::printf("[GWG] fast cores: cpu %s of %zu (%ld to %ld MHz)\n", list.c_str(), cpus.size(),
++                lowest / 1000, best / 1000);
+             std::fflush(stdout);
+         }
+ 
+diff --git a/src/runtime/platform_android.cpp b/src/runtime/platform_android.cpp
+index 17ff459..076add2 100644
+--- a/src/runtime/platform_android.cpp
++++ b/src/runtime/platform_android.cpp
+@@ -13,6 +13,7 @@
+ #include "Core/Core.h"
+ #include "Core/System.h"
+ #include "VideoCommon/Present.h"
++#include "VideoCommon/SmoothMotion.h"
+ 
+ #include <SDL3/SDL.h>
+ #include <android/native_window.h>
+@@ -66,16 +67,18 @@ public:
+         m_window_focus = false;
+       }
+       if (m_foreground.exchange(false)) {
+-        void *surface = Surface();
+-        if (surface != m_surface && g_presenter) {
+-          m_surface = surface;
+-          RequestFrameRate(surface);
+-          g_presenter->ChangeSurface(surface);
+-        }
++        TakeNewSurface();
+         if (m_was_running)
+           Core::SetState(system, Core::State::Running);
+         m_window_focus = true;
+       }
++      if (m_window_focus) {
++        // Android can also replace the window without a trip to the background.
++        TakeNewSurface();
++        // The frame rate setting can change in the in-game menu.
++        if (WantedRate() != m_asked_rate)
++          RequestFrameRate(m_surface);
++      }
+       std::this_thread::sleep_for(std::chrono::milliseconds(5));
+     }
+   }
+@@ -90,16 +93,34 @@ public:
+   }
+ 
+ private:
++  // The renderer waits without a window until it is given the next one.
++  void TakeNewSurface() {
++    void *surface = Surface();
++    if (!surface || surface == m_surface || !g_presenter)
++      return;
++    m_surface = surface;
++    RequestFrameRate(surface);
++    g_presenter->ChangeSurface(surface);
++  }
++
+   // The game draws 60 frames a second: on a 90 or 120 Hz screen, Android may
+   // then run the display at 60 (or keep a multiple), so the frames are paced
+-  // evenly instead of judder at 90 Hz.
+-  static void RequestFrameRate(void *surface) {
++  // evenly instead of judder at 90 Hz. With a frame rate setting above 60, the
++  // screen has to run at that instead.
++  static float WantedRate() {
++    const double smooth = SmoothMotion::Rate();
++    return smooth > 60 ? static_cast<float>(smooth) : 60.0f;
++  }
++
++  void RequestFrameRate(void *surface) {
++    m_asked_rate = WantedRate();
+     if (!surface)
+       return;
+     const int result = ANativeWindow_setFrameRate(
+-        static_cast<ANativeWindow *>(surface), 60.0f,
++        static_cast<ANativeWindow *>(surface), m_asked_rate,
+         ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+-    SDL_Log("surface frame rate 60 Hz: %s", result == 0 ? "requested" : "not supported");
++    SDL_Log("surface frame rate %.0f Hz: %s", m_asked_rate,
++            result == 0 ? "requested" : "not supported");
+   }
+ 
+   void *Surface() const {
+@@ -131,6 +152,7 @@ private:
+ 
+   SDL_Window *m_window = nullptr;
+   void *m_surface = nullptr;
++  float m_asked_rate = 0;
+   bool m_was_running = false;
+   std::atomic<bool> m_quit{false};
+   std::atomic<bool> m_background{false};

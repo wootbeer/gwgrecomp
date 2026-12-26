@@ -1,0 +1,115 @@
+diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+index 289400e..b1ce97d 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+@@ -256,6 +256,16 @@ bool VKGfx::BindBackbuffer(const ClearColor& clear_color)
+     }
+   }
+ 
++#if defined(ANDROID) || defined(GWG_TEST_SURFACE_LOST)
++  // Android takes the window away just before the app hears that it is in the background. A new
++  // swap chain can't be made without it: draw nothing until ChangeSurface brings the next window.
++  if (res == VK_ERROR_SURFACE_LOST_KHR)
++  {
++    m_swap_chain->ForgetCurrentImage();
++    return false;
++  }
++#endif
++
+   if (res != VK_SUCCESS)
+   {
+     // Execute cmdbuffer before resizing, as the last frame could still be presenting.
+@@ -287,6 +297,12 @@ bool VKGfx::BindBackbuffer(const ClearColor& clear_color)
+       {
+         INFO_LOG_FMT(VIDEO, "Swapchain still out of date, will try again next frame...");
+       }
++#if defined(ANDROID) || defined(GWG_TEST_SURFACE_LOST)
++      else if (res == VK_ERROR_SURFACE_LOST_KHR)
++      {
++        INFO_LOG_FMT(VIDEO, "The window is gone, waiting for the next one...");
++      }
++#endif
+       else
+       {
+         PanicAlertFmt("Failed to grab image from swap chain: {:#010X} {}", std::to_underlying(res),
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+index 8bd1079..5f88540 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+@@ -527,6 +527,13 @@ void SwapChain::DestroySwapChain()
+ 
+ VkResult SwapChain::AcquireNextImage()
+ {
++  // None after a failed RecreateSwapChain or RecreateSurface.
++  if (m_swap_chain == VK_NULL_HANDLE)
++  {
++    ForgetCurrentImage();
++    return VK_ERROR_SURFACE_LOST_KHR;
++  }
++
+   VkResult res = vkAcquireNextImageKHR(g_vulkan_context->GetDevice(), m_swap_chain, UINT64_MAX,
+                                        g_command_buffer_mgr->GetCurrentCommandBufferSemaphore(),
+                                        VK_NULL_HANDLE, &m_current_swap_chain_image_index);
+@@ -544,7 +551,12 @@ bool SwapChain::ResizeSwapChain()
+   DestroySwapChainImages();
+   if (!CreateSwapChain() || !SetupSwapChainImages())
+   {
++#if defined(ANDROID) || defined(GWG_TEST_SURFACE_LOST)
++    // The window has just gone (see VKGfx::BindBackbuffer).
++    ERROR_LOG_FMT(VIDEO, "No swap chain: waiting for the next window");
++#else
+     PanicAlertFmt("Failed to re-configure swap chain images, this is fatal (for now)");
++#endif
+     return false;
+   }
+ 
+@@ -557,7 +569,12 @@ bool SwapChain::RecreateSwapChain()
+   DestroySwapChain();
+   if (!CreateSwapChain() || !SetupSwapChainImages())
+   {
++#if defined(ANDROID) || defined(GWG_TEST_SURFACE_LOST)
++    // The window has just gone (see VKGfx::BindBackbuffer).
++    ERROR_LOG_FMT(VIDEO, "No swap chain: waiting for the next window");
++#else
+     PanicAlertFmt("Failed to re-configure swap chain images, this is fatal (for now)");
++#endif
+     return false;
+   }
+ 
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.h b/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
+index 17334db..5a44067 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
+@@ -39,6 +39,8 @@ public:
+   u32 GetHeight() const { return m_height; }
+   u32 GetCurrentImageIndex() const { return m_current_swap_chain_image_index; }
+   bool IsCurrentImageValid() const { return m_current_swap_chain_image_is_valid; }
++  // The surface is gone: nothing to draw to until RecreateSurface.
++  void ForgetCurrentImage() { m_current_swap_chain_image_is_valid = false; }
+   size_t GetSwapChainImageCount() const { return m_swap_chain_images.size(); }
+   VkImage GetCurrentImage() const
+   {
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanLoader.cpp b/Source/Core/VideoBackends/Vulkan/VulkanLoader.cpp
+index a761a81..e65f338 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanLoader.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VulkanLoader.cpp
+@@ -247,16 +247,11 @@ void LogVulkanResult(Common::Log::LogLevel level, const char* func_name, const i
+ }
+ 
+ #ifdef ANDROID
+-static bool CheckKgslPresent()
+-{
+-  constexpr auto KgslPath{"/dev/kgsl-3d0"};
+-
+-  return access(KgslPath, F_OK) == 0;
+-}
+-
++// Not only on Adreno (/dev/kgsl-3d0): there are drivers for Mali and Samsung's Xclipse too. One that
++// doesn't load leaves the phone's own.
+ bool SupportsCustomDriver()
+ {
+-  return android_get_device_api_level() >= 28 && CheckKgslPresent();
++  return android_get_device_api_level() >= 28;
+ }
+ #endif
+ 
