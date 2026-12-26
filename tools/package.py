@@ -16,6 +16,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -71,6 +72,54 @@ def runtime_dlls():
         print("WARNING: Visual C++'s redistributable DLLs weren't found: players need Microsoft's "
               "Visual C++ Redistributable installed")
     return found
+
+
+def imported_dlls(path):
+    """Windows: the DLLs a program or DLL names, those loaded late included."""
+    data = path.read_bytes()
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[:2] != b"MZ" or data[pe:pe + 4] != b"PE\0\0":
+        sys.exit(f"error: {path} is not a Windows program")
+    count, optional = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+    head = pe + 24
+    directories = head + (112 if struct.unpack_from("<H", data, head)[0] == 0x20B else 96)
+    sections = [struct.unpack_from("<IIII", data, head + optional + 40 * i + 8) for i in range(count)]
+
+    def at(rva):
+        for size, start, raw_size, raw in sections:
+            if start <= rva < start + max(size, raw_size):
+                return rva - start + raw
+        sys.exit(f"error: {path.name}: its list of DLLs can't be read")
+
+    names = set()
+    for index, entry, field in ((1, 20, 12), (13, 32, 4)):  # imports, delayed imports
+        rva = struct.unpack_from("<I", data, directories + 8 * index)[0]
+        offset = at(rva) if rva else 0
+        while rva and (name := struct.unpack_from("<I", data, offset + field)[0]):
+            start = at(name)
+            names.add(data[start:data.index(b"\0", start)].decode("ascii").lower())
+            offset += entry
+    return names
+
+
+# Not part of Windows, though a PC with games or compilers often has them.
+NOT_WINDOWS = re.compile(r"^(msvc[pr]\d|vcruntime|vccorlib|concrt|vcomp|mfc|atl\d|ucrtbased|libomp|clang_rt"
+                         r"|d3dx|xinput1_3|xaudio2_[0-7]\.|x3daudio|openal|sdl)")
+
+
+def check_dlls(paths):
+    """Windows: every DLL is packed or comes with Windows itself."""
+    packed = {p.name.lower() for p in paths}
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    others = set()
+    for path in paths:
+        for dll in sorted(imported_dlls(path) - packed):
+            part_of_windows = dll.startswith(("api-ms-win-", "ext-ms-")) or (system / dll).is_file()
+            if NOT_WINDOWS.match(dll) or not part_of_windows:
+                sys.exit(f"error: {path.name} needs {dll}, which isn't packed and doesn't come with Windows")
+            others.add(dll)
+    print("packed DLLs: " + ", ".join(sorted(n for n in packed if n.endswith(".dll"))))
+    print("from Windows itself: " + ", ".join(sorted(others)))
 
 
 def tree(folder, name):
@@ -144,7 +193,9 @@ def main():
     for src, _ in programs:
         if not src.is_file():
             sys.exit(f"error: {src} is missing; run the tools step first")
-    if not WINDOWS:
+    if WINDOWS:
+        check_dlls([src for src, _ in programs])
+    else:
         programs = [(stripped(src, work), arc) for src, arc in programs]
         libs = needed_libs([src for src, _ in programs])
         programs += libs
