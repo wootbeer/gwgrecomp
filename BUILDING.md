@@ -393,6 +393,25 @@ saves go") with a `README.txt`. Put `.mp3`, `.ogg`, `.flac` or `.wav` files in:
   `Loop 1` to `Loop 8`. A number may follow (`Title 2.mp3`). A song with any
   other name counts as one for the levels.
 
+Which planets play which track goes by the start of their names (from the game's
+`Level/Galaxy.bin`; the co-op planets, ending in -ama, too):
+
+| Track | Planets |
+|-|-|
+| `Loop 1` | MIN..., FLI..., Trainer Duo |
+| `Loop 2` | ORB... |
+| `Loop 3` | SUR..., VAR... |
+| `Loop 4` | CLA..., ZOO..., Trainer Eis |
+| `Loop 5` | ROC... |
+| `Loop 6` | MAS..., VIR... |
+| `Loop 7` | LOS..., POR... |
+| `Loop 8` | BAT... |
+
+`Evolved` is Retro Evolved, `Title` the title screen and main menus, `Mission
+Select` the galaxy map and `Co-op` some of the multiplayer modes. `Theme`,
+`Galaxy`, `In Game 1` and `In Game 2` are on the disc, but the game's program
+doesn't name them.
+
 They play at the volume the game gives its music, from the next time a track
 starts; tracks without a song keep the game's. It is off at first: turn it on under
 Settings, Sound: **Your own music**. It changes nothing for other players

@@ -1,0 +1,85 @@
+diff --git a/src/runtime/custom_music.cpp b/src/runtime/custom_music.cpp
+index 75b5910..eedec57 100644
+--- a/src/runtime/custom_music.cpp
++++ b/src/runtime/custom_music.cpp
+@@ -27,6 +27,7 @@
+ #include <deque>
+ #include <fstream>
+ #include <map>
++#include <iterator>
+ #include <mutex>
+ #include <optional>
+ #include <random>
+@@ -374,25 +375,59 @@ void Run(State& s)
+   }
+ }
+ 
++constexpr const char* kReadmeStart =
++    "Your own music in the game\n"
++    "==========================\n\n"
++    "Put songs here (.mp3, .ogg, .flac or .wav). They play in place of the game's\n"
++    "music, at its volume, from the next time a track starts.\n\n"
++    "  Levels/   play in the levels, in a random order\n"
++    "  Menus/    play in the menus\n\n"
++    "For one of the game's tracks only, name a song (or a folder of songs) after it,\n"
++    "right here in Music. A number may follow: \"Title.mp3\", \"Title 2.mp3\".\n\n";
++constexpr const char* kReadmeEnd =
++    "\nTracks without a song of their own keep the game's music.\n"
++    "Turn all of it off or on in Settings, Sound: Your own music.\n";
++
++// Where each plays: a planet's music is in the game's Level/Galaxy.bin.
++constexpr const char* kReadmeTracks =
++    "  Title            the title screen and the main menus\n"
++    "  Mission Select   the galaxy map\n"
++    "  Evolved          Retro Evolved\n"
++    "  Co-op            some of the multiplayer modes (not the co-op planets)\n"
++    "  Rock Remix\n\n"
++    "The planets go by the start of their names:\n\n"
++    "  Loop 1   MIN..., FLI... and Trainer Duo\n"
++    "  Loop 2   ORB...\n"
++    "  Loop 3   SUR... and VAR...\n"
++    "  Loop 4   CLA..., ZOO... and Trainer Eis\n"
++    "  Loop 5   ROC...\n"
++    "  Loop 6   MAS... and VIR...\n"
++    "  Loop 7   LOS... and POR...\n"
++    "  Loop 8   BAT...\n\n"
++    "So \"Loop 4.mp3\" plays on Claeis, Claduo, Zooeis and the others like them. The\n"
++    "co-op planets, whose names end in -ama, go by the same list.\n\n"
++    "On the disc too, but the game doesn't seem to play them: Theme, Galaxy,\n"
++    "In Game 1 and In Game 2.\n";
++
+ void WriteReadme(const fs::path& folder)
+ {
+   const fs::path path = folder / "README.txt";
+   std::error_code error;
+   if (fs::exists(path, error))
+-    return;
++  {
++    // The first version, with only the names, makes way; one with anything
++    // changed in it is the player's.
++    std::string first = kReadmeStart;
++    for (const Track& track : kTracks)
++      first += std::string("  ") + track.name + '\n';
++    first += kReadmeEnd;
++    std::ifstream file(path);
++    const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++    if (text != first)
++      return;
++  }
+   std::ofstream file(path);
+-  file << "Your own music in the game\n"
+-          "==========================\n\n"
+-          "Put songs here (.mp3, .ogg, .flac or .wav). They play in place of the game's\n"
+-          "music, at its volume, from the next time a track starts.\n\n"
+-          "  Levels/   play in the levels, in a random order\n"
+-          "  Menus/    play in the menus\n\n"
+-          "For one of the game's tracks only, name a song (or a folder of songs) after it,\n"
+-          "right here in Music. A number may follow: \"Title.mp3\", \"Title 2.mp3\".\n\n";
+-  for (const Track& track : kTracks)
+-    file << "  " << track.name << '\n';
+-  file << "\nTracks without a song of their own keep the game's music.\n"
+-          "Turn all of it off or on in Settings, Sound: Your own music.\n";
++  file << kReadmeStart << kReadmeTracks << kReadmeEnd;
+ }
+ }  // namespace
+ 
