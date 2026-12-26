@@ -976,3 +976,11 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   takes 3.4 ms at most here.
 - The Linux profiler read the game's state after it was freed when closing
   during a report.
+- Glow (ModernGekko/0079): too strong for the owner. The added light is now
+  0.18 / 0.38 / 0.7 (was 0.5 / 1.0 / 1.7), so High is under the old Medium.
+  The picture shader's file has its hash in its name: with two names in turn,
+  two changes between frames kept the old one.
+- The Linux package: bzip2, liblzma and zstd are built in (Fedora has no
+  libbz2.so.1.0), libbluetooth goes along in lib/, and package.py stops at any
+  library that isn't on every desktop. Checked in clean Fedora 42, Debian 13 and Arch
+  containers.

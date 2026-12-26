@@ -1,0 +1,80 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 9296e5f..ef1b401 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -948,29 +948,37 @@ void SetPicture(const GraphicsSettings& g)
+                     static_cast<OutputResamplingMode>(*g.output_resampling));
+   if (g.vsync)
+     Config::SetBase(Config::GFX_VSYNC, *g.vsync);
+-  // The picture pass: written to <user>/Shaders with the settings filled in
+-  // (rewritten only when they change, so its compiled form is reused). The
+-  // renderer reloads it when its name changes, so a change made while the
+-  // game runs goes to the other of two files.
++  // The picture pass: written to <user>/Shaders with the settings filled in.
++  // The renderer reloads it when its name changes, so each has a name of its
++  // own: one used again for other settings could be taken for the old one.
+   std::string post_shader;
+   if (picture::Wanted(g))
+   {
+-    static int which = 0;
+     const std::string dir = File::GetUserPath(D_SHADERS_IDX);
+-    const auto name = [] {
+-      return std::string(picture::kPictureShaderName) + (which == 1 ? "-2" : "");
+-    };
+     const std::string source = picture::ShaderSource(g);
++    u64 hash = 0xcbf29ce484222325;  // FNV-1a
++    for (const char c : source)
++      hash = (hash ^ static_cast<u8>(c)) * 0x100000001b3;
++    post_shader = fmt::format("{}-{:016x}", picture::kPictureShaderName, hash);
++    if (Core::GetState(Core::System::GetInstance()) == Core::State::Uninitialized)
++    {
++      // Those of other settings, before the game starts.
++      std::error_code ec;
++      for (const auto& entry : std::filesystem::directory_iterator(StringToPath(dir), ec))
++      {
++        const std::string name = PathToString(entry.path().filename());
++        if (name.starts_with(picture::kPictureShaderName) && name.ends_with(".glsl") &&
++            name != post_shader + ".glsl")
++          File::Delete(PathToString(entry.path()), File::IfAbsentBehavior::NoConsoleWarning);
++      }
++    }
+     std::string existing;
+-    File::ReadFileToString(dir + name() + ".glsl", existing);
++    File::ReadFileToString(dir + post_shader + ".glsl", existing);
+     if (existing != source)
+     {
+-      if (Core::GetState(Core::System::GetInstance()) != Core::State::Uninitialized)
+-        which = 1 - which;
+       File::CreateFullPath(dir);
+-      File::WriteStringToFile(dir + name() + ".glsl", source);
++      File::WriteStringToFile(dir + post_shader + ".glsl", source);
+     }
+-    post_shader = name();
+   }
+   const bool glow = g.bloom != 0 && !post_shader.empty();
+   Glow::g_settings.spread = static_cast<float>(g.glow_spread);
+diff --git a/src/runtime/picture_shader.hpp b/src/runtime/picture_shader.hpp
+index 32c76e3..800986f 100644
+--- a/src/runtime/picture_shader.hpp
++++ b/src/runtime/picture_shader.hpp
+@@ -1,6 +1,6 @@
+ // The runtime's post-processing pass (Dolphin's post-processing shader
+ // format): edge smoothing (FXAA), extra glow, color correction and a CRT
+-// look. Written to <user>/Shaders/<kPictureShaderName>.glsl at start with
++// look. Written to <user>/Shaders/<kPictureShaderName>-<its hash>.glsl with
+ // the settings filled in as constants.
+ #pragma once
+ 
+@@ -31,9 +31,9 @@ inline std::string ShaderSource(const GraphicsSettings& g)
+       "// Written by the runtime from its picture settings: changes here are\n"
+       "// overwritten at the next start.\n";
+   s += "#define PIC_FXAA " + std::string(g.fxaa ? "1" : "0") + "\n";
+-  s += "#define PIC_BLOOM " + number(g.bloom == 3   ? 1.7 :
+-                                           g.bloom == 2 ? 1.0 :
+-                                           g.bloom == 1 ? 0.5 :
++  s += "#define PIC_BLOOM " + number(g.bloom == 3   ? 0.7 :
++                                           g.bloom == 2 ? 0.38 :
++                                           g.bloom == 1 ? 0.18 :
+                                                           0.0) + "\n";
+   s += "#define PIC_SHARPEN " + number(g.sharpen / 100.0) + "\n";
+   s += "#define PIC_SCANLINES " + std::string(g.scanlines ? "1" : "0") + "\n";

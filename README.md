@@ -46,7 +46,10 @@ You need your own disc image of Geometry Wars: Galaxies (USA), RGLE7D
 
 ## Installing a release
 Unpack it, start `gwgrecomp` and pick your disc image. Its files are unpacked
-once, then Play starts the game. There is nothing to compile. (No release is
+once, then Play starts the game. There is nothing to compile. Nothing else
+needs installing: Windows' C++ runtime comes with it, and on Linux and the
+Steam Deck it uses what a desktop system has (glibc 2.38 or newer: Ubuntu
+24.04, Debian 13, Fedora 39 and later). (No release is
 out yet.)
 
 ### Slow phone or PC

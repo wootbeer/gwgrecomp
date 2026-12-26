@@ -86,6 +86,34 @@ def stripped(path, work):
     return out
 
 
+# What every desktop Linux (and SteamOS) has: the C and C++ libraries, the
+# window system, sound and the graphics driver's loader.
+SYSTEM_LIBS = re.compile(
+    r"^(ld-linux.*|lib(c|m|dl|rt|pthread|gcc_s|stdc\+\+|asound|pulse|udev|EGL|GL|X11|Xi|Xrandr|Xext"
+    r"|wayland-client|wayland-cursor|wayland-egl|xkbcommon))\.so[.0-9]*$")
+# Not on every one: goes along in lib/, where the programs look first.
+OWN_LIBS = re.compile(r"^libbluetooth\.so[.0-9]*$")
+
+
+def needed_libs(paths):
+    """Linux: the libraries to pack. One of neither kind stops the packing."""
+    found = {}
+    for path in paths:
+        text = subprocess.run(["objdump", "-p", str(path)], capture_output=True, text=True, check=True).stdout
+        where = subprocess.run(["ldd", str(path)], capture_output=True, text=True).stdout
+        for lib in re.findall(r"NEEDED\s+(\S+)", text):
+            if SYSTEM_LIBS.match(lib):
+                continue
+            place = re.search(rf"^\s*{re.escape(lib)} => (/\S+)", where, re.MULTILINE)
+            if not OWN_LIBS.match(lib) or not place:
+                sys.exit(f"error: {path.name} needs {lib}, which not every Linux has; "
+                         "configure again with the bundled one (make tools)")
+            if "$ORIGIN/lib" not in text:
+                sys.exit(f"error: {path.name} doesn't look in lib/ for {lib}; run make tools again")
+            found[lib] = Path(place[1]).resolve()
+    return [(src, f"lib/{lib}") for lib, src in sorted(found.items())]
+
+
 def check_glibc(paths):
     need = (0, 0)
     for path in paths:
@@ -118,6 +146,8 @@ def main():
             sys.exit(f"error: {src} is missing; run the tools step first")
     if not WINDOWS:
         programs = [(stripped(src, work), arc) for src, arc in programs]
+        libs = needed_libs([src for src, _ in programs])
+        programs += libs
         check_glibc([src for src, _ in programs])
 
     readme = work / "README.txt"
