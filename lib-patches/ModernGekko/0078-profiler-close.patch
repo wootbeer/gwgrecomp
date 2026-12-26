@@ -1,0 +1,19 @@
+diff --git a/src/runtime/profiler.cpp b/src/runtime/profiler.cpp
+index 9367561..7213370 100644
+--- a/src/runtime/profiler.cpp
++++ b/src/runtime/profiler.cpp
+@@ -1000,10 +1000,11 @@ std::string Run(int milliseconds)
+             w.guest = reinterpret_cast<const CPUState*>(p);
+         }
+       }
+-      if (w.guest != nullptr)
++      // (A copy: the game can close meanwhile, and its state with it.)
++      if (const CPUState* const st = CopyOfState(reinterpret_cast<uintptr_t>(w.guest)))
+       {
+-        s.guest_pc = w.guest->pc;
+-        s.guest_lr = w.guest->lr;
++        s.guest_pc = st->pc;
++        s.guest_lr = st->lr;
+       }
+       w.samples.push_back(s);
+     }

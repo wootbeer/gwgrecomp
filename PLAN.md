@@ -967,3 +967,12 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   The counter, the title and the log's performance line count all pictures; the
   log says what was chosen and what the screen allows.
 - Start + Select opens the in-game menu.
+- Slow with many particles (ModernGekko/0078, dolphin/0047): the owner's
+  profile showed the video thread in SmoothMotion's matching. It compared
+  each element with a wide band of the last frame's: up to 20 ms a frame. The
+  game keeps its lists in order, so both are walked together now, looking
+  around only where they stop agreeing. On 1350 recorded lists: 99.9% of the
+  same pairs, at most 1.0 ms (16.6 before). With 40,000 elements the whole step
+  takes 3.4 ms at most here.
+- The Linux profiler read the game's state after it was freed when closing
+  during a report.

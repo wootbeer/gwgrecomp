@@ -1,0 +1,325 @@
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index 818de1d..941caf7 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -13,6 +13,7 @@
+ #include <deque>
+ #include <mutex>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ #include "Common/CommonTypes.h"
+@@ -387,208 +388,164 @@ float Scale(const Run& run)
+   return std::isfinite(scale) ? std::max(scale, 1e-6f) : 1.0f;
+ }
+ 
+-// Pairs up the elements of two runs, both in order, with the least cost.
++// Pairs up the elements of two runs, both in order. The game keeps its lists
++// in order: from one frame to the next a few elements go here and there, and
++// now and then a block of new ones comes in. So both lists are walked
++// together, with a look around only where they stop agreeing.
+ class Aligner
+ {
+ public:
+-  // A new frame: how much it may compare in all (a few ms at the most).
+-  void Begin() { m_budget = 3'000'000; }
++  // A new frame: how many comparisons it may take in all to look around (a ms
++  // or so); straight on after that.
++  void Begin() { m_budget = 200'000; }
+ 
+   void Align(const Element* before, u32 count_before, const Element* now, u32 count_now,
+              float scale)
+   {
++    m_before = before;
++    m_now = now;
++    m_n = static_cast<int>(count_before);
++    m_m = static_cast<int>(count_now);
++    m_scale = scale;
+     // The same number of a kind that is always all there (stars, strips,
+     // points): one to one, if that is good.
+-    if (count_before == count_now && OneToOne(before, now, count_now, scale))
++    if (m_n == m_m && OneToOne())
+       return;
+-    const s64 cells = static_cast<s64>(count_now) * BandOf(count_before, count_now);
+-    if (count_before == 0 || count_now == 0 || cells > m_budget)
+-      return;
+-    m_budget -= cells;
+-    Load(before, count_before, scale);
+-    const int width = static_cast<int>(BandOf(count_before, count_now));
+-    const int n = static_cast<int>(count_before);
+-    const int rows = static_cast<int>(count_now);
+-    // Row j (of now) holds the columns i (of before) from Left(j) on.
+-    const auto left = [&](int j) {
+-      const int middle = static_cast<int>(static_cast<s64>(j) * n / std::max(rows, 1));
+-      return std::clamp(middle - width / 2, 0, std::max(n + 1 - width, 0));
+-    };
+-    constexpr float kFar = 1e30f;
+-    m_last.assign(width + 2, kFar);
+-    m_row.assign(width + 2, kFar);
+-    m_step.assign(static_cast<size_t>(rows + 1) * width, 0);
+-    for (int k = 0; k < width && k <= n; ++k)
+-    {
+-      m_last[k] = k * kUnmatched;
+-      m_step[k] = 3;
+-    }
+-    int last_left = 0;
+-    m_cost.resize(width);
+-    for (int j = 1; j <= rows; ++j)
++    int i = 0, j = 0;
++    float usual = 4.0f;  // what a pair here costs
++    while (i < m_n && j < m_m)
+     {
+-      const int from = left(j);
+-      const int columns = std::min(width, n + 1 - from);
+-      Costs(now[j - 1], scale, from - 1, columns);
+-      u8* step = m_step.data() + static_cast<size_t>(j) * width;
+-      const auto above = [&](int i) {
+-        const int k = i - last_left;
+-        return k >= 0 && k < width && i <= n ? m_last[k] : kFar;
+-      };
+-      float along = kFar;
+-      for (int k = 0; k < columns; ++k)
++      const float cost = At(i, j);
++      if (cost > usual * 1.5f + 2.0f && m_budget > 0)
+       {
+-        const int i = from + k;
+-        const float pair = i > 0 ? above(i - 1) + m_cost[k] : kFar;
+-        const float skip_now = above(i) + kUnmatched;
+-        const float skip_before = along + kUnmatched;
+-        if (pair <= skip_now && pair <= skip_before)
+-        {
+-          along = pair;
+-          step[k] = 1;
+-        }
+-        else if (skip_now <= skip_before)
+-        {
+-          along = skip_now;
+-          step[k] = 2;
+-        }
+-        else
++        const auto [skip_before, skip_now] = Look(i, j);
++        if (skip_before != 0 || skip_now != 0)
+         {
+-          along = skip_before;
+-          step[k] = 3;
++          i += skip_before;
++          j += skip_now;
++          continue;
+         }
+-        m_row[k] = along;
+       }
+-      for (int k = columns; k < width; ++k)
+-        m_row[k] = kFar;
+-      std::swap(m_row, m_last);
+-      last_left = from;
+-    }
+-    int i = n, j = rows;
+-    while (i > 0 && j > 0)
+-    {
+-      const int k = i - (j == 0 ? 0 : left(j));
+-      if (k < 0 || k >= width)
+-        break;
+-      const u8 step = m_step[static_cast<size_t>(j) * width + k];
+-      if (step == 1)
++      if (cost < kUnmatched * 2)
+       {
+-        s_matches.push_back({now[j - 1].offset, before[i - 1].offset});
+-        --i;
+-        --j;
++        s_matches.push_back({now[j].offset, before[i].offset});
++        usual = std::min(usual + (cost - usual) * 0.1f, 8.0f);
+       }
+-      else if (step == 2)
+-        --j;
+-      else
+-        --i;
++      ++i;
++      ++j;
+     }
+   }
+ 
+ private:
+-  static s64 BandOf(u32 a, u32 b)
+-  {
+-    const s64 difference = a > b ? a - b : b - a;
+-    return std::min<s64>(static_cast<s64>(a) + 1, difference * 2 + 160);
+-  }
++  static constexpr int kBlock = 6;
++  static constexpr int kNear = 3;
++  static constexpr int kFar = 600;
+ 
+-  static float Cost(const Element& a, const Element& b, float scale)
+-  {
+-    float middle = 0, extent = 0;
+-    for (int axis = 0; axis < 3; ++axis)
+-    {
+-      middle += (a.middle[axis] - b.middle[axis]) * (a.middle[axis] - b.middle[axis]);
+-      extent += (a.extent[axis] - b.extent[axis]) * (a.extent[axis] - b.extent[axis]);
+-    }
+-    int color = 0;
+-    for (int i = 0; i < 8; ++i)
+-      color = std::max(color, std::abs(a.color[i] - b.color[i]));
+-    // Another letter, or another picture, isn't the same thing moved.
+-    const float texture = std::max(std::abs(a.texture[0] - b.texture[0]),
+-                                   std::abs(a.texture[1] - b.texture[1]));
+-    return (std::sqrt(middle) + std::sqrt(extent)) * scale + color * kColorWeight +
+-           (texture > 0.004f ? 1e6f : 0.0f);
+-  }
+-
+-  static bool OneToOne(const Element* before, const Element* now, u32 count, float scale)
++  bool OneToOne()
+   {
+     const size_t start = s_matches.size();
+     float sum = 0;
+-    u32 paired = 0;
+-    for (u32 i = 0; i < count; ++i)
++    int paired = 0;
++    for (int i = 0; i < m_n; ++i)
+     {
+-      const float cost = Cost(before[i], now[i], scale);
++      const float cost = Cost(m_before[i], m_now[i], m_scale);
+       if (cost < kUnmatched * 2)
+       {
+-        s_matches.push_back({now[i].offset, before[i].offset});
++        s_matches.push_back({m_now[i].offset, m_before[i].offset});
+         sum += cost;
+         ++paired;
+       }
+     }
+     // Long lists of lines come and go in the middle: those need a real look,
+     // unless they hardly moved.
+-    if (paired * 20 >= count * 19 && (count > 2500 || sum <= 4.0f * paired))
++    if (paired * 20 >= m_n * 19 && (m_n > 2500 || sum <= 4.0f * paired))
+       return true;
+     s_matches.resize(start);
+     return false;
+   }
+ 
+-  void Load(const Element* elements, u32 count, float scale)
++  float At(int i, int j)
++  {
++    --m_budget;
++    return Cost(m_before[i], m_now[j], m_scale);
++  }
++
++  // How well the next few go together from here on; gives up over `most`.
++  float Block(int i, int j, float most)
+   {
+-    for (auto& column : m_columns)
+-      column.resize(count);
+-    m_colors.resize(count);
+-    m_textures.resize(count);
+-    for (u32 i = 0; i < count; ++i)
++    float sum = 0;
++    const int count = std::min({kBlock, m_n - i, m_m - j});
++    if (count <= 0)
++      return kUnmatched * 2 * kBlock;
++    for (int k = 0; k < count && sum < most; ++k)
++      sum += std::min(At(i + k, j + k), kUnmatched * 2);
++    // (At the end of a list: as if the rest were like these.)
++    return sum * kBlock / count;
++  }
++
++  std::pair<int, int> Look(int i, int j)
++  {
++    std::pair<int, int> best{0, 0};
++    float least = Block(i, j, 1e9f);
++    const auto attempt = [&](int a, int b, float skipped) {
++      if (i + a > m_n || j + b > m_m)
++        return;
++      const float sum = skipped + Block(i + a, j + b, least - skipped);
++      if (sum < least)
++      {
++        least = sum;
++        best = {a, b};
++      }
++    };
++    for (int far = 1; far <= kNear; ++far)
++    {
++      for (int less = 0; less <= far; ++less)
++      {
++        attempt(far, less, (far + less) * kUnmatched * 0.5f);
++        if (less != far)
++          attempt(less, far, (far + less) * kUnmatched * 0.5f);
++      }
++    }
++    // Nothing like it near: a block that came or went.
++    if (least > kUnmatched * kBlock && m_budget > 0)
+     {
+-      for (int axis = 0; axis < 3; ++axis)
++      for (int far = kNear + 1; far <= kFar && least > kUnmatched * 2; ++far)
+       {
+-        m_columns[axis][i] = elements[i].middle[axis] * scale;
+-        m_columns[3 + axis][i] = elements[i].extent[axis] * scale;
++        attempt(far, 0, kUnmatched);
++        attempt(0, far, kUnmatched);
+       }
+-      m_colors[i] = elements[i].color;
+-      m_textures[i] = elements[i].texture;
+     }
++    return best;
+   }
+ 
+-  // m_cost[k]: this element with `before` number from + k (from may be -1).
+-  void Costs(const Element& now, float scale, int from, int columns)
++  static float Cost(const Element& a, const Element& b, float scale)
+   {
+-    const int skip = from < 0 ? 1 : 0;
+-    const float x = now.middle[0] * scale, y = now.middle[1] * scale, z = now.middle[2] * scale;
+-    const float u = now.extent[0] * scale, v = now.extent[1] * scale, w = now.extent[2] * scale;
+-    const float *px = &m_columns[0][from + skip], *py = &m_columns[1][from + skip],
+-                *pz = &m_columns[2][from + skip], *pu = &m_columns[3][from + skip],
+-                *pv = &m_columns[4][from + skip], *pw = &m_columns[5][from + skip];
+-    float* cost = m_cost.data() + skip;
+-    const int count = columns - skip;
+-    for (int k = 0; k < count; ++k)
++    float middle = 0, extent = 0;
++    for (int axis = 0; axis < 3; ++axis)
+     {
+-      const float a = px[k] - x, b = py[k] - y, c = pz[k] - z;
+-      const float d = pu[k] - u, e = pv[k] - v, f = pw[k] - w;
+-      cost[k] = std::sqrt(a * a + b * b + c * c) + std::sqrt(d * d + e * e + f * f);
++      middle += (a.middle[axis] - b.middle[axis]) * (a.middle[axis] - b.middle[axis]);
++      extent += (a.extent[axis] - b.extent[axis]) * (a.extent[axis] - b.extent[axis]);
+     }
+-    for (int k = 0; k < count; ++k)
++    const float moved = (std::sqrt(middle) + std::sqrt(extent)) * scale;
++    if (!(moved < kUnmatched * 2))
++      return kUnmatched * 2;
++    int color = 0;
++    for (int i = 0; i < 8; ++i)
++      color = std::max(color, std::abs(a.color[i] - b.color[i]));
++    // Another letter, or another picture, isn't the same thing moved.
++    if (std::abs(a.texture[0] - b.texture[0]) > 0.004f ||
++        std::abs(a.texture[1] - b.texture[1]) > 0.004f)
+     {
+-      if (cost[k] >= kUnmatched * 2)
+-        continue;
+-      const auto& color = m_colors[from + skip + k];
+-      int most = 0;
+-      for (int i = 0; i < 8; ++i)
+-        most = std::max(most, std::abs(color[i] - now.color[i]));
+-      cost[k] += most * kColorWeight;
+-      const auto& texture = m_textures[from + skip + k];
+-      if (std::abs(texture[0] - now.texture[0]) > 0.004f ||
+-          std::abs(texture[1] - now.texture[1]) > 0.004f)
+-        cost[k] += 1e6f;
++      return kUnmatched * 2;
+     }
++    return moved + color * kColorWeight;
+   }
+ 
+   s64 m_budget = 0;
+-  std::array<std::vector<float>, 6> m_columns;
+-  std::vector<std::array<u8, 8>> m_colors;
+-  std::vector<std::array<float, 2>> m_textures;
+-  std::vector<float> m_cost, m_last, m_row;
+-  std::vector<u8> m_step;
++  const Element* m_before = nullptr;
++  const Element* m_now = nullptr;
++  int m_n = 0, m_m = 0;
++  float m_scale = 1;
+ };
+ Aligner s_aligner;
+ 
