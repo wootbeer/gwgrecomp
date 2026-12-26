@@ -1,0 +1,22 @@
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index e449d05..e9ea47a 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -44,7 +44,7 @@ using SteadyClock = std::chrono::steady_clock;
+ 
+ constexpr double kGameRate = 60.0;
+ constexpr double kField = 1e9 / 59.94;  // ns
+-// How skip apart (in the game's 640 wide picture) two things may be and still
++// How far apart (in the game's 640 wide picture) two things may be and still
+ // be one: half of it is the cost of leaving one of them without a partner.
+ constexpr float kUnmatched = 20.0f;
+ constexpr float kColorWeight = 0.15f;
+@@ -797,7 +797,7 @@ struct Carried
+   int unused = 0;
+ };
+ std::vector<Carried> s_carried;
+-std::vector<u32> s_used_first, s_made;  // this frame's, so skip
++std::vector<u32> s_used_first, s_made;  // this frame's, so far
+ 
+ bool Contains(const std::vector<u32>& list, u32 value)
+ {
