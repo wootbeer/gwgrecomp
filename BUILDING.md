@@ -138,7 +138,7 @@ connected at that run. Delete the file to get the defaults again.
 | + / - | Start / Back | Esc / Tab |
 | D-pad | D-pad | I J K L |
 
-To change any of them, open the in-game menu (Guide or F10): Settings,
+To change any of them, open the in-game menu (Start + Select, Guide or F10): Settings,
 Buttons. Choose an action and press the new button or key; one already in use
 trades places. They are kept in `user/Config/Buttons.ini`, apart from the
 profile above, so they stay when the gamepad or the profile changes. The
@@ -435,7 +435,7 @@ the touch controls to Controls). Both draw them from one table of settings
 in ModernGekko's `tools/settings_ui.cpp`, so a new setting goes there once.
 Back (Escape, a gamepad's B, Android's Back) leaves a page.
 
-In the game, the Guide button, F10 (Android: Back) or View > Menu and
+In the game, Start + Select, the Guide button, F10 (Android: Back) or View > Menu and
 Settings opens the same pages under **Settings**, for a gamepad, the
 keyboard, the mouse or touch. Changes are saved and show at once; the ones
 marked "Needs a restart" (3D mode, speakers, sound output, graphics backend,

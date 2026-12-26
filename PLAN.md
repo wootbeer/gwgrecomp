@@ -957,3 +957,13 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   drawn while a start runs unthrottled; the PC's screens are looked up at the
   start, not first when the setting changes in the game; a phone's screen goes
   back to 60, and never to a 30 or 48 Hz mode.
+- Frame rates above 60 in the owner's first test: the counter stayed at 60
+  (ModernGekko/0077, dolphin/0046). Being late was the sign of a slow PC, and
+  after any short stop the game's clock is late at full speed; now it's three
+  seconds in a row below 95% speed. Measured at full speed with the Null
+  renderer (needs `bSupportsCopyToVram = true` there for a test: without it no
+  pictures in between are made, which an earlier netplay test missed): 144
+  gives about 140 a second, 240 about 238, and two players stay in step.
+  The counter, the title and the log's performance line count all pictures; the
+  log says what was chosen and what the screen allows.
+- Start + Select opens the in-game menu.

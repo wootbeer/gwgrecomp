@@ -1,0 +1,114 @@
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index 42155c3..818de1d 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -50,6 +50,7 @@ constexpr float kColorWeight = 0.15f;
+ 
+ std::atomic<double> s_rate{0};
+ std::atomic<u64> s_shown{0};
++std::atomic<double> s_shown_rate{0};
+ 
+ // What the vertices of one draw look like (offsets in a vertex, -1: not there).
+ struct Layout
+@@ -158,7 +159,9 @@ std::deque<Due> s_waiting;
+ int s_polls = 0;
+ 
+ // Too much for this PC: fewer for a while.
+-int s_late = 0;
++s64 s_last_field_ns = 0, s_window_ns = 0;
++int s_window_fields = 0;
++int s_slow_seconds = 0;
+ int s_divide = 1;
+ int s_hold = 0;
+ int s_hold_for = 600;
+@@ -1018,15 +1021,28 @@ void DrawPictures(const std::shared_ptr<TCacheEntry>& entry)
+ }
+ 
+ // Every field, also while there are no pictures in between (they come back
+-// from here): fewer of them when the GPU thread gets to its fields late,
+-// again and again. Waiting for the screen makes it late by up to a picture.
+-void Pace(s64 late_ns, double rate)
++// from here): fewer of them when the game itself runs slow for a few seconds
++// in a row. Being late says nothing: after any short stop (a level loading)
++// the game's clock stays behind for a while, at full speed.
++void Pace(s64 now_ns, double rate)
+ {
+-  const s64 most = std::max<s64>(7'000'000, static_cast<s64>(1.25e9 / rate));
+-  s_late = std::max(0, late_ns > most ? s_late + 3 : s_late - 1);
+-  if (s_late > 45)
++  constexpr int kFields = 60;
++  // (Paused, or one long stop: not the pictures' doing.)
++  if (now_ns - std::exchange(s_last_field_ns, now_ns) > 250'000'000)
++    s_window_fields = 0;
++  if (s_window_fields == 0)
++    s_window_ns = now_ns;
++  bool slow = false;
++  if (s_window_fields++ == kFields)
+   {
+-    s_late = 0;
++    slow = static_cast<double>(now_ns - s_window_ns) > kFields * kField * 1.05;
++    s_slow_seconds = slow ? s_slow_seconds + 1 : 0;
++    s_window_fields = 1;
++    s_window_ns = now_ns;
++  }
++  if (slow && s_slow_seconds >= 3)
++  {
++    s_slow_seconds = 0;
+     s_steady = 0;
+     // (No further than the game's own pictures alone.)
+     if (rate / s_divide > kGameRate * 1.02)
+@@ -1074,7 +1090,21 @@ u64 PicturesShown()
+ 
+ void CountPicture()
+ {
+-  s_shown.fetch_add(1, std::memory_order_relaxed);
++  const u64 count = s_shown.fetch_add(1, std::memory_order_relaxed) + 1;
++  static s64 since = 0;
++  static u64 counted = 0;
++  const s64 now = Now();
++  if (now - since < 500'000'000)
++    return;
++  if (now - since < 2'000'000'000)
++    s_shown_rate.store((count - counted) * 1e9 / (now - since), std::memory_order_relaxed);
++  since = now;
++  counted = count;
++}
++
++double PicturesPerSecond()
++{
++  return s_shown_rate.load(std::memory_order_relaxed);
+ }
+ 
+ void OnFrameCopied(const std::shared_ptr<TCacheEntry>& entry)
+@@ -1175,7 +1205,7 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+   ++s_fields;
+   *nothing_now = false;
+   if (const double rate = WantedRate(); rate != 0)
+-    Pace(now_ns - when_ns, rate);
++    Pace(now_ns, rate);
+   const auto found = std::ranges::find_if(
+       s_ready, [&entry](const Ready& ready) { return ready.frame == entry; });
+   if (found == s_ready.end())
+@@ -1284,7 +1314,8 @@ void Shutdown()
+   s_alarm.Stop();
+   Clear();
+   s_spare.clear();
+-  s_late = 0;
++  s_window_fields = 0;
++  s_slow_seconds = 0;
+   s_divide = 1;
+   s_hold = 0;
+   s_hold_for = 600;
+diff --git a/Source/Core/VideoCommon/SmoothMotion.h b/Source/Core/VideoCommon/SmoothMotion.h
+index 1a18e90..2af26d4 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.h
++++ b/Source/Core/VideoCommon/SmoothMotion.h
+@@ -30,6 +30,8 @@ double Rate();
+ 
+ // Pictures shown, for the FPS counter. Any thread.
+ u64 PicturesShown();
++// In the last half second.
++double PicturesPerSecond();
+ // One was shown (GPU thread).
+ void CountPicture();
+ 

@@ -1,0 +1,284 @@
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+index d23a168..b28bbc0 100644
+--- a/include/moderngekko/menu.hpp
++++ b/include/moderngekko/menu.hpp
+@@ -49,6 +49,8 @@ SettingsPage ButtonsPage(bool mouse);
+ void SetPlayOnline(std::vector<Setting> rows);
+ // "Restart the game", when played alone: the same, the game closes right after.
+ void SetRestart(std::function<void()> restart);
++// A line at the top of the picture for a few seconds.
++void Notice(std::string text);
+ 
+ // Netplay: its page in the menu. `draw` fills the page above its buttons
+ // (Dear ImGui, on the video thread: the players, their connections, the
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 09a461f..9296e5f 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -192,7 +192,9 @@ void Host_UpdateTitle(const std::string &) {
+   if (s_show_fps_in_title &&
+       s_platform->GetWindowSystemInfo().type != WindowSystemType::Headless)
+     title = FormatWindowTitle(
+-        title, Core::System::GetInstance().GetPerfMetrics().GetFPS(),
++        title,
++        SmoothMotion::Rate() > 0 ? SmoothMotion::PicturesPerSecond() :
++                                   Core::System::GetInstance().GetPerfMetrics().GetFPS(),
+         Core::System::GetInstance().GetPerfMetrics().GetSpeed());
+   s_platform->SetTitle(title);
+ }
+@@ -2029,8 +2031,12 @@ RuntimeRunResult Runtime::Run() {
+       const int shaders =
+           g_stats.num_pixel_shaders_created + g_stats.num_vertex_shaders_created;
+       std::cout << fmt::format("performance: last 10 s {:.0f}% speed (slowest second {:.0f}%), "
+-                               "{:.0f} FPS, {} new shaders{}",
++                               "{:.0f} FPS{}, {} new shaders{}",
+                                sum / seconds, slowest, perf.GetFPS(),
++                               SmoothMotion::Rate() > 0 ?
++                                   fmt::format(" ({:.0f} on the screen)",
++                                               SmoothMotion::PicturesPerSecond()) :
++                                   "",
+                                shaders_before < 0 ? 0 : std::max(shaders - shaders_before, 0),
+                                shaders_before < 0 ? " (the game starting up)" : "")
+                 << std::endl;
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index cbfe8a5..461fc97 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -33,6 +33,7 @@
+ 
+ #include "Common/CommonTypes.h"
+ #include "Core/CPUThreadConfigCallback.h"
++#include "Common/Timer.h"
+ #include "Core/Core.h"
+ #include "Core/HW/Wiimote.h"
+ #include "Core/HW/WiimoteEmu/Extension/Classic.h"
+@@ -71,6 +72,11 @@ void SetSettingsPages(std::vector<SettingsPage> pages, std::function<void()> app
+ 
+ std::function<void()> g_restart;  // set before the game runs, like the rows
+ 
++void Notice(std::string text)
++{
++  runtime::ingame_menu::ShowNotice(std::move(text));
++}
++
+ void SetRestart(std::function<void()> restart)
+ {
+   g_restart = std::move(restart);
+@@ -326,7 +332,7 @@ std::vector<Item> Items(const State& s)
+                      }});
+     if (!pages.empty())
+       items.push_back(GoTo("Settings", kSettingsList));
+-    items.push_back(GoTo("Help: the menu's buttons", kControls));
++    items.push_back(GoTo("Help", kControls));
+     if (g_touch.load())
+       items.push_back({"Touch controls", "", nullptr, [](State&) {
+                          g_request = moderngekko::menu::HostRequest::TouchSettings;
+@@ -456,7 +462,7 @@ std::string PageTitle(int page)
+ struct Buttons
+ {
+   bool up = false, down = false, left = false, right = false;
+-  bool a = false, b = false, home = false, start = false;
++  bool a = false, b = false, home = false, start = false, select = false;
+ };
+ 
+ bool Held(ControllerEmu::ControlGroup* group, const char* name)
+@@ -491,6 +497,7 @@ Buttons Read(int port)
+   b.b = Held(buttons, "B") || Held(remote, "B");
+   b.home = Held(buttons, "Home") || Held(remote, "Home");
+   b.start = Held(buttons, "+") || Held(remote, "+");
++  b.select = Held(buttons, "-") || Held(remote, "-");
+   return b;
+ }
+ 
+@@ -630,7 +637,10 @@ void Poll(std::stop_token stop)
+     {
+       std::lock_guard lock(g_mutex);
+       State& s = g_state;
+-      const bool home = now_held.home && !last.home;
++      // Start and Select together, whichever comes first, open it too (Windows
++      // keeps the Guide button of an Xbox controller to itself).
++      const bool both = now_held.start && now_held.select && !(last.start && last.select);
++      const bool home = (now_held.home && !last.home) || both;
+       if (!s.open)
+       {
+         if (home && Core::GetState(system) != Core::State::Uninitialized)
+@@ -638,7 +648,7 @@ void Poll(std::stop_token stop)
+         // Let go once the button that closed the menu is up too: the game
+         // never sees it pressed.
+         if (s.holding && now - s.closed_at >= kHoldAfterClose && !now_held.a && !now_held.b &&
+-            !now_held.start && !now_held.home)
++            !now_held.start && !now_held.select && !now_held.home)
+         {
+           s.holding = false;
+           HoldButtons(s.port, false);
+@@ -771,7 +781,7 @@ void OnPointer(float x, float y, bool press)
+ std::span<const char* const> ControlsLines()
+ {
+   static constexpr const char* touch[] = {
+-      "Open and close this menu: Back, or a gamepad's Guide",
++      "Open and close this menu: Back, or a gamepad's Start + Select",
+       "Left stick: move    Right stick: aim and fire",
+       "BOMB: above the right stick",
+       "OK: above the left stick, for the game's menus",
+@@ -779,7 +789,7 @@ std::span<const char* const> ControlsLines()
+       "Size, opacity, when they show: Touch controls.",
+   };
+   static constexpr const char* desktop[] = {
+-      "Open and close this menu: Guide (Home) button or F10",
++      "Open and close this menu: Start + Select, Guide or F10",
+       "Move: D-pad or left stick (WASD, arrow keys)",
+       "Choose: A (Enter) or a click    Back: B (Backspace)",
+       "Change a setting: left and right",
+@@ -807,7 +817,7 @@ void DrawHint()
+     return;
+   left -= std::min(ImGui::GetIO().DeltaTime, 0.05f);
+   const ImVec2 display = ImGui::GetIO().DisplaySize;
+-  const char* text = g_touch.load() ? "Settings: Back" : "Menu and settings: F10 or the Guide button";
++  const char* text = g_touch.load() ? "Settings: Back" : "Menu and settings: Start + Select, or F10";
+   const float size = std::max(ImGui::GetFontSize(), display.y * 0.032f);
+   const ImVec2 area = ImGui::GetFont()->CalcTextSizeA(size, 10000.0f, 0.0f, text);
+   const ImVec2 at((display.x - area.x) * 0.5f, display.y * 0.93f - area.y);
+@@ -874,22 +884,7 @@ void DrawFps()
+   const float size = std::max(ImGui::GetFontSize(), display.y * 0.026f);
+   double fps = Core::System::GetInstance().GetPerfMetrics().GetFPS();
+   if (SmoothMotion::Rate() > 0)
+-  {
+-    // The pictures in between count too.
+-    static clock::time_point since{};
+-    static u64 counted = 0;
+-    static double shown = 0;
+-    const auto now = clock::now();
+-    const double seconds = std::chrono::duration<double>(now - since).count();
+-    if (seconds >= 0.5)
+-    {
+-      const u64 count = SmoothMotion::PicturesShown();
+-      shown = seconds < 2 ? static_cast<double>(count - counted) / seconds : fps;
+-      counted = count;
+-      since = now;
+-    }
+-    fps = shown;
+-  }
++    fps = SmoothMotion::PicturesPerSecond();  // the ones in between count too
+   const std::string text = std::to_string(static_cast<int>(fps + 0.5)) + " FPS";
+   // The widest there is, so it doesn't jump about.
+   const ImVec2 area = ImGui::GetFont()->CalcTextSizeA(size, 10000.0f, 0.0f, "000 FPS");
+@@ -986,12 +981,12 @@ void Draw()
+                        items[selected].change != nullptr;
+   const char* footer = !touch && page >= kSettings && changes ?
+                            (online ? "Left/Right change   B back   (the game plays on)" :
+-                                     "Left/Right change   B back   Guide/F10 close") :
++                                     "Left/Right change   B back   Start/F10 close") :
+                        touch ? (page != kMain ? "Tap to choose   Back: go back" :
+                                 online ? "Tap to choose   Back: close   (the game plays on)" :
+                                          "Tap to choose   Back: close") :
+-                       online ? "A choose   B back   Guide/F10 close   (the game plays on)"
+-                              : "A choose   B back   Guide/F10 close";
++                       online ? "A choose   B back   Start/F10 close   (the game plays on)"
++                              : "A choose   B back   Start/F10 close";
+   widest = std::max(widest, ImGui::CalcTextSize(footer).x * font_scale + line * 2.2f);
+   if (g_box.display.x != display.x || g_box.display.y != display.y)
+     g_box = {};
+@@ -1181,8 +1176,10 @@ void FrameHold()
+   auto& system = Core::System::GetInstance();
+   g_holding = true;
+   // The game waits here while the menu is open: the last picture again, with
+-  // the menu over it, 60 times a second (on the video thread: in single core
++  // the menu over it, as often as the frame rate setting says (on the video thread: in single core
+   // that's this one).
++  Common::PrecisionTimer timer;
++  auto next = clock::now();
+   while (g_hold.load() && g_installed.load() &&
+          Core::GetState(system) == Core::State::Running)
+   {
+@@ -1197,7 +1194,10 @@ void FrameHold()
+         g_redraw_pending = false;
+       });
+     }
+-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
++    next = std::max(next + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(
++                               1.0 / std::max(60.0, SmoothMotion::Rate()))),
++                    clock::now());
++    timer.SleepUntil(next);
+   }
+   g_holding = false;
+ }
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 6ca9d50..8f89876 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -35,12 +35,14 @@
+ #include <exception>
+ #include <filesystem>
+ #include <fstream>
++#include <cmath>
+ #include <iostream>
+ #include <optional>
+ #include <span>
+ #include <string>
+ #include <string_view>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ #ifdef __ANDROID__
+@@ -322,9 +324,13 @@ double ScreenRate(int setting) {
+   }
+   return rate;
+ #else
+-  // Asked once, at the start: the video system isn't ours while the game runs.
+-  // The main screen's, and the fastest one's (the window may be on that).
+-  static const std::pair<double, double> screens = [] {
++  // The main screen's, and the fastest one's (the window may be on that). Asked
++  // once, at the start, where SDL has to: the video system isn't ours while the
++  // game runs. Windows can be asked at any time.
++#ifndef _WIN32
++  static
++#endif
++  const std::pair<double, double> screens = [] {
+     double main = 60, fastest = 0;
+ #ifdef _WIN32
+     DISPLAY_DEVICEW device{};
+@@ -363,7 +369,7 @@ double ScreenRate(int setting) {
+   if (setting == 0)
+     return screens.first;
+   // Not known: as asked. (59.94 calls itself 59 on Windows, 143.9 is 143.)
+-  return screens.second > 0 ? std::min<double>(setting, screens.second + 1) : setting;
++  return screens.second > 0 && setting > screens.second + 1 ? screens.second : setting;
+ #endif
+ }
+ 
+@@ -396,6 +402,21 @@ void SetGraphics(const moderngekko::frontend::ConfigResult &config,
+   // a change made while the game runs; a phone's screen goes back to 60.)
+   const double screen_rate = ScreenRate(config.frame_rate);
+   g.smooth_rate = config.frame_rate == 0 || config.frame_rate > 60 ? screen_rate : 0;
++  // Said once for each change, so that nobody looks for frames a screen can't show.
++  static int said = 60;
++  if (std::exchange(said, config.frame_rate) != config.frame_rate && config.frame_rate != 30 &&
++      config.frame_rate != 60) {
++    const std::string chosen =
++        config.frame_rate == 0 ? "as many as the screen shows" : std::to_string(config.frame_rate);
++    std::cout << "frame rate: " << chosen << " chosen, " << std::lround(screen_rate)
++              << " possible on this screen" << (config.framegen != "off" ? " (off: Lossless Scaling is on)" : "")
++              << std::endl;
++    if (config.framegen != "off")
++      moderngekko::menu::Notice("Lossless Scaling makes the extra frames now: turn it off for these");
++    else if (screen_rate + 1.5 < config.frame_rate || (config.frame_rate == 0 && screen_rate < 62))
++      moderngekko::menu::Notice("This screen is set to " + std::to_string(std::lround(screen_rate)) +
++                                " Hz: no more than that can show");
++  }
+   g.shader_compile = config.shader_compile;
+   g.bloom = config.bloom == "high"     ? 3
+             : config.bloom == "medium" ? 2
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index c7d967b..2749413 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -109,7 +109,7 @@ void SetLook(ConfigResult &c, const Look &l) {
+   c.saturation = l.saturation;
+   c.gamma = l.gamma;
+ }
+-constexpr const char *kOwnLook = "Your own";
++constexpr const char *kOwnLook = "Custom";
+ 
+ // How much work the picture is for the graphics chip, in one setting.
+ struct Quality {
