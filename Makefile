@@ -66,10 +66,15 @@ patches:
 	@sh tools/apply-patches.sh lib-patches/dolphin $(MG_DIR)/vendor/dolphin
 	@sh tools/apply-patches.sh lib-patches/DolRecomp $(MG_DIR)/vendor/dolphin/DolRecomp
 
+# Always Dolphin's own copies of these, whatever this system has, so that the
+# programs run on others too. (-U: a build folder made before this has chosen.)
+BUNDLED := FMT glslang pugixml ENET xxhash BZip2 LibLZMA ZSTD ZLIB minizip-ng LZO lz4 SPNG \
+	LibUSB SFML MBEDTLS CURL HIDAPI
+
 tools: patches
 	cmake -S $(MG_DIR) -B $(MG_BUILD) -G Ninja -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
-		-UBZip2_TYPE -ULibLZMA_TYPE -U'ZSTD_*' \
-		-DUSE_SYSTEM_BZIP2=OFF -DUSE_SYSTEM_LIBLZMA=OFF -DUSE_SYSTEM_ZSTD=OFF -DCMAKE_BUILD_RPATH='$$ORIGIN/lib' \
+		$(foreach l,$(BUNDLED),-U$(l)_TYPE -U$(l)_FOUND) \
+		-DUSE_SYSTEM_LIBS=OFF -DUSE_SYSTEM_ICONV=AUTO -DCMAKE_BUILD_RPATH='$$ORIGIN/lib' \
 		-DBUILD_TESTING=OFF -DMODERNGEKKO_ENABLE_DISC_TOOL=ON \
 		-DMODERNGEKKO_WII_CLASSIC_CONTROLLERS=ON -DMODERNGEKKO_USER_DIRECTORY_NAME=gwgrecomp \
 		-DMODERNGEKKO_FRONTEND_NAME="$(GAME_NAME)" -DMODERNGEKKO_DEFAULT_WINDOW_TITLE="$(GAME_NAME)" \
