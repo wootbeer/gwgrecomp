@@ -1,0 +1,53 @@
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index 941caf7..e449d05 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -44,7 +44,7 @@ using SteadyClock = std::chrono::steady_clock;
+ 
+ constexpr double kGameRate = 60.0;
+ constexpr double kField = 1e9 / 59.94;  // ns
+-// How far apart (in the game's 640 wide picture) two things may be and still
++// How skip apart (in the game's 640 wide picture) two things may be and still
+ // be one: half of it is the cost of leaving one of them without a partner.
+ constexpr float kUnmatched = 20.0f;
+ constexpr float kColorWeight = 0.15f;
+@@ -497,22 +497,22 @@ private:
+         best = {a, b};
+       }
+     };
+-    for (int far = 1; far <= kNear; ++far)
++    for (int skip = 1; skip <= kNear; ++skip)
+     {
+-      for (int less = 0; less <= far; ++less)
++      for (int less = 0; less <= skip; ++less)
+       {
+-        attempt(far, less, (far + less) * kUnmatched * 0.5f);
+-        if (less != far)
+-          attempt(less, far, (far + less) * kUnmatched * 0.5f);
++        attempt(skip, less, (skip + less) * kUnmatched * 0.5f);
++        if (less != skip)
++          attempt(less, skip, (skip + less) * kUnmatched * 0.5f);
+       }
+     }
+     // Nothing like it near: a block that came or went.
+     if (least > kUnmatched * kBlock && m_budget > 0)
+     {
+-      for (int far = kNear + 1; far <= kFar && least > kUnmatched * 2; ++far)
++      for (int skip = kNear + 1; skip <= kFar && least > kUnmatched * 2; ++skip)
+       {
+-        attempt(far, 0, kUnmatched);
+-        attempt(0, far, kUnmatched);
++        attempt(skip, 0, kUnmatched);
++        attempt(0, skip, kUnmatched);
+       }
+     }
+     return best;
+@@ -797,7 +797,7 @@ struct Carried
+   int unused = 0;
+ };
+ std::vector<Carried> s_carried;
+-std::vector<u32> s_used_first, s_made;  // this frame's, so far
++std::vector<u32> s_used_first, s_made;  // this frame's, so skip
+ 
+ bool Contains(const std::vector<u32>& list, u32 value)
+ {
