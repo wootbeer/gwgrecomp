@@ -43,7 +43,7 @@ README = """Geometry Wars: Galaxies Recompiled {version}
 
 No game files are included: you need your own dump of the disc.
 Settings, saves and logs go in the "user" folder here.
-F10, or the controller's Guide button, opens the menu in the game.
+Start + Select on the controller, or F10, opens the menu in the game.
 
 Source code and help: https://github.com/wootbeer/gwgrecomp
 Unofficial, and not affiliated with the rights holders. The program is free
