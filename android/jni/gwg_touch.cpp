@@ -62,6 +62,8 @@ constexpr int kMoveStick = 0, kAimStick = 1;
 bool initialized, gamepad_connected, overrider_registered;
 std::atomic<int> setting_mode{0}; // 0 auto (hide with a gamepad), 1 always, 2 off
 
+bool preview; // the menu's Touch controls page: shown, to see the changes
+
 bool ButtonsHidden() {
   switch (setting_mode.load()) {
   case 1:
@@ -69,7 +71,7 @@ bool ButtonsHidden() {
   case 2:
     return true;
   default:
-    return gamepad_connected;
+    return gamepad_connected && !preview;
   }
 }
 
@@ -323,7 +325,8 @@ JNIEXPORT jstring JNICALL TOUCH_JNI(nativeButtonLabel)(JNIEnv *env, jclass, jint
   return env->NewStringUTF(button >= 0 && button < BUTTON_COUNT ? kLabels[button] : "");
 }
 
-// Bit 1: the in-game menu is open (its rows take the taps).
+// Bit 1: the in-game menu is open (its rows take the taps). Bit 2: at its Touch
+// controls page, which shows them.
 // Bit 0: the game is running, so touch is for the controls (before that, and
 // while it is paused in the background, touches are let through). The first
 // time, hooks the controls into this player's (player 1's offline) emulated Wii Remote and Classic
@@ -335,12 +338,18 @@ JNIEXPORT jint JNICALL TOUCH_JNI(nativePoll)(JNIEnv *, jclass) {
     overrider_registered = true;
     Log("controls hooked into player %d", Player() + 1);
   }
-  return (running ? 1 : 0) | (moderngekko::menu::IsOpen() ? 2 : 0);
+  const bool on_page = moderngekko::menu::OnTouchPage();
+  if (on_page != preview) {
+    preview = on_page;
+    if (initialized)
+      descore_touch_set_gamepad_connected(ButtonsHidden());
+  }
+  return (running ? 1 : 0) | (moderngekko::menu::IsOpen() ? 2 : 0) | (preview ? 4 : 0);
 }
 
 // The in-game menu: the phone's Back button (false: no menu), a tap (as
-// fractions of the screen), and what was chosen in it for Java to open: 1 the
-// touch settings, 2 the chat, 0 nothing.
+// fractions of the screen), and what it asks of Java: 1 to read the touch
+// settings again, 2 to open the chat, 0 nothing.
 JNIEXPORT jboolean JNICALL TOUCH_JNI(nativeMenuBack)(JNIEnv *, jclass) {
   return moderngekko::menu::Back() ? JNI_TRUE : JNI_FALSE;
 }
@@ -375,22 +384,6 @@ JNIEXPORT jintArray JNICALL TOUCH_JNI(nativeTouchSettings)(JNIEnv *env, jclass,
   if (result)
     env->SetIntArrayRegion(result, 0, 3, values);
   return result;
-}
-
-JNIEXPORT void JNICALL TOUCH_JNI(nativeSaveTouchSettings)(JNIEnv *env, jclass,
-                                                          jstring user_directory, jint mode,
-                                                          jint size_step, jint opacity) {
-  moderngekko::frontend::ConfigResult config = LoadUserConfig(env, user_directory);
-  if (!config) {
-    Log("settings not saved, config.ini: %s", config.error.c_str());
-    return;
-  }
-  config.touch = mode == 1 ? "always" : mode == 2 ? "off" : "auto";
-  config.touch_size = std::clamp<int>(size_step, 0, 8);
-  config.touch_opacity = std::clamp<int>(opacity, 0, 100);
-  std::string error;
-  if (!moderngekko::frontend::SaveConfig(UserDirectory(env, user_directory), config, &error))
-    Log("settings not saved: %s", error.c_str());
 }
 
 // Netplay's chat, from the in-game menu (Android has no T key for the

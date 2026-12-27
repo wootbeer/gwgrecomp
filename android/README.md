@@ -63,7 +63,7 @@ Each start opens the launcher, the same as the desktop one: **Play** (from a sav
 pick one), **Quit**, and the settings pages (Display, Picture, 3D, Sound, Controls, Gameplay,
 Advanced, Hacks, Online, Netplay), with touch, a gamepad or a keyboard. Back goes back a page, or quits on the first.
 Settings are saved in `user/config.ini` as on the desktop; the touch controls' are there too
-(`[Touch]`), shared with the in-game Back dialog.
+(`[Touch]`), shared with the in-game menu.
 
 ## Netplay
 

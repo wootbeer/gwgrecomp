@@ -17,8 +17,8 @@ import java.util.function.IntConsumer;
 
 /**
  * The on-screen touch controls, laid over the game's surface. They live in native code
- * (android/jni/gwg_touch.cpp, on top of descore's touch module; their settings in the touch
- * settings dialog, GameActivity); this view forwards touches to it and draws the controls it reports, a
+ * (android/jni/gwg_touch.cpp, on top of descore's touch module; their settings in the
+ * in-game menu and the launcher); this view forwards touches to it and draws the controls it reports, a
  * flat translucent gray. From ortarecomp's Android build (and Sin and Punishment's before it), by
  * the same author.
  *
@@ -36,20 +36,21 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint edge = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float[] shapes = new float[FLOATS_PER_SHAPE * 64];
     private final String[] labels = new String[32];
-    /** The settings (GameActivity's dialog): mode 0 auto, 1 always, 2 off; size step; opacity %. */
+    /** The settings: mode 0 auto, 1 always, 2 off; size step; opacity %. */
     private int mode;
     private int sizeStep = 2;
     private int opacity = 30;
 
     private boolean active;
     private boolean menuOpen;
+    /** The menu is at its Touch controls page: they show beside it, as they will be. */
+    private boolean preview;
     /** The current gesture began on the open menu: a tap for it when the finger lifts. */
     private boolean menuGesture;
-    /** Opens what was chosen in the menu for us (GameActivity): 1 touch settings, 2 chat. */
+    /** What the menu asks of us (GameActivity): 1 read the touch settings again, 2 open the chat. */
     private IntConsumer onMenuRequest;
     private boolean gamepadConnected;
     /** On Auto with a gamepad: the screen was touched since the gamepad was last used. */
@@ -74,6 +75,11 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
         int state = nativePoll();
         boolean nowActive = (state & 1) != 0;
         boolean nowMenu = (state & 2) != 0;
+        boolean nowPreview = (state & 4) != 0;
+        if (nowPreview != preview) {
+            preview = nowPreview;
+            redraw();
+        }
         if (nowMenu != menuOpen) {
             menuOpen = nowMenu;
             if (menuOpen) {
@@ -114,7 +120,6 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
         getHolder().addCallback(this);
         setZOrderMediaOverlay(true);
         fill.setStyle(Paint.Style.FILL);
-        edge.setStyle(Paint.Style.STROKE);
         label.setTextAlign(Paint.Align.CENTER);
         label.setFakeBoldText(true);
     }
@@ -236,7 +241,7 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
         }
         try {
             canvas.drawColor(0, PorterDuff.Mode.CLEAR);
-            if (active && laidOut && !menuOpen) {
+            if (active && laidOut && (!menuOpen || preview)) {
                 drawControls(canvas);
             }
         } finally {
@@ -258,11 +263,6 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
                 continue;
             }
             canvas.drawRect(x, y, x + w, y + h, fill);
-            if (button >= 0) {
-                edge.setARGB(Math.round(Math.min(1.0f, alpha * 2.5f) * 255), 200, 255, 120);
-                edge.setStrokeWidth(Math.max(2.0f, getHeight() * 0.003f));
-                canvas.drawRect(x, y, x + w, y + h, edge);
-            }
             if (button >= 0 && button < labels.length) {
                 if (labels[button] == null) {
                     labels[button] = nativeButtonLabel(button);
@@ -345,6 +345,4 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
     private static native void nativeMenuTap(float x, float y);
     private static native int nativeMenuRequest();
     static native String nativeSendChat(String text);
-    static native void nativeSaveTouchSettings(String userDirectory, int mode, int sizeStep,
-            int opacity);
 }

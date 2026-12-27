@@ -167,11 +167,15 @@ From its second log and the owner (touch only):
 - **The game's menus** listen to the D-pad only, never the stick. The D-pad does
   nothing in play, so the touch move stick presses it too.
 - **MENU** (the in-game menu) and **START** (was PAUSE) buttons; OK is by the
-  right thumb. Buttons have an edge and brighter names.
+  right thumb, and the names are brighter.
 - **Auto** with a handheld's own gamepad: a touch shows the controls, the gamepad
   hides them again.
 - The touch code's messages reach the shared log (Dolphin takes SDL's over), and
   say when Android takes the fingers away. Drawing is once per frame, by the GPU.
+
+After its third log ("playable now"): the touch controls' settings are a page of the
+in-game menu, like the others, instead of an Android dialog. The controls show
+around it and change at once.
 
 Another round against warecomp, snprecomp and ortarecomp, patch by patch:
 

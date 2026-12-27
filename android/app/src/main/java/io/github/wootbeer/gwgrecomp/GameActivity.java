@@ -13,11 +13,6 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.LinearLayout;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
-import android.widget.SeekBar;
-import android.widget.TextView;
 
 import java.io.File;
 
@@ -190,7 +185,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             touchControls.setOnGameStarted(this::applyTouchSettings);
             touchControls.setOnMenuRequest(request -> {
                 if (request == 1) {
-                    showTouchSettings();
+                    applyTouchSettings();
                 } else {
                     showChat();
                 }
@@ -230,78 +225,6 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             int[] values = touchSettings();
             touchControls.setSettings(values[0], values[1], values[2]);
         }
-    }
-
-    private void showTouchSettings() {
-        int[] current = touchSettings();
-        int pad = Math.round(16 * getResources().getDisplayMetrics().density);
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(pad, pad, pad, 0);
-
-        RadioGroup mode = new RadioGroup(this);
-        String[] modes = {"Auto (hidden while a gamepad is used)", "Always", "Off"};
-        for (int i = 0; i < modes.length; i++) {
-            RadioButton button = new RadioButton(this);
-            button.setId(View.generateViewId());
-            button.setText(modes[i]);
-            button.setTag(i);
-            mode.addView(button);
-            if (current[0] == i) {
-                mode.check(button.getId());
-            }
-        }
-        layout.addView(mode);
-
-        TextView sizeLabel = new TextView(this);
-        SeekBar size = new SeekBar(this);
-        size.setMax(8);
-        size.setProgress(current[1]);
-        TextView opacityLabel = new TextView(this);
-        SeekBar opacity = new SeekBar(this);
-        opacity.setMax(100);
-        opacity.setProgress(current[2]);
-        Runnable labels = () -> {
-            sizeLabel.setText("Size: " + (size.getProgress() + 1) + " of 9");
-            opacityLabel.setText("Opacity: " + opacity.getProgress() + "%");
-        };
-        labels.run();
-        layout.addView(sizeLabel);
-        layout.addView(size);
-        layout.addView(opacityLabel);
-        layout.addView(opacity);
-
-        Runnable save = () -> {
-            View checked = mode.findViewById(mode.getCheckedRadioButtonId());
-            TouchControlsView.nativeSaveTouchSettings(userDirectory(),
-                    checked != null ? (int) checked.getTag() : 0, size.getProgress(),
-                    opacity.getProgress());
-            labels.run();
-            applyTouchSettings();
-        };
-        mode.setOnCheckedChangeListener((group, id) -> save.run());
-        SeekBar.OnSeekBarChangeListener changed = new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                save.run();
-            }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar bar) {
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar bar) {
-            }
-        };
-        size.setOnSeekBarChangeListener(changed);
-        opacity.setOnSeekBarChangeListener(changed);
-
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Touch controls")
-                .setView(layout)
-                .setPositiveButton("Done", null)
-                .show();
     }
 
     // A line to send to the other players: shown over the game with theirs. Plain Latin letters,
@@ -347,9 +270,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && !isGamepadEvent(event.getSource())
                 && touchControls != null && touchControls.isGameActive()) {
             if (event.getAction() == KeyEvent.ACTION_UP) {
-                if (!touchControls.menuBack()) {
-                    showTouchSettings();
-                }
+                touchControls.menuBack();
             }
             return true;
         }

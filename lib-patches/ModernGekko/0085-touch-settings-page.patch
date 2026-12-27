@@ -1,0 +1,223 @@
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+index b28bbc0..50fcded 100644
+--- a/include/moderngekko/menu.hpp
++++ b/include/moderngekko/menu.hpp
+@@ -33,6 +33,7 @@ struct SettingsPage
+ {
+   std::string title;
+   std::vector<Setting> settings;
++  bool touch = false;  // the touch controls': in the menu's first page too
+ };
+ // `apply` is called a moment after the last change (or when the menu closes):
+ // the front end saves what changed and hands it to the game with the
+@@ -78,16 +79,21 @@ void SetFullscreen(bool fullscreen);
+ bool IsFullscreen();
+ 
+ // For a host with a touch screen (Android). SetTouch: rows far enough apart
+-// to tap, texts to match, and what only the host can show goes through
+-// TakeHostRequest() (its own dialogs) instead of the desktop's.
++// to tap, texts to match, and what only the host can show or do goes through
++// TakeHostRequest() instead of the desktop's.
+ void SetTouch(bool touch);
+ bool IsOpen();
++// The touch controls' page is open: the host shows them, to see the changes.
++bool OnTouchPage();
+ // The host's Back button: opens the menu, or goes back a page, or closes it.
+ // False: there is no menu (not in a game).
+ bool Back();
+ // A tap, as fractions of the picture's width and height.
+ void Tap(float x, float y);
+ enum class HostRequest { None, TouchSettings, Chat };
+-// What the player chose in the menu for the host to open (once).
++// What the host has to do for the menu (once): read the touch controls'
++// settings again, or open its chat line.
+ HostRequest TakeHostRequest();
++// The touch controls' settings were saved (`apply`): asks for the first.
++void TouchSettingsChanged();
+ }  // namespace moderngekko::menu
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index e267b09..e8b8774 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -130,6 +130,8 @@ struct State
+   bool paused_by_us = false;
+   int page = kMain;
+   int selected = 0;
++  // Where a settings page's Back goes: the list, or the page it was opened from.
++  int back_page = kSettingsList, back_selected = 0;
+   clock::time_point closed_at{};
+   bool holding = false;    // buttons still held back after closing
+   clock::time_point quit_asked{};  // the first press of Quit, to confirm
+@@ -274,6 +276,16 @@ Item GoTo(const std::string& label, int page)
+           }, ""};
+ }
+ 
++Item GoToSettings(const std::string& label, int index)
++{
++  return {label, "", nullptr, [index](State& s) {
++            s.back_page = s.page;
++            s.back_selected = s.selected;
++            s.page = kSettings + index;
++            s.selected = 0;
++          }, ""};
++}
++
+ std::vector<Item> Items(const State& s)
+ {
+   std::vector<Item> items;
+@@ -307,8 +319,8 @@ std::vector<Item> Items(const State& s)
+       }
+     }
+     items.push_back({"Back", "", nullptr, [](State& st) {
+-                       st.selected = st.page - kSettings;  // where it was opened
+-                       st.page = kSettingsList;
++                       st.selected = st.back_selected;  // where it was opened
++                       st.page = st.back_page;
+                      }, ""});
+     return items;
+   }
+@@ -333,10 +345,11 @@ std::vector<Item> Items(const State& s)
+     if (!pages.empty())
+       items.push_back(GoTo("Settings", kSettingsList));
+     items.push_back(GoTo("Help", kControls));
+-    if (g_touch.load())
+-      items.push_back({"Touch controls", "", nullptr, [](State&) {
+-                         g_request = moderngekko::menu::HostRequest::TouchSettings;
+-                       }});
++    for (std::size_t i = 0; i < pages.size(); ++i)
++    {
++      if (pages[i].touch)
++        items.push_back(GoToSettings(pages[i].title, static_cast<int>(i)));
++    }
+     if (!s.online && moderngekko::menu::g_restart)
+     {
+       const bool sure = clock::now() - s.restart_asked < std::chrono::seconds(3);
+@@ -436,7 +449,7 @@ std::vector<Item> Items(const State& s)
+   }
+   case kSettingsList:
+     for (std::size_t i = 0; i < pages.size(); ++i)
+-      items.push_back(GoTo(pages[i].title, kSettings + static_cast<int>(i)));
++      items.push_back(GoToSettings(pages[i].title, static_cast<int>(i)));
+     items.push_back(back());
+     break;
+   case kControls:
+@@ -781,11 +794,11 @@ void OnPointer(float x, float y, bool press)
+ std::span<const char* const> ControlsLines()
+ {
+   static constexpr const char* touch[] = {
+-      "Open and close this menu: Back, or a gamepad's Start + Select",
++      "Open and close this menu: MENU, Back, or a gamepad's Start + Select",
+       "Left stick: move    Right stick: aim and fire",
++      "In the game's menus: left stick, OK and BACK",
+       "BOMB: above the right stick",
+-      "OK: above the left stick, for the game's menus",
+-      "BACK and PAUSE: the top corners",
++      "START: pause",
+       "Size, opacity, when they show: Touch controls.",
+   };
+   static constexpr const char* desktop[] = {
+@@ -1266,6 +1279,21 @@ void Tap(float x, float y)
+   impl::g_state.tap_y = y;
+ }
+ 
++bool OnTouchPage()
++{
++  if (!impl::g_installed.load())
++    return false;
++  std::lock_guard lock(impl::g_mutex);
++  const int index = impl::g_state.page - impl::kSettings;
++  return impl::g_state.open && index >= 0 && index < static_cast<int>(g_pages.size()) &&
++         g_pages[index].touch;
++}
++
++void TouchSettingsChanged()
++{
++  impl::g_request = HostRequest::TouchSettings;
++}
++
+ HostRequest TakeHostRequest()
+ {
+   return impl::g_request.exchange(HostRequest::None);
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 0bf1b31..59201ac 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -335,7 +335,7 @@ const std::vector<Setting> &PageSettings(Page page) {
+            {{"auto", "Auto (hidden while a gamepad is used)"},
+             {"always", "Always"},
+             {"off", "Off"}},
+-           "In game, the phone's Back button changes these too.", kAndroid),
++           "Auto: touch the screen to show them, use the gamepad to hide them.", kAndroid),
+       Slide("Touch controls size", &C::touch_size, 0, 8, "%d of 9", "", kAndroid, 1),
+       Slide("Touch controls opacity", &C::touch_opacity, 0, 100, "%d%%", "", kAndroid),
+   };
+@@ -1840,6 +1840,23 @@ menu::SettingsPage HacksMenu(const std::string &game_id) {
+ }
+ } // namespace
+ 
++namespace {
++bool IsTouchSetting(const Setting &setting) {
++  return setting.text == &ConfigResult::touch || setting.integer == &ConfigResult::touch_size ||
++         setting.integer == &ConfigResult::touch_opacity;
++}
++
++// A phone's menu, or one put in as such for a test (GWG_TEST_MENU).
++bool TouchMenu() {
++#ifdef __ANDROID__
++  return true;
++#else
++  const char *test = std::getenv("GWG_TEST_MENU");
++  return test && std::string_view(test) == "touch";
++#endif
++}
++} // namespace
++
+ void InstallGameMenu(const ConfigResult &config, const std::filesystem::path &user_directory,
+                      const std::string &game_id, bool online,
+                      std::function<void(const ConfigResult &)> apply) {
+@@ -1856,7 +1873,8 @@ void InstallGameMenu(const ConfigResult &config, const std::filesystem::path &us
+     menu::SettingsPage page{info.page == Page::Online ? "Leaderboards" : info.title, {}};
+     for (const Setting &setting : PageSettings(info.page)) {
+       using C = ConfigResult;
+-      // Typed ones, and Android's own dialogs (drivers, touch controls).
++      // Typed ones, Android's own dialogs (drivers), and the touch controls
++      // (a page of their own).
+       if (!Offered(setting) || setting.kind == Setting::Kind::Path ||
+           setting.kind == Setting::Kind::GpuDriver || setting.kind == Setting::Kind::Songs ||
+           setting.kind == Setting::Kind::Textures || setting.kind == Setting::Kind::Saves ||
+@@ -1877,15 +1895,34 @@ void InstallGameMenu(const ConfigResult &config, const std::filesystem::path &us
+     }
+     if (!page.settings.empty())
+       pages.push_back(std::move(page));
+-    if (info.page == Page::Controls)
++    if (info.page == Page::Controls) {
+       pages.push_back(menu::ButtonsPage(config.control_scheme == "mouse"));
++      if (TouchMenu()) {
++        menu::SettingsPage touch{"Touch controls", {}, true};
++        for (const Setting &setting : PageSettings(info.page)) {
++          if (!IsTouchSetting(setting))
++            continue;
++          menu::Setting row;
++          row.label = setting.text ? "Show" : setting.integer == &ConfigResult::touch_size ? "Size" : "Opacity";
++          row.help = setting.help;
++          row.value = [&setting] { return MenuValue(setting); };
++          row.change = [&setting](int direction) { MenuChange(setting, direction); };
++          touch.settings.push_back(std::move(row));
++        }
++        pages.push_back(std::move(touch));
++      }
++    }
+   }
+   menu::SetSettingsPages(std::move(pages), [] {
+     const bool fullscreen =
+         std::any_of(g_game.changed.begin(), g_game.changed.end(), [](const Setting *setting) {
+           return setting->flag == &ConfigResult::fullscreen;
+         });
++    const bool touch = std::any_of(g_game.changed.begin(), g_game.changed.end(),
++                                   [](const Setting *setting) { return IsTouchSetting(*setting); });
+     SaveGameMenu();
++    if (touch)
++      menu::TouchSettingsChanged();
+     if (fullscreen)
+       menu::SetFullscreen(g_game.now.fullscreen);
+     // 3D stays as it started (its hooks are put in then).
