@@ -991,6 +991,15 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   when the game is beside it, with `/`: the unpacked folder can be moved, also
   between Windows and Linux. CI's self-test and packing run in folders with
   accents and Chinese letters.
+- Dips at 144 pictures a second in Retro Evolved and the menus (dolphin/0056,
+  ModernGekko/0088): the owner's log had the game at 60 but 119 to 133 pictures on
+  the screen, with neither thread busy. An in-between picture no longer waits
+  for room in the screen's queue (it held up the game's next frame): it is tried
+  again until the next is due. With a pretend 143 Hz screen the wait went from
+  370-530 to 95-230 ms in 10 s; with a 144 Hz one nothing changes, so that is not
+  all of it. Leaving pictures out whenever the graphics card was behind was tried
+  too: far fewer got on the screen, so it isn't done. The log now says how busy
+  the graphics card is, how many were left out, and the picture settings.
 
 ## The app without the game's code (2026-12-27)
 

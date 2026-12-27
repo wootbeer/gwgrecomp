@@ -1,0 +1,384 @@
+diff --git a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
+index f7ceb5f..208afd3 100644
+--- a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
++++ b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "VideoBackends/Vulkan/CommandBufferManager.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstdint>
+ #include <optional>
+@@ -111,6 +112,20 @@ bool CommandBufferManager::CreateCommandBuffers(size_t swapchain_image_count)
+     m_present_semaphores.push_back(present_semaphore);
+   }
+ 
++  const u32 time_bits = g_vulkan_context->GetGraphicsQueueProperties().timestampValidBits;
++  if (time_bits != 0)
++  {
++    const VkQueryPoolCreateInfo query_info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++                                              nullptr,
++                                              0,
++                                              VK_QUERY_TYPE_TIMESTAMP,
++                                              static_cast<u32>(NUM_COMMAND_BUFFERS) * 2,
++                                              0};
++    m_time_mask = time_bits >= 64 ? ~u64{0} : (u64{1} << time_bits) - 1;
++    if (vkCreateQueryPool(device, &query_info, nullptr, &m_time_queries) != VK_SUCCESS)
++      m_time_queries = VK_NULL_HANDLE;  // only a line in the log
++  }
++
+   // Activate the first command buffer. BeginCommandBuffer moves forward, so start with the last
+   m_current_cmd_buffer = static_cast<u32>(m_command_buffers.size()) - 1;
+   BeginCommandBuffer();
+@@ -121,6 +136,9 @@ void CommandBufferManager::DestroyCommandBuffers()
+ {
+   VkDevice device = g_vulkan_context->GetDevice();
+ 
++  if (m_time_queries != VK_NULL_HANDLE)
++    vkDestroyQueryPool(device, std::exchange(m_time_queries, VK_NULL_HANDLE), nullptr);
++
+   for (CmdBufferResources& resources : m_command_buffers)
+   {
+     // The Vulkan spec section 5.2 says: "When a pool is destroyed, all command buffers allocated
+@@ -305,6 +323,7 @@ void CommandBufferManager::WaitForCommandBufferCompletion(u32 index)
+       for (auto& it : cleanup_resources.cleanup_resources)
+         it();
+       cleanup_resources.cleanup_resources.clear();
++      ReadGPUTime(cleanup_index);
+     }
+ 
+     cleanup_index = (cleanup_index + 1) % NUM_COMMAND_BUFFERS;
+@@ -313,6 +332,32 @@ void CommandBufferManager::WaitForCommandBufferCompletion(u32 index)
+   m_completed_fence_counter = now_completed_counter;
+ }
+ 
++void CommandBufferManager::ReadGPUTime(u32 command_buffer_index)
++{
++  if (m_time_queries == VK_NULL_HANDLE)
++    return;
++  std::array<u64, 2> times{};
++  if (vkGetQueryPoolResults(g_vulkan_context->GetDevice(), m_time_queries, command_buffer_index * 2,
++                            2, sizeof(times), times.data(), sizeof(u64),
++                            VK_QUERY_RESULT_64_BIT) != VK_SUCCESS ||
++      times[1] == 0)
++  {
++    return;
++  }
++  // They can overlap: a buffer's start is noted while the one before is still being worked on.
++  const u64 start = std::max(times[0] & m_time_mask, m_last_gpu_time);
++  const u64 end = times[1] & m_time_mask;
++  if (end > start && m_last_gpu_time != 0)
++  {
++    GPUWait::g_busy_ns.fetch_add(
++        static_cast<u64>((end - start) *
++                         static_cast<double>(
++                             g_vulkan_context->GetDeviceInfo().timestampPeriod)),
++        std::memory_order_relaxed);
++  }
++  m_last_gpu_time = end;
++}
++
+ void CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
+                                                bool wait_for_completion, bool advance_to_next_frame,
+                                                VkSwapchainKHR present_swap_chain,
+@@ -320,6 +365,11 @@ void CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
+ {
+   // End the current command buffer.
+   CmdBufferResources& resources = GetCurrentCmdBufferResources();
++  if (m_time_queries != VK_NULL_HANDLE)
++  {
++    vkCmdWriteTimestamp(resources.command_buffers[1], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                        m_time_queries, m_current_cmd_buffer * 2 + 1);
++  }
+   for (VkCommandBuffer command_buffer : resources.command_buffers)
+   {
+     VkResult res = vkEndCommandBuffer(command_buffer);
+@@ -511,6 +561,13 @@ void CommandBufferManager::BeginCommandBuffer()
+       LOG_VULKAN_ERROR(res, "vkBeginCommandBuffer failed: ");
+   }
+ 
++  if (m_time_queries != VK_NULL_HANDLE)
++  {
++    vkCmdResetQueryPool(resources.command_buffers[1], m_time_queries, next_buffer_index * 2, 2);
++    vkCmdWriteTimestamp(resources.command_buffers[1], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                        m_time_queries, next_buffer_index * 2);
++  }
++
+   // Reset upload command buffer state
+   resources.init_command_buffer_used = false;
+   resources.semaphore_used = false;
+diff --git a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
+index 45a322c..1cb479f 100644
+--- a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
++++ b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
+@@ -104,6 +104,12 @@ private:
+                            u32 present_image_index);
+   void BeginCommandBuffer();
+ 
++  // Adds a finished command buffer's time on the GPU to GPUWait::g_busy_ns.
++  void ReadGPUTime(u32 command_buffer_index);
++  VkQueryPool m_time_queries = VK_NULL_HANDLE;  // two for each command buffer
++  u64 m_time_mask = 0;
++  u64 m_last_gpu_time = 0;
++
+   VkDescriptorPool CreateDescriptorPool(u32 descriptor_sizes);
+ 
+   const u32 DESCRIPTOR_SETS_PER_POOL = 1024;
+diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+index b1ce97d..7391f9c 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include "VideoCommon/DriverDetails.h"
+ #include "VideoCommon/FramebufferManager.h"
++#include "VideoCommon/GPUWait.h"
+ #include "VideoCommon/Present.h"
+ #include "VideoCommon/RenderState.h"
+ #include "VideoCommon/VideoConfig.h"
+@@ -242,6 +243,15 @@ bool VKGfx::BindBackbuffer(const ClearColor& clear_color)
+   VkResult res = present_fail ? g_command_buffer_mgr->GetLastPresentResult() :
+                                 m_swap_chain->AcquireNextImage();
+ 
++  if (res == VK_NOT_READY || res == VK_TIMEOUT)
++  {
++    // Only for a picture that may be left out (GPUWait::g_dont_wait).
++    GPUWait::g_no_room = true;
++    return false;
++  }
++  // (A new swap chain below: its first picture is waited for.)
++  GPUWait::g_dont_wait = false;
++
+   if (res == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT &&
+       !m_swap_chain->GetCurrentFullscreenState())
+   {
+@@ -330,6 +340,10 @@ void VKGfx::PresentBackbuffer()
+   // End drawing to backbuffer
+   StateTracker::GetInstance()->EndRenderPass();
+ 
++  // Not shown: what was recorded goes with the next submit.
++  if (GPUWait::g_no_room)
++    return;
++
+ #ifdef GWG_HAVE_LSFG
+   // Lossless Scaling frame generation presents the frame itself, after the
+   // pictures it generates.
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+index b4ca7ac..a76810a 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+@@ -539,11 +539,14 @@ VkResult SwapChain::AcquireNextImage()
+ 
+   // A free picture comes only when the GPU is done with an earlier one (or the screen is).
+   std::optional<GPUWait::Scope> gpu_wait(std::in_place);
+-  VkResult res = vkAcquireNextImageKHR(g_vulkan_context->GetDevice(), m_swap_chain, UINT64_MAX,
++  VkResult res = vkAcquireNextImageKHR(g_vulkan_context->GetDevice(), m_swap_chain,
++                                       GPUWait::g_dont_wait ? 0 : UINT64_MAX,
+                                        g_command_buffer_mgr->GetCurrentCommandBufferSemaphore(),
+                                        VK_NULL_HANDLE, &m_current_swap_chain_image_index);
+   gpu_wait.reset();
+-  m_current_swap_chain_image_is_valid = res >= 0;
++  m_current_swap_chain_image_is_valid = res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR;
++  if (res == VK_NOT_READY || res == VK_TIMEOUT)
++    return res;
+   if (IsCurrentImageValid())
+     g_command_buffer_mgr->MarkCurrentCommandBufferSemaphoreUsed();
+   if (res != VK_SUCCESS && res != VK_ERROR_OUT_OF_DATE_KHR && res != VK_SUBOPTIMAL_KHR)
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+index 49e9b38..2d0cbd1 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+@@ -84,6 +84,7 @@ VulkanContext::PhysicalDeviceInfo::PhysicalDeviceInfo(VkPhysicalDevice device)
+   vendorID = properties.vendorID;
+   driverVersion = properties.driverVersion;
+   deviceID = properties.deviceID;
++  timestampPeriod = properties.limits.timestampPeriod;
+   minUniformBufferOffsetAlignment =
+       std::max<VkDeviceSize>(properties.limits.minUniformBufferOffsetAlignment, 1);
+   bufferImageGranularity = std::max<VkDeviceSize>(properties.limits.bufferImageGranularity, 1);
+@@ -752,6 +753,8 @@ bool VulkanContext::CreateDevice(VkSurfaceKHR surface, bool enable_validation_la
+       }
+     }
+   }
++  if (m_graphics_queue_family_index < queue_family_count)
++    m_graphics_queue_properties = queue_family_properties[m_graphics_queue_family_index];
+   if (m_graphics_queue_family_index == queue_family_count)
+   {
+     ERROR_LOG_FMT(VIDEO, "Vulkan: Failed to find an acceptable graphics queue.");
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanContext.h b/Source/Core/VideoBackends/Vulkan/VulkanContext.h
+index b9d73eb..a90ac8f 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanContext.h
++++ b/Source/Core/VideoBackends/Vulkan/VulkanContext.h
+@@ -31,6 +31,7 @@ public:
+     u32 vendorID;
+     u32 deviceID;
+     VkDeviceSize minUniformBufferOffsetAlignment;
++    float timestampPeriod;
+     VkDeviceSize bufferImageGranularity;
+     u32 maxTexelBufferElements;
+     u32 maxImageDimension2D;
+diff --git a/Source/Core/VideoCommon/GPUWait.h b/Source/Core/VideoCommon/GPUWait.h
+index 1c2e3ac..06fcfe7 100644
+--- a/Source/Core/VideoCommon/GPUWait.h
++++ b/Source/Core/VideoCommon/GPUWait.h
+@@ -13,6 +13,13 @@
+ namespace GPUWait
+ {
+ inline std::atomic<u64> g_total_ns{0};
++// How long the graphics chip itself has worked, in all (Vulkan; 0: not known).
++inline std::atomic<u64> g_busy_ns{0};
++
++// The GPU thread's: the picture being shown is one that may be left out (VideoCommon/SmoothMotion).
++// If the screen has no room for it yet, it isn't shown, and g_no_room says so.
++inline bool g_dont_wait = false;
++inline bool g_no_room = false;
+ 
+ class Scope
+ {
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index cda1b9a..32ecaaa 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -21,6 +21,7 @@
+ #include "VideoCommon/FramebufferManager.h"
+ #include "VideoCommon/OnScreenUI.h"
+ #include "VideoCommon/PostProcessing.h"
++#include "VideoCommon/GPUWait.h"
+ #include "VideoCommon/SmoothMotion.h"
+ #include "VideoCommon/VertexManagerBase.h"
+ #include "VideoCommon/VideoConfig.h"
+@@ -250,11 +251,17 @@ void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
+   }
+ }
+ 
+-void Presenter::PresentPicture(const RcTcacheEntry& picture)
++bool Presenter::PresentPicture(const RcTcacheEntry& picture)
+ {
+   RcTcacheEntry frame = std::exchange(m_xfb_entry, picture);
++#ifndef ANDROID  // (Not every phone's driver can answer at once.)
++  GPUWait::g_dont_wait = true;
++#endif
++  GPUWait::g_no_room = false;
+   Present();
++  GPUWait::g_dont_wait = false;
+   m_xfb_entry = std::move(frame);
++  return !std::exchange(GPUWait::g_no_room, false);
+ }
+ 
+ void Presenter::ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height)
+@@ -1004,7 +1011,8 @@ void Presenter::Present(PresentInfo* present_info)
+     }
+ 
+     g_gfx->PresentBackbuffer();
+-    SmoothMotion::CountPicture();
++    if (!GPUWait::g_no_room)
++      SmoothMotion::CountPicture();
+   }
+ 
+   if (m_xfb_entry)
+diff --git a/Source/Core/VideoCommon/Present.h b/Source/Core/VideoCommon/Present.h
+index dfdb3c4..7ce07ea 100644
+--- a/Source/Core/VideoCommon/Present.h
++++ b/Source/Core/VideoCommon/Present.h
+@@ -43,7 +43,8 @@ public:
+ 
+   void Present(PresentInfo* present_info = nullptr);
+   // A picture in between the game's (SmoothMotion).
+-  void PresentPicture(const RcTcacheEntry& picture);
++  // One in between the game's. False: there is no room for it yet, and it wasn't shown.
++  bool PresentPicture(const RcTcacheEntry& picture);
+   void ClearLastXfbId() { m_last_xfb_id = std::numeric_limits<u64>::max(); }
+ 
+   bool Initialize();
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index e9ea47a..aac79ea 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -158,6 +158,8 @@ struct Due
+ };
+ std::deque<Due> s_waiting;
+ int s_polls = 0;
++s64 s_try_again_ns = 0;  // the one that is due had no room: not before this
++std::atomic<u64> s_left_out = 0;
+ 
+ // Too much for this PC: fewer for a while.
+ s64 s_last_field_ns = 0, s_window_ns = 0;
+@@ -1045,6 +1047,11 @@ u64 PicturesShown()
+   return s_shown.load(std::memory_order_relaxed);
+ }
+ 
++u64 PicturesLeftOut()
++{
++  return s_left_out.load(std::memory_order_relaxed);
++}
++
+ void CountPicture()
+ {
+   const u64 count = s_shown.fetch_add(1, std::memory_order_relaxed) + 1;
+@@ -1191,8 +1198,12 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+     if (!at_once && waiting.due_ns < due(ready.pictures.front()) -
+                                          static_cast<s64>(ready.step * kField * 0.5))
+       s_waiting.push_back(std::move(waiting));
+-    else if (waiting.ours)
+-      Recycle(std::move(waiting.entry));
++    else
++    {
++      s_left_out.fetch_add(1, std::memory_order_relaxed);
++      if (waiting.ours)
++        Recycle(std::move(waiting.entry));
++    }
+   }
+   std::shared_ptr<TCacheEntry> first;
+   *nothing_now = !at_once;
+@@ -1227,8 +1238,9 @@ void Poll(bool now)
+ {
+   if (s_waiting.empty() || (!now && (++s_polls & 15) != 0))
+     return;
+-  const s64 soon = Now() + 300'000;
+-  if (soon < s_waiting.front().due_ns)
++  const s64 now_ns = Now();
++  const s64 soon = now_ns + 300'000;
++  if (soon < s_waiting.front().due_ns || now_ns < s_try_again_ns)
+     return;
+   // Behind by a whole picture (a screen a little slower than this waits for
+   // each one): that one is left out, and the rest are on time.
+@@ -1237,13 +1249,22 @@ void Poll(bool now)
+     if (s_waiting.front().ours)
+       Recycle(std::move(s_waiting.front().entry));
+     s_waiting.pop_front();
++    s_left_out.fetch_add(1, std::memory_order_relaxed);
+   }
+-  const Due due = std::move(s_waiting.front());
++  Due due = std::move(s_waiting.front());
+   s_waiting.pop_front();
++  if (g_presenter && due.entry->texture && !g_presenter->PresentPicture(due.entry))
++  {
++    // The screen still has earlier ones to show, or the graphics chip to draw. Waiting here would
++    // hold up the game's next frame: it is tried again until the next one is due.
++    s_try_again_ns = now_ns + 1'000'000;
++    s_waiting.push_front(std::move(due));
++    s_alarm.Set(s_try_again_ns);
++    return;
++  }
++  s_try_again_ns = 0;
+   if (!s_waiting.empty())
+     s_alarm.Set(s_waiting.front().due_ns);
+-  if (g_presenter && due.entry->texture)
+-    g_presenter->PresentPicture(due.entry);
+   if (due.ours)
+     Recycle(due.entry);
+ }
+diff --git a/Source/Core/VideoCommon/SmoothMotion.h b/Source/Core/VideoCommon/SmoothMotion.h
+index 2af26d4..3f68ab6 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.h
++++ b/Source/Core/VideoCommon/SmoothMotion.h
+@@ -32,6 +32,8 @@ double Rate();
+ u64 PicturesShown();
+ // In the last half second.
+ double PicturesPerSecond();
++// Left out in all, because the screen or the graphics chip had no room for them in time.
++u64 PicturesLeftOut();
+ // One was shown (GPU thread).
+ void CountPicture();
+ 

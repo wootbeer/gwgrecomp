@@ -1,0 +1,64 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 2b1908d..fbf3bc1 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -61,6 +61,7 @@
+ #include "UICommon/UICommon.h"
+ #include "VideoCommon/DriverInfo.h"
+ #include "VideoCommon/FrameDumper.h"
++#include "VideoCommon/GPUWait.h"
+ #include "VideoCommon/HalfFrameRate.h"
+ #include "VideoCommon/SmoothMotion.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+@@ -2033,6 +2034,20 @@ RuntimeRunResult Runtime::Run() {
+   // the slow spots of one test run, told from the log alone.
+   // The game module's counters for its native routines (gx_native_stats),
+   // read from the module by name; a module without them just has none.
++  // The settings that cost the graphics card something, for the log (as they were at the start).
++  if (!m_impl->config.headless) {
++    const GraphicsSettings &g = m_impl->config.graphics;
++    std::cout << fmt::format(
++                     "picture settings: antialiasing {}x{}{}, anisotropic {}x, glow {} (reach {:.2f}), "
++                     "sharpen {}%, vsync {}, scanlines {}, CRT {}, 3D {}, frame generation {}x, "
++                     "texture pack {}",
++                     g.msaa.value_or(1), g.ssaa.value_or(false) ? " (supersampled)" : "",
++                     g.fxaa ? " and FXAA" : "", 1 << g.anisotropy.value_or(0), g.bloom,
++                     g.glow_spread, g.sharpen, g.vsync.value_or(false) ? "on" : "off",
++                     g.scanlines ? "on" : "off", g.crt ? "on" : "off", g.stereo_mode ? "on" : "off",
++                     g.framegen, g.custom_textures.value_or(false) ? "on" : "off")
++              << std::endl;
++  }
+   std::string stats_module_path;
+   if (m_impl->config.module.kind == ModuleSource::Kind::DynamicPath)
+     stats_module_path = m_impl->config.module.path.string();
+@@ -2122,6 +2137,30 @@ RuntimeRunResult Runtime::Run() {
+                                shaders_before < 0 ? 0 : std::max(shaders - shaders_before, 0),
+                                shaders_before < 0 ? " (the game starting up)" : "")
+                 << std::endl;
++      // What held the pictures up, if something did: the graphics card at its limit, or not.
++      {
++        static u64 busy_before = 0, waited_before = 0, left_before = 0;
++        static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(seconds);
++        const auto now = std::chrono::steady_clock::now();
++        const double ns = std::chrono::duration<double, std::nano>(now - last).count();
++        last = now;
++        const u64 busy = GPUWait::g_busy_ns.load(std::memory_order_relaxed);
++        const u64 waited = GPUWait::g_total_ns.load(std::memory_order_relaxed);
++        const u64 left = SmoothMotion::PicturesLeftOut();
++        std::cout << fmt::format(
++                         "graphics card: {} busy, {:.0f}% of the time spent waiting for it or the "
++                         "screen{}",
++                         busy == 0 ? std::string("not known how") :
++                                     fmt::format("{:.0f}%", 100.0 * (busy - busy_before) / ns),
++                         100.0 * (waited - waited_before) / ns,
++                         SmoothMotion::Rate() > 0 ?
++                             fmt::format(", {} in-between pictures left out", left - left_before) :
++                             std::string())
++                  << std::endl;
++        busy_before = busy;
++        waited_before = waited;
++        left_before = left;
++      }
+       // The sine/cosine shortcut (and its cache) and floor: how often they
+       // ran and how they ended, so a log shows whether they are working.
+       if (!stats_looked) {
