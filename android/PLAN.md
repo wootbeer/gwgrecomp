@@ -184,3 +184,22 @@ Build steps are in [README.md](README.md).
    Netplay (2026-12-15): btgarecomp's session layer (PLAN.md, "Netplay"),
    dual core; the touch controls drive this phone's own port; not yet
    tried on phones.
+
+## First run on a device (2026-12-26, Retroid Pocket 6)
+
+The launcher and the import seemed to work; Play closed the app at once. Found by running an
+x86_64 build in the Android 13 emulator:
+
+- **Crash on Play**: Dolphin looks for Java classes of its own app (GameCube adapter, real Wii
+  Remotes, network addresses, OpenSL). Ours doesn't have them, and Android ends an app that goes on
+  after a failed lookup. They are skipped now.
+- **Black screen after it**: the disc's file names are Shift-JIS, which Android's iconv doesn't
+  know, so every name came out empty: on import and when the game opened a file. Dolphin's bundled
+  libiconv was meant to be used, but the option was set in the wrong case (`USE_SYSTEM_Iconv`).
+- The import checks every file's name and size now, and an import by the earlier version is noticed
+  and asked for again.
+- **A picked disc refused** ("not a disc image"), depending on where it is stored: the file was opened
+  again by path, which needs the storage permission. The picked file's descriptor is used now. A WBFS
+  image's search for its next part is skipped for it.
+- log.txt and the crash reports were empty on Android: both have the game's output now, and arm64
+  crashes their callers.

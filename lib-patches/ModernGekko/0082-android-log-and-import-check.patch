@@ -1,0 +1,191 @@
+diff --git a/tools/crash_report.cpp b/tools/crash_report.cpp
+index b4cba81..6c8415f 100644
+--- a/tools/crash_report.cpp
++++ b/tools/crash_report.cpp
+@@ -669,7 +669,7 @@ void WriteReports(const Fault& fault)
+   }
+ }
+ 
+-void CaptureStack(uintptr_t pc)
++void CaptureStack(uintptr_t pc, [[maybe_unused]] uintptr_t start_fp = 0)
+ {
+   host_frame_count = 0;
+ #if !defined(__ANDROID__)
+@@ -691,6 +691,24 @@ void CaptureStack(uintptr_t pc)
+ #else
+   if (pc != 0)
+     host_frames[host_frame_count++] = pc;
++#if defined(__aarch64__)
++  // The callers by the frame pointers, which everything on 64-bit Android keeps: x29 points at
++  // the caller's x29 and the return address. (Its top bits can hold a signature or a tag.)
++  uintptr_t fp = start_fp;
++  if (pc == 0)
++    fp = (uintptr_t)__builtin_frame_address(0);
++  while (host_frame_count < kMaxFrames && (fp & 7) == 0 && Readable(fp, 16))
++  {
++    const uintptr_t next = reinterpret_cast<const uintptr_t*>(fp)[0];
++    const uintptr_t caller = reinterpret_cast<const uintptr_t*>(fp)[1] & 0x0000FFFFFFFFFFFFull;
++    if (caller == 0)
++      break;
++    host_frames[host_frame_count++] = caller;
++    if (next <= fp)
++      break;
++    fp = next;
++  }
++#endif
+ #endif
+ }
+ 
+@@ -705,7 +723,7 @@ void SignalHandler(int sig, siginfo_t* info, void* uctx_void)
+       pause();
+   }
+   ucontext_t* uctx = static_cast<ucontext_t*>(uctx_void);
+-  uintptr_t pc = 0;
++  uintptr_t pc = 0, fp = 0;
+ #if defined(__x86_64__)
+   pc = (uintptr_t)uctx->uc_mcontext.gregs[REG_RIP];
+   const int regs[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+@@ -715,6 +733,7 @@ void SignalHandler(int sig, siginfo_t* info, void* uctx_void)
+   host_reg_count = 16;
+ #elif defined(__aarch64__)
+   pc = (uintptr_t)uctx->uc_mcontext.pc;
++  fp = (uintptr_t)uctx->uc_mcontext.regs[29];
+   for (int i = 0; i < 8; i++)
+   {
+     host_regs[i] = (uintptr_t)uctx->uc_mcontext.regs[i];       // arguments x0..x7
+@@ -723,7 +742,11 @@ void SignalHandler(int sig, siginfo_t* info, void* uctx_void)
+   host_reg_count = 16;
+ #endif
+   pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
+-  CaptureStack(pc);
++  CaptureStack(pc, fp);
++#if defined(__ANDROID__)
++  // What was just printed is still in the pipe: the thread that reads it goes on meanwhile.
++  usleep(100 * 1000);
++#endif
+   const char* what = sig == SIGSEGV ? "segmentation fault" :
+                      sig == SIGBUS  ? "bus error" :
+                      sig == SIGILL  ? "illegal instruction" :
+@@ -888,6 +911,13 @@ void StopCapture()
+   log_file = nullptr;
+ }
+ 
++#if defined(__ANDROID__)
++void Output(const char* data, size_t size)
++{
++  Record(data, size);
++}
++#endif
++
+ void ReportFatalError(const char* message)
+ {
+   fflush(stdout);
+diff --git a/tools/crash_report.hpp b/tools/crash_report.hpp
+index 0581c10..7e62d2f 100644
+--- a/tools/crash_report.hpp
++++ b/tools/crash_report.hpp
+@@ -16,6 +16,7 @@
+ // still leaves its log behind.
+ #pragma once
+ 
++#include <cstddef>
+ #include <filesystem>
+ 
+ namespace moderngekko::frontend::crash_report
+@@ -31,6 +32,12 @@ void SetUserDirectory(const std::filesystem::path& user_directory);
+ // itself again, which then keeps the log.
+ void StopCapture();
+ 
++#if defined(__ANDROID__)
++// What was printed, from the thread that sends it to logcat: Install doesn't
++// take the output there.
++void Output(const char* data, std::size_t size);
++#endif
++
+ // Reports a fatal error that isn't a CPU exception (an exception caught in
+ // main): writes a crash report holding the message.
+ void ReportFatalError(const char* message);
+diff --git a/tools/disc_extract.cpp b/tools/disc_extract.cpp
+index bad49cc..fe1f93f 100644
+--- a/tools/disc_extract.cpp
++++ b/tools/disc_extract.cpp
+@@ -9,6 +9,28 @@
+ 
+ namespace moderngekko::frontend {
+ 
++namespace {
++// The first file of the disc that isn't in the folder in full (the storage
++// was full, or a name could not be written), or an empty string.
++std::string MissingFile(const DiscIO::FileInfo &folder,
++                        const std::string &path) {
++  for (const DiscIO::FileInfo &file : folder) {
++    const std::string name = file.GetName();
++    const std::string file_path = path + "/" + name;
++    if (name.empty())
++      return file_path + "(a file without a name)";
++    if (file.IsDirectory()) {
++      if (std::string missing = MissingFile(file, file_path); !missing.empty())
++        return missing;
++    } else if (!File::Exists(file_path) ||
++               File::GetSize(file_path) != file.GetSize()) {
++      return file_path;
++    }
++  }
++  return {};
++}
++} // namespace
++
+ bool ExtractDisc(const std::string &image_path,
+                  const std::string &output_directory,
+                  const std::function<void(int)> &progress, std::string *error) {
+@@ -20,7 +42,7 @@ bool ExtractDisc(const std::string &image_path,
+   const std::unique_ptr<DiscIO::Volume> volume =
+       DiscIO::CreateVolume(image_path);
+   if (!volume)
+-    return fail("not a disc image Dolphin can read: " + image_path);
++    return fail("this file is not a disc image that can be read");
+   const DiscIO::Partition partition = volume->GetGamePartition();
+   const DiscIO::FileSystem *filesystem = volume->GetFileSystem(partition);
+   if (!filesystem)
+@@ -44,6 +66,10 @@ bool ExtractDisc(const std::string &image_path,
+                           });
+   if (!DiscIO::ExportSystemData(*volume, partition, out))
+     failed = true;
++  if (const std::string missing = MissingFile(*root, out + "files");
++      !missing.empty())
++    return fail("not every file was written (is the storage full?): " +
++                missing);
+   if (progress)
+     progress(100);
+   if (failed || !File::Exists(out + "sys/main.dol"))
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 8f89876..e05e49d 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <SDL3/SDL_error.h>
+ #include <SDL3/SDL_init.h>
++#include <SDL3/SDL_log.h>
+ #include <SDL3/SDL_stdinc.h>
+ #include <SDL3/SDL_messagebox.h>
+ #include <SDL3/SDL_video.h>
+@@ -1293,11 +1294,18 @@ void RedirectOutputToLogcat() {
+   setvbuf(stderr, nullptr, _IONBF, 0);
+   dup2(pipe_fds[1], STDOUT_FILENO);
+   dup2(pipe_fds[1], STDERR_FILENO);
++  // SDL's messages too, which would only reach logcat.
++  SDL_SetLogOutputFunction(
++      [](void *, int, SDL_LogPriority, const char *message) {
++        std::fprintf(stderr, "SDL: %s\n", message);
++      },
++      nullptr);
+   std::thread([] {
+     std::string line;
+     char buffer[512];
+     ssize_t count;
+     while ((count = read(pipe_fds[0], buffer, sizeof(buffer))) > 0) {
++      moderngekko::frontend::crash_report::Output(buffer, static_cast<std::size_t>(count));
+       for (ssize_t i = 0; i < count; ++i) {
+         if (buffer[i] == '\n') {
+           __android_log_write(ANDROID_LOG_INFO, "moderngekko", line.c_str());

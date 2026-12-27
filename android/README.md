@@ -99,7 +99,9 @@ Xclipse GPUs can be added the same way, but none has been tried here.
 
 ## Logs
 
-Without a computer: hold the app's icon and choose **Share log** to send the latest run's log.
+Without a computer: hold the app's icon and choose **Share log** to send the latest run's log. It
+also holds how Android saw the last runs end and Android's own log of the app, with the reason
+for a crash and its call stack.
 
 `adb logcat -s moderngekko` shows the game's log, with a line every 10 seconds of play: the
 frame rate, the longest frame, how many took over 50 ms and the busiest threads. That is what
@@ -107,4 +109,10 @@ to share if a phone runs the game slowly.
 
 ## Status
 
-See [PLAN.md](PLAN.md): builds; not yet run on a device.
+See [PLAN.md](PLAN.md): the import, the launcher and the start of the game run in the Android 13
+emulator (2026-12-27, software rendering, so far too slow to play). On a real device the launcher
+and the import screen have run.
+
+To run it in the emulator, build with `./gradlew assembleDebug -PgwgAbi=x86_64`. Without hardware
+virtualization the emulator needs `ANDROID_I_WANT_MY_TCG=yes` and `-accel off`, and takes about
+four minutes to the first screen.

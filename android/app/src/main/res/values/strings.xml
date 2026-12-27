@@ -3,6 +3,7 @@
     <string name="app_name">Geometry Wars: Galaxies</string>
     <string name="setup_title">Geometry Wars: Galaxies</string>
     <string name="setup_text">Choose your Geometry Wars: Galaxies (USA) disc image (ISO, RVZ, WBFS or any format Dolphin reads). It is copied into the app\'s storage once; the image itself is not changed.</string>
+    <string name="setup_again">The disc was not copied in full the last time. Please choose your Geometry Wars: Galaxies (USA) disc image again.</string>
     <string name="setup_choose">Choose disc image</string>
     <string name="setup_extracting">Extracting your disc: %1$d%%</string>
     <string name="setup_preparing">Preparing…</string>
@@ -10,6 +11,6 @@
     <string name="setup_failed">Could not read the disc image: %1$s</string>
     <string name="share_log">Share log</string>
     <string name="crash_title">The game closed unexpectedly</string>
-    <string name="crash_text">Share its log to help fix the problem? It has your device\'s model, its graphics driver and the game\'s messages.\n\nYou can share it later too: long-press the app icon, then Share log.</string>
+    <string name="crash_text">Share its log to help fix the problem? It has your device\'s model, its graphics driver, the game\'s messages and Android\'s own log of this app.\n\nYou can share it later too: long-press the app icon, then Share log.</string>
     <string name="crash_not_now">Not now</string>
 </resources>

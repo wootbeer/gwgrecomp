@@ -1,0 +1,180 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9f837ec..01af622 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -668,7 +668,9 @@ endif()
+ 
+ if(NOT WIN32)
+   if(ANDROID)
+-    set(USE_SYSTEM_Iconv OFF)
++    # Android's own iconv knows only the Unicode encodings: without Shift-JIS every name on a disc
++    # comes out empty. (The option's name is in upper case.)
++    set(USE_SYSTEM_ICONV OFF)
+   endif()
+   dolphin_find_optional_system_library(Iconv Externals/libiconv 1.14)
+ endif()
+diff --git a/Source/Android/jni/AndroidCommon/AndroidCommon.cpp b/Source/Android/jni/AndroidCommon/AndroidCommon.cpp
+index 029b64a..45546b5 100644
+--- a/Source/Android/jni/AndroidCommon/AndroidCommon.cpp
++++ b/Source/Android/jni/AndroidCommon/AndroidCommon.cpp
+@@ -221,6 +221,8 @@ std::vector<std::string> DoFileSearchAndroidContent(std::string_view directory,
+ 
+ int GetNetworkIpAddress()
+ {
++  if (!IDCache::GetNetworkHelperClass())
++    return 0;  // the core is in another app, without Dolphin's Java classes
+   JNIEnv* env = IDCache::GetEnvForThread();
+   return env->CallStaticIntMethod(IDCache::GetNetworkHelperClass(),
+                                   IDCache::GetNetworkHelperGetNetworkIpAddress());
+@@ -228,6 +230,8 @@ int GetNetworkIpAddress()
+ 
+ int GetNetworkPrefixLength()
+ {
++  if (!IDCache::GetNetworkHelperClass())
++    return 0;  // the core is in another app, without Dolphin's Java classes
+   JNIEnv* env = IDCache::GetEnvForThread();
+   return env->CallStaticIntMethod(IDCache::GetNetworkHelperClass(),
+                                   IDCache::GetNetworkHelperGetNetworkPrefixLength());
+@@ -235,6 +239,8 @@ int GetNetworkPrefixLength()
+ 
+ int GetNetworkGateway()
+ {
++  if (!IDCache::GetNetworkHelperClass())
++    return 0;  // the core is in another app, without Dolphin's Java classes
+   JNIEnv* env = IDCache::GetEnvForThread();
+   return env->CallStaticIntMethod(IDCache::GetNetworkHelperClass(),
+                                   IDCache::GetNetworkHelperGetNetworkGateway());
+diff --git a/Source/Core/AudioCommon/OpenSLESStream.cpp b/Source/Core/AudioCommon/OpenSLESStream.cpp
+index 28fe285..c4ccf0c 100644
+--- a/Source/Core/AudioCommon/OpenSLESStream.cpp
++++ b/Source/Core/AudioCommon/OpenSLESStream.cpp
+@@ -40,6 +40,8 @@ bool OpenSLESStream::Init()
+ {
+   JNIEnv* env = IDCache::GetEnvForThread();
+   jclass audio_utils = IDCache::GetAudioUtilsClass();
++  if (!audio_utils)
++    return false;  // the core is in another app, without Dolphin's Java classes
+   const SLuint32 sample_rate =
+       env->CallStaticIntMethod(audio_utils, IDCache::GetAudioUtilsGetSampleRate());
+   m_frames_per_buffer =
+diff --git a/Source/Core/Common/DirectIOFile.cpp b/Source/Core/Common/DirectIOFile.cpp
+index bfe598d..dd26003 100644
+--- a/Source/Core/Common/DirectIOFile.cpp
++++ b/Source/Core/Common/DirectIOFile.cpp
+@@ -15,7 +15,9 @@
+ #include "Common/MathUtil.h"
+ #include "Common/StringUtil.h"
+ #else
++#include <charconv>
+ #include <string>
++#include <string_view>
+ 
+ #include <fcntl.h>
+ #include <sys/stat.h>
+@@ -140,6 +142,19 @@ bool DirectIOFile::Open(const std::string& path, AccessMode access_mode, OpenMod
+ 
+     return IsOpen();
+   }
++
++  // A file the system's file picker handed over, already open. Opening its path again asks for the
++  // storage permission, which the app doesn't have for shared storage: use the descriptor itself.
++  constexpr std::string_view OPEN_FILES = "/proc/self/fd/";
++  if (access_mode == AccessMode::Read && path.starts_with(OPEN_FILES))
++  {
++    int fd = -1;
++    const char* const end = path.data() + path.size();
++    const auto [last, error] = std::from_chars(path.data() + OPEN_FILES.size(), end, fd);
++    if (error == std::errc{} && last == end)
++      m_fd = dup(fd);
++    return IsOpen();
++  }
+ #endif
+   int flags = O_RDWR;
+   if (access_mode == AccessMode::Read)
+diff --git a/Source/Core/Core/DolphinAnalytics.cpp b/Source/Core/Core/DolphinAnalytics.cpp
+index b41725e..edfec83 100644
+--- a/Source/Core/Core/DolphinAnalytics.cpp
++++ b/Source/Core/Core/DolphinAnalytics.cpp
+@@ -56,6 +56,12 @@ void DolphinAnalytics::AndroidSetGetValFunc(std::function<std::string(std::strin
+ {
+   s_get_val_func = std::move(func);
+ }
++
++// Empty where the core is in another app, which doesn't set the function.
++static std::string GetVal(const std::string& key)
++{
++  return s_get_val_func ? s_get_val_func(key) : std::string();
++}
+ #endif
+ 
+ DolphinAnalytics::DolphinAnalytics()
+@@ -296,9 +302,9 @@ void DolphinAnalytics::MakeBaseBuilder()
+   builder.AddData("win-ver-build", static_cast<u32>(winver.dwBuildNumber));
+ #elif defined(ANDROID)
+   builder.AddData("os-type", "android");
+-  builder.AddData("android-manufacturer", s_get_val_func("DEVICE_MANUFACTURER"));
+-  builder.AddData("android-model", s_get_val_func("DEVICE_MODEL"));
+-  builder.AddData("android-version", s_get_val_func("DEVICE_OS"));
++  builder.AddData("android-manufacturer", GetVal("DEVICE_MANUFACTURER"));
++  builder.AddData("android-model", GetVal("DEVICE_MODEL"));
++  builder.AddData("android-version", GetVal("DEVICE_OS"));
+ #elif defined(__APPLE__)
+   builder.AddData("os-type", "osx");
+ 
+diff --git a/Source/Core/Core/HW/WiimoteReal/IOAndroid.cpp b/Source/Core/Core/HW/WiimoteReal/IOAndroid.cpp
+index e82f389..9106271 100644
+--- a/Source/Core/Core/HW/WiimoteReal/IOAndroid.cpp
++++ b/Source/Core/Core/HW/WiimoteReal/IOAndroid.cpp
+@@ -26,6 +26,10 @@ auto WiimoteScannerAndroid::FindAttachedWiimotes() -> FindResults
+ {
+   FindResults results;
+ 
++  // The core is in another app, without Dolphin's Java classes.
++  if (!s_adapter_class)
++    return results;
++
+   NOTICE_LOG_FMT(WIIMOTE, "Finding Wiimotes");
+ 
+   JNIEnv* env = IDCache::GetEnvForThread();
+diff --git a/Source/Core/DiscIO/WbfsBlob.cpp b/Source/Core/DiscIO/WbfsBlob.cpp
+index 6f74497..9f6f5a9 100644
+--- a/Source/Core/DiscIO/WbfsBlob.cpp
++++ b/Source/Core/DiscIO/WbfsBlob.cpp
+@@ -61,7 +61,8 @@ u64 WbfsFileReader::GetDataSize() const
+ 
+ void WbfsFileReader::OpenAdditionalFiles(const std::string& path)
+ {
+-  if (path.length() < 4)
++  // An open file's number (Android's file picker) says nothing about where the next part is.
++  if (path.length() < 4 || path.starts_with("/proc/self/fd/"))
+     return;
+ 
+   ASSERT(!m_files.empty());  // The code below gives .wbf0 for index 0, but it should be .wbfs
+diff --git a/Source/Core/InputCommon/GCAdapter.cpp b/Source/Core/InputCommon/GCAdapter.cpp
+index 2b4f9bd..b33bede 100644
+--- a/Source/Core/InputCommon/GCAdapter.cpp
++++ b/Source/Core/InputCommon/GCAdapter.cpp
+@@ -554,6 +554,14 @@ void Init()
+   JNIEnv* const env = IDCache::GetEnvForThread();
+ 
+   const jclass adapter_class = env->FindClass("org/dolphinemu/dolphinemu/utils/GCAdapter");
++  if (!adapter_class)
++  {
++    // The core is in another app, without Dolphin's Java classes: no adapter. The failed lookup
++    // must be cleared, or Android ends the app at the next call into Java.
++    env->ExceptionClear();
++    s_adapter_class = nullptr;
++    return;
++  }
+   s_adapter_class = reinterpret_cast<jclass>(env->NewGlobalRef(adapter_class));
+ #endif
+ 
+@@ -767,6 +775,8 @@ void Shutdown()
+     libusb_hotplug_deregister_callback(*s_libusb_context, s_hotplug_handle);
+ #endif
+ #elif GCADAPTER_USE_ANDROID_IMPLEMENTATION
++  if (!s_adapter_class)
++    return;
+   JNIEnv* const env = IDCache::GetEnvForThread();
+   const jmethodID disable_hotplug_callback_func =
+       env->GetStaticMethodID(s_adapter_class, "disableHotplugCallback", "()V");

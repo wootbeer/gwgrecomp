@@ -32,6 +32,8 @@ val keystoreProperties = Properties().apply {
 }
 val hasReleaseKeystore = keystoreProperties.getProperty("storeFile") != null
 
+val gwgAbi: String = (findProperty("gwgAbi") as String?) ?: "arm64-v8a"
+
 val repoDir = rootProject.layout.projectDirectory.dir("..")
 
 android {
@@ -48,7 +50,8 @@ android {
         versionName = rootProject.file("../VERSION").readText().trim()
 
         ndk {
-            abiFilters += "arm64-v8a"
+            // -PgwgAbi=x86_64: for the Android emulator on a PC. (Phones are arm64.)
+            abiFilters += gwgAbi
         }
 
         externalNativeBuild {
@@ -70,10 +73,12 @@ android {
                 // libmain.so (the runner, Dolphin's core, SDL) and the game's module.
                 // The hooks: libadrenotools loads them from the app's native libraries to
                 // open a custom GPU driver (Advanced > GPU driver), as Dolphin's app does.
-                targets += listOf(
-                    "moderngekko-run", "gRGLE7D_recomp",
-                    "hook_impl", "main_hook", "file_redirect_hook", "gsl_alloc_hook",
-                )
+                targets += listOf("moderngekko-run", "gRGLE7D_recomp")
+                if (gwgAbi == "arm64-v8a") {
+                    targets += listOf(
+                        "hook_impl", "main_hook", "file_redirect_hook", "gsl_alloc_hook",
+                    )
+                }
             }
         }
     }

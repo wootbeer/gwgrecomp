@@ -107,7 +107,7 @@ public class SetupActivity extends Activity {
             // Only the APK's assets are new (an update): copy them, then play.
             prepareInBackground(null);
         } else {
-            text.setText(R.string.setup_text);
+            text.setText(imported() ? R.string.setup_again : R.string.setup_text);
         }
     }
 
@@ -116,6 +116,11 @@ public class SetupActivity extends Activity {
     }
 
     private boolean gameReady() {
+        return imported() && new File(gameDir(), "files/GameAudioDataWii.spd").isFile();
+    }
+
+    /** True after any import, one by the first test versions too: those lost the files' names. */
+    private boolean imported() {
         return new File(gameDir(), "sys/main.dol").isFile()
             && new File(getFilesDir(), "game/.verified").isFile();
     }

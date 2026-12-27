@@ -1,5 +1,7 @@
 package io.github.wootbeer.gwgrecomp;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
@@ -9,9 +11,11 @@ import android.net.Uri;
 import android.os.Build;
 import android.util.Log;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
@@ -85,10 +89,52 @@ final class LogFiles {
         try (OutputStream out = new FileOutputStream(report)) {
             write(out, header(context));
             section(out, "Latest crash", new File(dir, CRASH_LOG));
+            write(out, exits(context));
             section(out, "Log, latest run", new File(dir, "log.txt"));
             section(out, "Log, run before", new File(dir, "log-previous.txt"));
+            write(out, systemLog());
         }
         return report;
+    }
+
+    /** How the app's last runs ended, as Android saw it. */
+    private static String exits(Context context) {
+        StringBuilder text = new StringBuilder("\n===== How the last runs ended =====\n");
+        try {
+            ActivityManager manager = context.getSystemService(ActivityManager.class);
+            for (ApplicationExitInfo info : manager.getHistoricalProcessExitReasons(null, 0, 5)) {
+                text.append(timestamp(info.getTimestamp())).append(' ')
+                        .append(info.getProcessName()).append(": reason ").append(info.getReason())
+                        .append(", status ").append(info.getStatus())
+                        .append(", ").append(info.getPss() / 1024).append(" MB, ")
+                        .append(info.getDescription()).append('\n');
+            }
+        } catch (RuntimeException e) {
+            text.append(e).append('\n');
+        }
+        return text.toString();
+    }
+
+    /**
+     * Android's own log of this app (an app reads only its own lines): the reason for an abort and
+     * the crash's full call stack are only there.
+     */
+    private static String systemLog() {
+        StringBuilder text = new StringBuilder("\n===== Android's log of this app =====\n");
+        try {
+            Process logcat = new ProcessBuilder("logcat", "-d", "-v", "time", "-t", "3000",
+                    "-b", "main,system,crash").redirectErrorStream(true).start();
+            logcat.getOutputStream().close();
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                    logcat.getInputStream(), StandardCharsets.UTF_8))) {
+                for (String line; (line = in.readLine()) != null; ) {
+                    text.append(line).append('\n');
+                }
+            }
+        } catch (IOException e) {
+            text.append(e).append('\n');
+        }
+        return ADDRESS.matcher(text).replaceAll("(address)");
     }
 
     private static String header(Context context) {
