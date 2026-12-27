@@ -206,6 +206,7 @@ Under `[Video]` in `config.ini`, or on the command line (see
 |-|-|-|
 | `resolution` | `auto` (default: matches the window; phones start at `1280x720`), `1920x1080`, `2560x1440`, `3840x2160`... | The internal render size (Dolphin's integer scales of the Wii's 640x528). `--scale 1`-`12` sets the multiple directly. |
 | `antialiasing` | `off`, `msaa2`, `msaa4` (default), `msaa8`, `ssaa2`, `ssaa4`, `ssaa8` | Smooths the game's thin vector lines. SSAA also shades every sample: sharper, much heavier. |
+| `auto_resolution` | `false` (default on PCs), `true` (default on Android) | Lowers the internal resolution a step at a time while the graphics chip can't keep up; a step that doesn't help is taken back. Vulkan only. |
 | `fxaa` | `false` (default), `true` | Edge smoothing on the finished picture, for weak GPUs instead of MSAA. |
 | `frame_rate` | `60` (default), `30`, any rate from 61 to 500, `screen` | Above 60: smoother motion, [below](#more-than-60-frames-a-second). `30` draws and shows every other frame: about half the work for the graphics chip, and steadier on a slow one than a rate that keeps dropping from 60. The game's speed is the same. |
 | `shader_compile` | `ubershaders` (default), `background` (phones start with it), `wait` | What is drawn while a new effect's shader is being made: the effect, by one big shader that is slow on weak chips; nothing, for a moment; or the picture waits. Advanced > New effects. |

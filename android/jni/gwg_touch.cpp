@@ -9,8 +9,9 @@
 // (InputCommon/ControllerInterface/Touch), the same emulated controller a
 // gamepad drives: the left stick moves, the right stick aims and fires, BOMB is
 // L (the game bombs with it), PAUSE is +, OK and BACK are A and B for the
-// menus. An override holds while a finger does; a gamepad's own input takes
-// over as soon as it changes.
+// menus. A control is locked while a finger holds it: a plain override ends as
+// soon as the gamepad's own input changes, and a handheld's built-in sticks
+// report tiny changes at rest, which let go of the touch sticks.
 
 extern "C" {
 #include "descore/touch/descore_touch.h" // C, without guards of its own
@@ -67,14 +68,22 @@ bool ButtonsHidden() {
   }
 }
 
+void Hold(int player, ControlID control, double state) {
+  ciface::Touch::LockControlState(player, control, state);
+}
+
+void LetGo(int player, ControlID control) {
+  ciface::Touch::ClearControlState(player, control);
+}
+
 void OnKey(unsigned char key, int down) {
   if (key >= BUTTON_COUNT || !overrider_registered)
     return;
   for (const ControlID control : kControls[key]) {
     if (down)
-      ciface::Touch::SetControlState(Player(), control, 1.0);
+      Hold(Player(), control, 1.0);
     else
-      ciface::Touch::ReleaseControlState(Player(), control);
+      LetGo(Player(), control);
   }
 }
 
@@ -87,12 +96,12 @@ void OnStick(int index, float x, float y) {
   const ControlID cx = move ? ControlID::CLASSIC_LEFT_STICK_X : ControlID::CLASSIC_RIGHT_STICK_X;
   const ControlID cy = move ? ControlID::CLASSIC_LEFT_STICK_Y : ControlID::CLASSIC_RIGHT_STICK_Y;
   if (x == 0.0f && y == 0.0f) {
-    ciface::Touch::ReleaseControlState(Player(), cx);
-    ciface::Touch::ReleaseControlState(Player(), cy);
+    LetGo(Player(), cx);
+    LetGo(Player(), cy);
     return;
   }
-  ciface::Touch::SetControlState(Player(), cx, std::clamp(x, -1.0f, 1.0f));
-  ciface::Touch::SetControlState(Player(), cy, std::clamp(-y, -1.0f, 1.0f));
+  Hold(Player(), cx, std::clamp(x, -1.0f, 1.0f));
+  Hold(Player(), cy, std::clamp(-y, -1.0f, 1.0f));
 }
 
 void ReleaseAll() {
@@ -101,7 +110,7 @@ void ReleaseAll() {
   if (!overrider_registered)
     return;
   for (int i = ControlID::FIRST_WII_CONTROL; i <= ControlID::LAST_WII_CONTROL; ++i)
-    ciface::Touch::ReleaseControlState(Player(), static_cast<ControlID>(i));
+    LetGo(Player(), static_cast<ControlID>(i));
 }
 
 // Both sticks low in the corners, where thumbs rest; BOMB just above the aim

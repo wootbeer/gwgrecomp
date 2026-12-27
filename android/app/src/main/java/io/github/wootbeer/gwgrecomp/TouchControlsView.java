@@ -169,6 +169,10 @@ public class TouchControlsView extends SurfaceView implements SurfaceHolder.Call
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        // The sticks are near the edges, where Android takes a sideways thumb for its Back
+        // gesture and then cancels every finger, the other stick's too.
+        setSystemGestureExclusionRects(
+                java.util.Collections.singletonList(new android.graphics.Rect(0, 0, w, h)));
         relayout();
     }
 

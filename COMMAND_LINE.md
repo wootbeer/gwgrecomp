@@ -21,6 +21,7 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--texture-pack`, `--no-texture-pack` | `texture_pack` | texture packs in the `Textures` folder, default off |
 | `--dump-textures`, `--no-dump-textures` | `dump_textures` | saves the game's textures to `Dump/Textures`, default off |
 | `--fxaa`, `--no-fxaa` | `fxaa` | `true`, `false` |
+| `--auto-resolution`, `--no-auto-resolution` | `auto_resolution` | lower the resolution while the GPU can't keep up (Vulkan); on for Android, off on PCs |
 | `--frame-rate <n>` | `frame_rate` | `60` (default), `61`-`500` or `screen`: pictures drawn in between the game's (never more than the screen shows), `30`: every other frame is drawn; the game's speed is the same |
 | `--shader-compile <mode>` | `shader_compile` | `ubershaders` (default), `background` (new effects are left out until their shader is ready), `wait` |
 | `--anisotropy <n>` | `anisotropy` | `1`, `2`, `4`, `8`, `16` (default) |

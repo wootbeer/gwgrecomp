@@ -1,0 +1,386 @@
+diff --git a/Source/Core/InputCommon/ControllerInterface/SDL/SDL.cpp b/Source/Core/InputCommon/ControllerInterface/SDL/SDL.cpp
+index 5aeb9e0..c0db67d 100644
+--- a/Source/Core/InputCommon/ControllerInterface/SDL/SDL.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/SDL/SDL.cpp
+@@ -227,11 +227,25 @@ InputBackend::InputBackend(ControllerInterface* controller_interface)
+     }
+ 
+     SDL_Event e;
++#ifdef ANDROID
++    // On Android, SDL's wait puts its end-of-poll marker in the queue on each pass, and any event
++    // put there wakes the wait: SDL_WaitEvent never sleeps and keeps a whole core busy. Without the
++    // marker it sleeps. The timeout is for what SDL does only while events are pumped: looking for
++    // new controllers and ending rumble.
++    SDL_SetEventEnabled(SDL_EVENT_POLL_SENTINEL, false);
++    Common::ScopeGuard sentinel_guard([] { SDL_SetEventEnabled(SDL_EVENT_POLL_SENTINEL, true); });
++    while (true)
++    {
++      if (SDL_WaitEventTimeout(&e, 100) && !HandleEventAndContinue(e))
++        return;
++    }
++#else
+     while (SDL_WaitEvent(&e))
+     {
+       if (!HandleEventAndContinue(e))
+         return;
+     }
++#endif
+   });
+ 
+   m_init_event.Wait();
+diff --git a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
+index c82417e..f7ceb5f 100644
+--- a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
++++ b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
+@@ -5,12 +5,15 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <optional>
++#include <utility>
+ 
+ #include "Common/Assert.h"
+ #include "Common/MsgHandler.h"
+ 
+ #include "VideoBackends/Vulkan/VulkanContext.h"
+ #include "VideoCommon/Constants.h"
++#include "VideoCommon/GPUWait.h"
+ #include "vulkan/vulkan_core.h"
+ 
+ namespace Vulkan
+@@ -272,6 +275,7 @@ void CommandBufferManager::WaitForCommandBufferCompletion(u32 index)
+   CmdBufferResources& resources = m_command_buffers[index];
+ 
+   // Ensure this command buffer has been submitted.
++  std::optional<GPUWait::Scope> gpu_wait(std::in_place);
+   if (resources.waiting_for_submit.load(std::memory_order_acquire))
+   {
+     WaitForWorkerThreadIdle();
+@@ -284,6 +288,7 @@ void CommandBufferManager::WaitForCommandBufferCompletion(u32 index)
+       vkWaitForFences(g_vulkan_context->GetDevice(), 1, &resources.fence, VK_TRUE, UINT64_MAX);
+   if (res != VK_SUCCESS)
+     LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
++  gpu_wait.reset();
+ 
+   // Clean up any resources for command buffers between the last known completed buffer and this
+   // now-completed command buffer. If we use >2 buffers, this may be more than one buffer.
+@@ -448,7 +453,12 @@ void CommandBufferManager::SubmitCommandBuffer(u32 command_buffer_index,
+                                      &present_image_index,
+                                      nullptr};
+ 
+-    m_last_present_result = vkQueuePresentKHR(g_vulkan_context->GetPresentQueue(), &present_info);
++    {
++      // Some drivers wait for the picture to be finished here.
++      const GPUWait::Scope present_wait;
++      m_last_present_result =
++          vkQueuePresentKHR(g_vulkan_context->GetPresentQueue(), &present_info);
++    }
+     if (m_last_present_result != VK_SUCCESS)
+     {
+       // VK_ERROR_OUT_OF_DATE_KHR is not fatal, just means we need to recreate our swap chain.
+diff --git a/Source/Core/VideoBackends/Vulkan/ObjectCache.cpp b/Source/Core/VideoBackends/Vulkan/ObjectCache.cpp
+index 965721d..5cb2695 100644
+--- a/Source/Core/VideoBackends/Vulkan/ObjectCache.cpp
++++ b/Source/Core/VideoBackends/Vulkan/ObjectCache.cpp
+@@ -5,11 +5,13 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <type_traits>
+ 
+ #include "Common/FileUtil.h"
+ #include "Common/LinearDiskCache.h"
+ #include "Common/MsgHandler.h"
++#include "Common/Thread.h"
+ 
+ #include "VideoBackends/Vulkan/VKStreamBuffer.h"
+ #include "VideoBackends/Vulkan/VKTexture.h"
+@@ -25,6 +27,7 @@ ObjectCache::ObjectCache() = default;
+ 
+ ObjectCache::~ObjectCache()
+ {
++  StopSavingPipelineCache();
+   DestroyPipelineCache();
+   DestroySamplers();
+   DestroyPipelineLayouts();
+@@ -56,6 +59,7 @@ bool ObjectCache::Initialize()
+   {
+     if (!LoadPipelineCache())
+       return false;
++    StartSavingPipelineCache();
+   }
+   else
+   {
+@@ -68,6 +72,7 @@ bool ObjectCache::Initialize()
+ 
+ void ObjectCache::Shutdown()
+ {
++  StopSavingPipelineCache();
+   if (g_ActiveConfig.bShaderCache && m_pipeline_cache != VK_NULL_HANDLE)
+     SavePipelineCache();
+ }
+@@ -672,26 +677,69 @@ void ObjectCache::SavePipelineCache()
+     return;
+   }
+ 
+-  // Delete the old cache and re-create.
+-  File::Delete(m_pipeline_cache_filename);
++  // Written to a new file, which then takes the old one's place: an app ended meanwhile keeps the
++  // old one whole.
++  const std::string new_filename = m_pipeline_cache_filename + ".new";
++  File::Delete(new_filename, File::IfAbsentBehavior::NoConsoleWarning);
+ 
+   // We write a single key of 1, with the entire pipeline cache data.
+   // Not ideal, but our disk cache class does not support just writing a single blob
+   // of data without specifying a key.
+   Common::LinearDiskCache<u32, u8> disk_cache;
+   PipelineCacheReadIgnoreCallback callback;
+-  disk_cache.OpenAndRead(m_pipeline_cache_filename, callback);
++  disk_cache.OpenAndRead(new_filename, callback);
+   disk_cache.Append(1, data.data(), static_cast<u32>(data.size()));
+   disk_cache.Close();
++  File::Rename(new_filename, m_pipeline_cache_filename);
++}
++
++void ObjectCache::StartSavingPipelineCache()
++{
++#ifndef _WIN32
++  if (m_save_thread.joinable())
++    return;
++  m_pipelines_saved = m_pipelines_created.load();
++  m_save_thread_stop.Reset();
++  m_save_thread = std::thread([this] {
++    Common::SetCurrentThreadName("Shader saver");
++    u32 before = m_pipelines_saved;
++    // Once no more were made for a few seconds. Reading the cache may go on while pipelines are
++    // made with it; only destroying it may not, which waits for this thread.
++    while (!m_save_thread_stop.WaitFor(std::chrono::seconds(5)))
++    {
++      const u32 now = m_pipelines_created.load();
++      if (now != m_pipelines_saved && now == before)
++      {
++        SavePipelineCache();
++        m_pipelines_saved = now;
++      }
++      before = now;
++    }
++  });
++#endif
++}
++
++void ObjectCache::StopSavingPipelineCache()
++{
++  if (!m_save_thread.joinable())
++    return;
++  m_save_thread_stop.Set();
++  m_save_thread.join();
+ }
+ 
+ void ObjectCache::ReloadPipelineCache()
+ {
++  StopSavingPipelineCache();
+   SavePipelineCache();
+ 
+   if (g_ActiveConfig.bShaderCache)
++  {
+     LoadPipelineCache();
++    StartSavingPipelineCache();
++  }
+   else
++  {
+     CreatePipelineCache();
++  }
+ }
+ }  // namespace Vulkan
+diff --git a/Source/Core/VideoBackends/Vulkan/ObjectCache.h b/Source/Core/VideoBackends/Vulkan/ObjectCache.h
+index c3346ba..9e04cc6 100644
+--- a/Source/Core/VideoBackends/Vulkan/ObjectCache.h
++++ b/Source/Core/VideoBackends/Vulkan/ObjectCache.h
+@@ -4,14 +4,17 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <cstddef>
+ #include <map>
+ #include <memory>
++#include <thread>
+ #include <string>
+ #include <tuple>
+ #include <unordered_map>
+ 
+ #include "Common/CommonTypes.h"
++#include "Common/Event.h"
+ #include "Common/LinearDiskCache.h"
+ 
+ #include "VideoBackends/Vulkan/Constants.h"
+@@ -75,7 +78,14 @@ public:
+   // Reload pipeline cache. Call when host config changes.
+   void ReloadPipelineCache();
+ 
++  // One was made. The cache is then also saved while the game runs: phones (and the Steam Deck's
++  // library) mostly end an app without letting it close, and its shaders were all made again at the
++  // next start. Any thread.
++  void OnPipelineCreated() { m_pipelines_created.fetch_add(1, std::memory_order_relaxed); }
++
+ private:
++  void StartSavingPipelineCache();
++  void StopSavingPipelineCache();
+   bool CreateDescriptorSetLayouts();
+   void DestroyDescriptorSetLayouts();
+   bool CreatePipelineLayouts();
+@@ -108,6 +118,10 @@ private:
+   // pipeline cache
+   VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
+   std::string m_pipeline_cache_filename;
++  std::atomic<u32> m_pipelines_created{0};
++  u32 m_pipelines_saved = 0;
++  std::thread m_save_thread;
++  Common::Event m_save_thread_stop;
+ };
+ 
+ extern std::unique_ptr<ObjectCache> g_object_cache;
+diff --git a/Source/Core/VideoBackends/Vulkan/VKPipeline.cpp b/Source/Core/VideoBackends/Vulkan/VKPipeline.cpp
+index 6dbd9e5..eac2aaa 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKPipeline.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKPipeline.cpp
+@@ -430,6 +430,7 @@ std::unique_ptr<VKPipeline> VKPipeline::Create(const AbstractPipelineConfig& con
+     LOG_VULKAN_ERROR(res, "vkCreateGraphicsPipelines failed: ");
+     return VK_NULL_HANDLE;
+   }
++  g_object_cache->OnPipelineCreated();
+ 
+   return std::make_unique<VKPipeline>(config, pipeline, pipeline_layout, config.usage);
+ }
+diff --git a/Source/Core/VideoBackends/Vulkan/VKShader.cpp b/Source/Core/VideoBackends/Vulkan/VKShader.cpp
+index 9132085..509f132 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKShader.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKShader.cpp
+@@ -102,6 +102,7 @@ CreateShaderObject(ShaderStage stage, ShaderCompiler::SPIRVCodeVector spv, std::
+     LOG_VULKAN_ERROR(res, "vkCreateComputePipelines failed: ");
+     return nullptr;
+   }
++  g_object_cache->OnPipelineCreated();
+ 
+   return std::make_unique<VKShader>(std::move(spv), pipeline, name);
+ }
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+index 5f88540..b4ca7ac 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <optional>
++#include <utility>
+ 
+ #include "Common/Assert.h"
+ #include "Common/Contains.h"
+@@ -20,6 +22,7 @@
+ #include "VideoBackends/Vulkan/ObjectCache.h"
+ #include "VideoBackends/Vulkan/VKTexture.h"
+ #include "VideoBackends/Vulkan/VulkanContext.h"
++#include "VideoCommon/GPUWait.h"
+ #include "VideoCommon/Present.h"
+ 
+ #if defined(VK_USE_PLATFORM_XLIB_KHR)
+@@ -534,9 +537,12 @@ VkResult SwapChain::AcquireNextImage()
+     return VK_ERROR_SURFACE_LOST_KHR;
+   }
+ 
++  // A free picture comes only when the GPU is done with an earlier one (or the screen is).
++  std::optional<GPUWait::Scope> gpu_wait(std::in_place);
+   VkResult res = vkAcquireNextImageKHR(g_vulkan_context->GetDevice(), m_swap_chain, UINT64_MAX,
+                                        g_command_buffer_mgr->GetCurrentCommandBufferSemaphore(),
+                                        VK_NULL_HANDLE, &m_current_swap_chain_image_index);
++  gpu_wait.reset();
+   m_current_swap_chain_image_is_valid = res >= 0;
+   if (IsCurrentImageValid())
+     g_command_buffer_mgr->MarkCurrentCommandBufferSemaphoreUsed();
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+index 7b9bfb9..49e9b38 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+@@ -1045,9 +1045,11 @@ void VulkanContext::InitDriverDetails()
+     vendor = DriverDetails::VENDOR_QUALCOMM;
+     driver = DriverDetails::DRIVER_QUALCOMM;
+   }
+-  else if (vendor_id == 0x13B6 || device_name.contains("Mali"))
++  else if (vendor_id == 0x13B5 || vendor_id == 0x13B6 || device_name.contains("Mali") ||
++           device_name.contains("Immortalis"))
+   {
+-    // Currently only the ARM binary driver exists for Mali.
++    // Currently only the ARM binary driver exists for Mali. 0x13B5 is ARM's id; its larger GPUs
++    // since 2022 are named Immortalis.
+     vendor = DriverDetails::VENDOR_ARM;
+     driver = DriverDetails::DRIVER_ARM;
+   }
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index ac96450..4baae78 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -145,6 +145,7 @@ add_library(videocommon
+   PixelShaderManager.h
+   Glow.cpp
+   Glow.h
++  GPUWait.h
+   HalfFrameRate.h
+   SmoothMotion.cpp
+   SmoothMotion.h
+diff --git a/Source/Core/VideoCommon/GPUWait.h b/Source/Core/VideoCommon/GPUWait.h
+new file mode 100644
+index 0000000..1c2e3ac
+--- /dev/null
++++ b/Source/Core/VideoCommon/GPUWait.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 ModernGekko contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <atomic>
++#include <chrono>
++
++#include "Common/CommonTypes.h"
++
++// How long the renderer has waited for the graphics chip to finish earlier
++// frames, in all: tells a picture too heavy for it from a slow processor.
++namespace GPUWait
++{
++inline std::atomic<u64> g_total_ns{0};
++
++class Scope
++{
++public:
++  Scope() : m_start(std::chrono::steady_clock::now()) {}
++  ~Scope()
++  {
++    g_total_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                             std::chrono::steady_clock::now() - m_start)
++                             .count(),
++                         std::memory_order_relaxed);
++  }
++  Scope(const Scope&) = delete;
++  Scope& operator=(const Scope&) = delete;
++
++private:
++  std::chrono::steady_clock::time_point m_start;
++};
++}  // namespace GPUWait
+diff --git a/Source/Core/VideoCommon/ShaderCache.cpp b/Source/Core/VideoCommon/ShaderCache.cpp
+index bac55fa..00c6c0e 100644
+--- a/Source/Core/VideoCommon/ShaderCache.cpp
++++ b/Source/Core/VideoCommon/ShaderCache.cpp
+@@ -917,7 +917,10 @@ void ShaderCache::AppendGXPipelineUID(const GXPipelineUid& config)
+   {
+     WARN_LOG_FMT(VIDEO, "Writing pipeline UID to cache failed, closing file.");
+     m_gx_pipeline_uid_cache_file.Close();
++    return;
+   }
++  // On disk now: a phone may end the app without closing it. (Only for effects not seen before.)
++  m_gx_pipeline_uid_cache_file.Flush();
+ }
+ 
+ void ShaderCache::QueueVertexShaderCompile(const VertexShaderUid& uid, u32 priority)

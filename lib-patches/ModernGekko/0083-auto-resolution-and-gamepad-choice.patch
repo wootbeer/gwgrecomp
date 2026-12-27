@@ -1,0 +1,458 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 14787fc..b720c58 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -366,6 +366,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+     # Online leaderboards (leaderboard.cpp): Dolphin's curl, or the system's.
+     target_sources(moderngekko PRIVATE src/runtime/leaderboard.cpp src/runtime/lockstep.cpp
+         src/runtime/ingame_menu.cpp src/runtime/button_map.cpp src/runtime/save_states.cpp
++        src/runtime/auto_resolution.cpp
+         src/runtime/profiler.cpp)
+     if(WIN32)
+         target_link_libraries(moderngekko PRIVATE dbghelp winmm)
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index 9e3bfc8..b5c001a 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -51,6 +51,8 @@ struct GraphicsSettings
+   std::optional<int> texture_filter;     // TextureFilteringMode: 0 game's, 1 nearest, 2 linear
+   std::optional<int> output_resampling;  // OutputResamplingMode
+   std::optional<bool> vsync;
++  // Lower the internal resolution while the graphics chip can't keep up.
++  bool auto_resolution = false;
+   // The runtime's own post-processing pass (written to <user>/Shaders), run
+   // only when one of these differs from its default.
+   bool fxaa = false;
+diff --git a/src/runtime/android_perf.cpp b/src/runtime/android_perf.cpp
+index 5151138..ae120e8 100644
+--- a/src/runtime/android_perf.cpp
++++ b/src/runtime/android_perf.cpp
+@@ -341,7 +341,10 @@ void Frame() {
+     hint.report_frame(gap_ms);
+ 
+     const double window_s = std::chrono::duration<double>(now - window_start).count();
+-    if (window_s >= 10.0) {
++    // The first one is short: until it ends, Android knows nothing of the threads.
++    static bool first = true;
++    if (window_s >= (first ? 2.0 : 10.0)) {
++        first = false;
+         std::printf("[GWG] frame rate: %.1f fps over %.0f s, longest frame %.0f ms, %d over 50 ms\n",
+             frames / window_s, window_s, longest_ms, slow);
+         const std::vector<ThreadUse> use = thread_use(window_s);
+diff --git a/src/runtime/auto_resolution.cpp b/src/runtime/auto_resolution.cpp
+new file mode 100644
+index 0000000..8e71ad9
+--- /dev/null
++++ b/src/runtime/auto_resolution.cpp
+@@ -0,0 +1,129 @@
++// Lowers the internal resolution a step at a time while the graphics chip
++// can't keep up. The game's logic runs once a frame, so a picture too heavy for
++// a phone's GPU is slow motion, not just fewer frames.
++//
++// Only when the GPU is what is slow: the renderer spends much of the time
++// waiting for it (VideoCommon/GPUWait.h). A slow processor leaves the GPU
++// waiting instead, and a lower resolution would only look worse. A step that
++// doesn't make the game faster is taken back, and that is the end of it until
++// the settings change or the next start. The setting itself isn't touched.
++#include "auto_resolution.hpp"
++
++#include "ingame_menu.hpp"
++
++#include "Common/Config/Config.h"
++#include "Core/Config/GraphicsSettings.h"
++#include "VideoCommon/FramebufferManager.h"
++#include "VideoCommon/GPUWait.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <string>
++
++namespace moderngekko::runtime::auto_resolution {
++namespace {
++constexpr double kWindow = 3.0;      // seconds measured at a time
++constexpr double kSlow = 56.0;       // frames a second: below is slow
++constexpr double kGpuShare = 0.35;   // of the time, waiting for the GPU
++constexpr double kPause = 1.0;       // a gap this long is a load or a menu
++constexpr double kWorthIt = 1.05;    // a step has to be this much faster
++
++std::atomic<bool> s_on{false};
++std::atomic<int> s_wanted{0};
++std::atomic<unsigned> s_set{0}; // counts Set calls
++
++using Clock = std::chrono::steady_clock;
++
++struct State {
++  unsigned set = 0;
++  Clock::time_point start{}, last{};
++  unsigned long long waited = 0;
++  int frames = 0;
++  int slow_windows = 0;
++  int settle = 1;        // windows not looked at: the start, a change just made
++  int steps = 0;
++  int before_step = 0;   // the scale before the step being judged, or 0
++  double fps_before = 0;
++  bool done = false;
++};
++
++void Apply(int scale) { Config::SetBase(Config::GFX_EFB_SCALE, scale); }
++} // namespace
++
++void Set(bool on, int scale) {
++  s_wanted = scale;
++  s_on = on;
++  ++s_set;
++}
++
++void Frame() {
++  if (!s_on.load(std::memory_order_relaxed))
++    return;
++  static State s;
++  if (const unsigned set = s_set.load(); set != s.set) {
++    s = State{};
++    s.set = set;
++  }
++  if (s.done)
++    return;
++  const Clock::time_point now = Clock::now();
++  const auto seconds = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
++  const auto restart = [&] {
++    s.start = now;
++    s.frames = 0;
++    s.waited = GPUWait::g_total_ns.load(std::memory_order_relaxed);
++  };
++  const bool paused = s.last == Clock::time_point{} || seconds(now - s.last) > kPause;
++  s.last = now;
++  if (paused) {
++    restart();
++    return;
++  }
++  ++s.frames;
++  const double elapsed = seconds(now - s.start);
++  if (elapsed < kWindow)
++    return;
++  const double fps = s.frames / elapsed;
++  const double share =
++      (GPUWait::g_total_ns.load(std::memory_order_relaxed) - s.waited) / 1e9 / elapsed;
++  restart();
++  if (s.settle > 0) {
++    --s.settle;
++    return;
++  }
++
++  if (s.before_step != 0 && fps < kSlow && fps < s.fps_before * kWorthIt) {
++    // No faster: something else is slow.
++    std::printf("resolution: %.1f fps, was %.1f: a lower one doesn't help; back to %dx\n", fps,
++                s.fps_before, s.before_step);
++    std::fflush(stdout);
++    Apply(s.steps == 1 ? s_wanted.load() : s.before_step);
++    s.done = true;
++    return;
++  }
++  s.before_step = 0;
++  if (fps >= kSlow || share < kGpuShare) {
++    s.slow_windows = 0;
++    return;
++  }
++  if (++s.slow_windows < 2 || !g_framebuffer_manager)
++    return;
++  s.slow_windows = 0;
++  const int scale = static_cast<int>(g_framebuffer_manager->GetEFBScale());
++  if (scale <= 1) {
++    s.done = true;
++    return;
++  }
++  std::printf("resolution: %.1f fps, %.0f%% of the time waiting for the GPU: %dx to %dx\n", fps,
++              share * 100, scale, scale - 1);
++  std::fflush(stdout);
++  s.before_step = scale;
++  ++s.steps;
++  s.fps_before = fps;
++  s.settle = 1;
++  Apply(scale - 1);
++  ingame_menu::ShowNotice("Resolution lowered to " + std::to_string(640 * (scale - 1)) + "x" +
++                          std::to_string(528 * (scale - 1)) + " to keep up");
++}
++} // namespace moderngekko::runtime::auto_resolution
+diff --git a/src/runtime/auto_resolution.hpp b/src/runtime/auto_resolution.hpp
+new file mode 100644
+index 0000000..92076b8
+--- /dev/null
++++ b/src/runtime/auto_resolution.hpp
+@@ -0,0 +1,10 @@
++#pragma once
++
++// "Lower resolution when slow" (auto_resolution.cpp).
++namespace moderngekko::runtime::auto_resolution {
++// The setting, and the player's own resolution (Dolphin's scale; 0: the
++// window's size), each time the settings are applied. Starts over from it.
++void Set(bool on, int scale);
++// Once per game frame, on Dolphin's CPU thread.
++void Frame();
++} // namespace moderngekko::runtime::auto_resolution
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index ef1b401..f208a01 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -7,6 +7,7 @@
+ #ifdef __ANDROID__
+ #include "android_perf.hpp"
+ #endif
++#include "auto_resolution.hpp"
+ #include "leaderboard.hpp"
+ #include "button_map.hpp"
+ #include "ingame_menu.hpp"
+@@ -914,6 +915,7 @@ void FrameHook(const Core::CPUThreadGuard& guard)
+   if (g_widescreen)
+     widescreen::Frame(guard);
+   gecko::Frame(guard);
++  runtime::auto_resolution::Frame();
+   if (g_leaderboard)
+     runtime::leaderboard::Frame(guard);
+ #ifdef __ANDROID__
+@@ -929,6 +931,7 @@ void SetPicture(const GraphicsSettings& g)
+   SmoothMotion::SetRate(g.half_frame_rate ? 0 : g.smooth_rate);
+   if (g.internal_resolution_scale)
+     Config::SetBase(Config::GFX_EFB_SCALE, *g.internal_resolution_scale);
++  runtime::auto_resolution::Set(g.auto_resolution, g.internal_resolution_scale.value_or(0));
+   if (g.msaa)
+     Config::SetBase(Config::GFX_MSAA, static_cast<u32>(*g.msaa));
+   if (g.ssaa)
+@@ -1925,7 +1928,8 @@ RuntimeRunResult Runtime::Run() {
+   PatchEngine::SetFrameHook(FrameHook);
+ #else
+   PatchEngine::SetFrameHook(
+-      g_menu || g_intro_skip || s_starting || g_widescreen || g_leaderboard || !gecko::g_codes.empty()
++      g_menu || g_intro_skip || s_starting || g_widescreen || g_leaderboard ||
++              m_impl->config.graphics.auto_resolution || !gecko::g_codes.empty()
+           ? FrameHook
+                                                                               : nullptr);
+ #endif
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 935c73b..58a8581 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -411,6 +411,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
+     } else if (key == "texture_pack" || key == "dump_textures") {
+       if (!ParseBoolean(value, key == "texture_pack" ? &config.texture_pack : &config.dump_textures))
+         { error = key + " must be true or false"; return false; }
++    } else if (key == "auto_resolution") {
++      if (!ParseBoolean(value, &config.auto_resolution))
++        { error = "auto_resolution must be true or false"; return false; }
+     } else if (key == "fxaa") {
+       if (!ParseBoolean(value, &config.fxaa))
+         { error = "fxaa must be true or false"; return false; }
+@@ -715,6 +718,7 @@ std::string PictureLines(const ConfigResult &config) {
+   };
+   text("antialiasing", config.antialiasing, defaults.antialiasing);
+   flag("fxaa", config.fxaa, defaults.fxaa);
++  flag("auto_resolution", config.auto_resolution, defaults.auto_resolution);
+   flag("texture_pack", config.texture_pack, defaults.texture_pack);
+   flag("dump_textures", config.dump_textures, defaults.dump_textures);
+   if (config.frame_rate != defaults.frame_rate)
+@@ -1134,6 +1138,56 @@ void DiscardProfileForOtherScheme(const fs::path &user_directory) {
+ 
+ std::string KeyboardDevice() { return std::string(kKeyboardDevice); }
+ 
++std::string ProfileDevice(const fs::path &user_directory) {
++  std::ifstream input(ControllerConfigPath(user_directory));
++  std::string line;
++  bool in_player1 = false;
++  while (std::getline(input, line)) {
++    const std::string trimmed = Trim(line);
++    if (trimmed.starts_with('['))
++      in_player1 = trimmed == "[Wiimote1]";
++    const std::size_t separator = trimmed.find('=');
++    if (in_player1 && separator != std::string::npos &&
++        Trim(trimmed.substr(0, separator)) == "Device")
++      return Trim(trimmed.substr(separator + 1));
++  }
++  return {};
++}
++
++bool PointProfileAtGamepad(const fs::path &user_directory, const std::string &gamepad) {
++  // The mouse profile names the gamepad in each line, not once.
++  if (g_control_scheme == "mouse" || gamepad.empty())
++    return false;
++  const fs::path path = ControllerConfigPath(user_directory);
++  std::ifstream input(path, std::ios::binary);
++  if (!input)
++    return false;
++  std::string text, line;
++  bool in_player1 = false, changed = false;
++  while (std::getline(input, line)) {
++    const std::string trimmed = Trim(line);
++    if (trimmed.starts_with('['))
++      in_player1 = trimmed == "[Wiimote1]";
++    const std::size_t separator = trimmed.find('=');
++    if (in_player1 && !changed && separator != std::string::npos &&
++        Trim(trimmed.substr(0, separator)) == "Device") {
++      const std::string device = Trim(trimmed.substr(separator + 1));
++      // Another kind of device is the player's own profile.
++      if (device == gamepad || (device != kKeyboardDevice && !device.starts_with("SDL/")))
++        return false;
++      line = "Device = " + gamepad;
++      changed = true;
++    }
++    text += line + '\n';
++  }
++  input.close();
++  if (!changed)
++    return false;
++  std::ofstream output(path, std::ios::binary | std::ios::trunc);
++  output << text;
++  return static_cast<bool>(output);
++}
++
+ bool EnsureKeyboardControllerConfig(const fs::path &user_directory,
+                                     std::string *message) {
+   if (ControllerConfigExists(user_directory)) {
+diff --git a/tools/frontend_config.hpp b/tools/frontend_config.hpp
+index f7daf2c..5356a93 100644
+--- a/tools/frontend_config.hpp
++++ b/tools/frontend_config.hpp
+@@ -61,6 +61,12 @@ struct ConfigResult {
+   // "msaa4", "msaa8", "ssaa2", "ssaa4" or "ssaa8".
+   std::string antialiasing = "msaa4";
+   bool fxaa = false;
++  // Lower the resolution while the graphics chip can't keep up.
++#ifdef __ANDROID__
++  bool auto_resolution = true;
++#else
++  bool auto_resolution = false;
++#endif
+   bool texture_pack = false;   // packs in <user>/Textures
+   bool dump_textures = false;  // for making one
+   // 60, or 30: every other frame drawn. More: pictures drawn in between the
+@@ -158,6 +164,13 @@ bool EnsureControllerConfig(const std::filesystem::path &user_directory,
+ // Dolphin's name for the keyboard and mouse here (on Android, a device that
+ // isn't there: the touch controls drive player 1 without one).
+ std::string KeyboardDevice();
++// Player 1's device in the profile, or empty.
++std::string ProfileDevice(const std::filesystem::path &user_directory);
++// Points player 1's profile at `gamepad` (the one connected) if it is for
++// another one or for the keyboard: the profile is written once, at the first
++// start. Everything else in it stays. False: nothing to change.
++bool PointProfileAtGamepad(const std::filesystem::path &user_directory,
++                           const std::string &gamepad);
+ // No gamepad chosen: a profile for the keyboard alone, if there is none.
+ bool EnsureKeyboardControllerConfig(const std::filesystem::path &user_directory,
+                                     std::string *message);
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index e05e49d..d02a3c6 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -168,7 +168,7 @@ void Usage() {
+                "       [--scale <1-12>] [--antialiasing <off|msaa2|msaa4|msaa8|ssaa2|ssaa4|ssaa8>]\n"
+                "       [--frame-rate <30|60-500|screen>] [--shader-compile <ubershaders|background|wait>]\n"
+                "       [--texture-pack | --no-texture-pack] [--dump-textures | --no-dump-textures]\n"
+-               "       [--fxaa | --no-fxaa] [--anisotropy <1|2|4|8|16>]\n"
++               "       [--fxaa | --no-fxaa] [--auto-resolution | --no-auto-resolution] [--anisotropy <1|2|4|8|16>]\n"
+                "       [--texture-filter <game|smooth|sharp>] [--upscale-filter <filter>]\n"
+                "       [--vsync | --no-vsync] [--bloom <game|low|medium|high>] [--crt | --no-crt]\n"
+                "       [--curve | --no-curve] [--lcd | --no-lcd]\n"
+@@ -396,6 +396,7 @@ void SetGraphics(const moderngekko::frontend::ConfigResult &config,
+       g.output_resampling = i;
+   g.vsync = config.vsync;
+   g.fxaa = config.fxaa;
++  g.auto_resolution = config.auto_resolution;
+   g.custom_textures = config.texture_pack;
+   g.dump_textures = config.dump_textures;
+   g.half_frame_rate = config.frame_rate == 30;
+@@ -608,6 +609,10 @@ int RunMain(int argc, char **argv) {
+       overrides.emplace_back("dump_textures", "true");
+     else if (arg == "--no-dump-textures")
+       overrides.emplace_back("dump_textures", "false");
++    else if (arg == "--auto-resolution")
++      overrides.emplace_back("auto_resolution", "true");
++    else if (arg == "--no-auto-resolution")
++      overrides.emplace_back("auto_resolution", "false");
+     else if (arg == "--fxaa")
+       overrides.emplace_back("fxaa", "true");
+     else if (arg == "--no-fxaa")
+@@ -860,7 +865,10 @@ int RunMain(int argc, char **argv) {
+     // No controller chosen: keyboard and mouse, plus the first gamepad if one
+     // is connected (on a Steam Deck, Steam Input's pad), so it works at once.
+     std::string controller_message;
+-    const std::string gamepad = moderngekko::frontend::FirstGamepadDevice();
++    const std::string gamepad = moderngekko::frontend::FirstGamepadDevice(
++        moderngekko::frontend::ProfileDevice(config.user_directory));
++    if (moderngekko::frontend::PointProfileAtGamepad(config.user_directory, gamepad))
++      std::cout << "controller configuration: now for " << gamepad << '\n';
+     const bool ok =
+         gamepad.empty()
+             ? moderngekko::frontend::EnsureKeyboardControllerConfig(
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index 6a38af3..10303b7 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -594,14 +594,36 @@ std::string VersionText(const RuntimeConfig &runtime_config, const GameMetadata
+ }
+ } // namespace
+ 
+-std::string FirstGamepadDevice() {
++std::string FirstGamepadDevice(const std::string &preferred) {
+   // Steam Input on a Steam Deck shows the built-in controls as one SDL
+   // gamepad, so the first gamepad found is the one to use.
+   if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+     return {};
+   const std::vector<ControllerOption> controllers = EnumerateControllers();
++  // On a phone anything with arrow keys counts as a gamepad: a keyboard, a
++  // fingerprint reader's swipes. One with two sticks goes before those.
++  // `preferred` before any other, if it has them.
++  std::size_t best = 0;
++  bool found = false;
++  int count = 0;
++  SDL_JoystickID *ids = SDL_GetGamepads(&count);
++  for (int i = 0; ids && i < count && i < static_cast<int>(controllers.size()); ++i) {
++    SDL_Gamepad *gamepad = SDL_OpenGamepad(ids[i]);
++    const bool sticks = gamepad && SDL_GamepadHasAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTX) &&
++                        SDL_GamepadHasAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTX);
++    if (gamepad)
++      SDL_CloseGamepad(gamepad);
++    const bool wanted = controllers[i].device == preferred;
++    if (sticks && (!found || wanted)) {
++      best = static_cast<std::size_t>(i);
++      found = true;
++    }
++    if (sticks && wanted)
++      break;
++  }
++  SDL_free(ids);
+   SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+-  return controllers.empty() ? std::string() : controllers.front().device;
++  return controllers.empty() ? std::string() : controllers[best].device;
+ }
+ 
+ 
+diff --git a/tools/netplay_session.hpp b/tools/netplay_session.hpp
+index 18545a1..41c83b6 100644
+--- a/tools/netplay_session.hpp
++++ b/tools/netplay_session.hpp
+@@ -39,9 +39,10 @@ struct NetplayOptions {
+   bool browse = false;
+ };
+ 
+-// The Dolphin device name ("SDL/0/<name>") of the first SDL gamepad, or
+-// empty if there is none.
+-std::string FirstGamepadDevice();
++// The Dolphin device name ("SDL/0/<name>") of the first SDL gamepad with
++// two sticks (`preferred` if it is one), else of the first at all, or empty if
++// there is none.
++std::string FirstGamepadDevice(const std::string &preferred = {});
+ 
+ // `played`: whether a game began (false: the lobby was left, or failed).
+ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 2749413..71726b8 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -211,6 +211,8 @@ const std::vector<Setting> &PageSettings(Page page) {
+        "Sets resolution, anti-aliasing, filtering and frame rate for your graphics chip."},
+       {Setting::Kind::Resolution, "Internal resolution",
+        "Render size. Higher is sharper and heavier."},
++      Toggle("Lower it when slow", &C::auto_resolution,
++             "Lowers the resolution while your graphics chip can't keep up. Vulkan only."),
+       Pick("Screen shape", &C::aspect,
+            {{"auto", "Fit the screen (true widescreen)"},
+             {"16:9", "16:9"},

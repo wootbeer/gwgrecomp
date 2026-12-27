@@ -142,6 +142,43 @@ Build steps are in [README.md](README.md).
 - Not needed here: ortarecomp's Mali pipeline fixes (its interpreter shaders never
   finished compiling; phones here build each scene's own shaders in the background).
 
+## First reports from a phone (Retroid Pocket 6, 2026-12-26)
+
+60 fps throughout at 1280x720 in the campaign and Retro Evolved. From its log and the owner:
+
+- **A thread kept a whole core busy** ("Thread-4", 98%, always): SDL's
+  `SDL_WaitEvent` on Android puts its end-of-poll marker in the queue on each
+  pass, and that wakes the wait. Dolphin's gamepad thread now waits without the
+  marker (dolphin/0052). It was also one of the threads kept on the fast cores,
+  so on a slower phone it took one of them from the game.
+- **Both touch sticks at once**: a touch control was let go whenever the
+  gamepad's own input changed; a handheld's sticks report tiny changes at rest.
+  Touch controls are now locked while a finger is on them, and the edges are
+  taken out of Android's Back gesture, which cancels every finger.
+
+Another round against warecomp, snprecomp and ortarecomp, patch by patch:
+
+- **Shaders kept when the app is killed** (warecomp plume 0014): the driver's
+  shader cache was only written when the game closed properly. Now a few seconds
+  after new shaders too, and the list of effects seen as soon as one is added.
+- **ARM GPUs**: Dolphin looked for vendor 0x13B6 (ARM is 0x13B5) or "Mali" in
+  the name, so the larger ones since 2022 ("Immortalis") got none of its Mali
+  workarounds.
+- **Lower it when slow** (new, `auto_resolution`, on for Android): lowers the
+  internal resolution a step at a time while the GPU can't keep up
+  (`src/runtime/auto_resolution.cpp`).
+- **Which gamepad**: a device with arrow keys only (a keyboard, a fingerprint
+  reader's swipes) counted as the first gamepad and got the controls. One with
+  two sticks goes first now. And the controller profile, written at the first
+  start, now follows the gamepad that is connected: before, one first connected
+  later was ignored (on PCs too).
+- Performance hints start after 2 seconds of play, not 10.
+- Already here or not needed: negative clip rectangles, failed shaders not tried
+  again, present wait (not used), descriptor indexing (not used), depth and swap
+  chain formats, game mode config, custom drivers.
+
+None of the Mali or Xclipse parts has run on such a device.
+
 ## Step 5 so far (performance, not yet measured on a device)
 
 - Frame pacing hints from warecomp (`src/game/perf.cpp`, measured there on
