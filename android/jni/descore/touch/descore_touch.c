@@ -31,7 +31,8 @@ static DescoreTouchKeyFn s_key_fn = NULL;
 static DescoreTouchTapFn s_tap_fn = NULL;
 
 /* analog sticks + look pad */
-typedef struct { float cx, cy, r, vx, vy; DescoreTouchStickFn fn; bool set; int pointer; int style; } StickState;
+typedef struct { float cx, cy, r, vx, vy; DescoreTouchStickFn fn; bool set; int pointer; int style;
+    float home_x, home_y, zone_x, zone_y, zone_w, zone_h; /* zone_w 0: a fixed stick */ } StickState;
 static StickState s_sticks[DESCORE_TOUCH_MAX_STICKS];
 static float s_look_x, s_look_y, s_look_w, s_look_h;
 static DescoreTouchLookFn s_look_fn = NULL;
@@ -70,6 +71,16 @@ void descore_touch_set_stick(int index, float cx, float cy, float radius, Descor
     if (index < 0 || index >= DESCORE_TOUCH_MAX_STICKS) return;
     s_sticks[index].cx = cx; s_sticks[index].cy = cy; s_sticks[index].r = radius; s_sticks[index].fn = fn;
     s_sticks[index].set = true; s_sticks[index].vx = s_sticks[index].vy = 0; s_sticks[index].pointer = -1;
+    s_sticks[index].home_x = cx; s_sticks[index].home_y = cy; s_sticks[index].zone_w = 0;
+}
+
+void descore_touch_set_stick_zone(int index, float x, float y, float w, float h) {
+    if (index < 0 || index >= DESCORE_TOUCH_MAX_STICKS) return;
+    s_sticks[index].zone_x = x; s_sticks[index].zone_y = y; s_sticks[index].zone_w = w; s_sticks[index].zone_h = h;
+}
+
+static bool in_stick_zone(const StickState *st, float x, float y) {
+    return st->zone_w > 0 && x >= st->zone_x && x < st->zone_x + st->zone_w && y >= st->zone_y && y < st->zone_y + st->zone_h;
 }
 
 void descore_touch_set_lookpad(float x, float y, float w, float h, DescoreTouchLookFn fn) {
@@ -101,7 +112,10 @@ unsigned descore_touch_dpad_dirs(float x, float y) {
 static void stick_update(int i, float x, float y) {
     StickState *st = &s_sticks[i];
     float dx = (x - st->cx) / st->r, dy = (y - st->cy) / st->r, len = sqrtf(dx * dx + dy * dy);
-    if (len > 1.0f) { dx /= len; dy /= len; }
+    if (len > 1.0f) {
+        dx /= len; dy /= len;
+        if (st->zone_w > 0) { st->cx = x - dx * st->r; st->cy = y - dy * st->r; }
+    }
     st->vx = dx; st->vy = dy;
     if (st->fn) st->fn(i, dx, dy);
 }
@@ -109,6 +123,7 @@ static void stick_update(int i, float x, float y) {
 static void stick_release(int i) {
     StickState *st = &s_sticks[i];
     st->pointer = -1; st->vx = st->vy = 0;
+    st->cx = st->home_x; st->cy = st->home_y;
     if (st->fn) st->fn(i, 0.0f, 0.0f);
 }
 
@@ -122,6 +137,11 @@ static bool sticks_down(int pointer_id, float x, float y) {
         if (!st->set || st->pointer != -1) continue;
         dx = x - st->cx; dy = y - st->cy;
         if (dx * dx + dy * dy <= st->r * st->r * 1.69f) { st->pointer = pointer_id; stick_update(i, x, y); return true; }
+    }
+    for (i = 0; i < DESCORE_TOUCH_MAX_STICKS; ++i) {
+        StickState *st = &s_sticks[i];
+        if (!st->set || st->pointer != -1 || !in_stick_zone(st, x, y)) continue;
+        st->pointer = pointer_id; st->cx = x; st->cy = y; stick_update(i, x, y); return true;
     }
     if (s_look_fn && s_look_pointer == -1 && x >= s_look_x && x < s_look_x + s_look_w && y >= s_look_y && y < s_look_y + s_look_h) {
         s_look_pointer = pointer_id; s_look_last_x = x; s_look_last_y = y; return true;
@@ -448,6 +468,7 @@ bool descore_touch_hit_test(float x, float y) {
             if (!st->set) continue;
             dx = x - st->cx; dy = y - st->cy;
             if (dx * dx + dy * dy <= st->r * st->r * 1.69f) return true; /* sticks_down()'s grab radius */
+            if (in_stick_zone(st, x, y)) return true;
         }
         if (s_look_fn && x >= s_look_x && x < s_look_x + s_look_w && y >= s_look_y && y < s_look_y + s_look_h) {
             return true;

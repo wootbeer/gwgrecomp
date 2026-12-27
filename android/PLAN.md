@@ -156,6 +156,23 @@ Build steps are in [README.md](README.md).
   Touch controls are now locked while a finger is on them, and the edges are
   taken out of Android's Back gesture, which cancels every finger.
 
+From its second log and the owner (touch only):
+
+- **The ship stopped now and then**: the game ignores a stick up to about 0.3 of
+  the way (measured: 0.25 nothing, 0.35 moves), a third of the touch circle, and
+  the thumb crosses it on each change of direction. Past a small rest area the
+  touch stick is now beyond that at once. A thumb put down outside the circle did
+  nothing: the stick now comes to it, and follows one that drifts away
+  (`descore_touch_set_stick_zone`).
+- **The game's menus** listen to the D-pad only, never the stick. The D-pad does
+  nothing in play, so the touch move stick presses it too.
+- **MENU** (the in-game menu) and **START** (was PAUSE) buttons; OK is by the
+  right thumb. Buttons have an edge and brighter names.
+- **Auto** with a handheld's own gamepad: a touch shows the controls, the gamepad
+  hides them again.
+- The touch code's messages reach the shared log (Dolphin takes SDL's over), and
+  say when Android takes the fingers away. Drawing is once per frame, by the GPU.
+
 Another round against warecomp, snprecomp and ortarecomp, patch by patch:
 
 - **Shaders kept when the app is killed** (warecomp plume 0014): the driver's

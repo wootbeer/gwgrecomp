@@ -58,7 +58,7 @@ moderngekko-run --game game/RGLE7D --skip-intro auto --aspect 4:3 --fullscreen
 | `--save-file <n>` | `save_file` | `1`, `2` or `3`: separate saves, default `1` |
 | `--skip-intro <mode>` | `skip_intro` | `press` (default: any button skips the safety and logo screens), `auto` (skip without a press), `off` |
 | `--scheme <scheme>` | `scheme` | `twinstick` (default), `mouse` |
-| `--set touch=<mode>` | `touch` | Android's touch controls: `auto` (default: hidden while a gamepad is connected), `always`, `off` |
+| `--set touch=<mode>` | `touch` | Android's touch controls: `auto` (default: hidden while a gamepad is used; a touch shows them), `always`, `off` |
 | `--set touch_size=<n>` | `touch_size` | `0` to `8` (default `2`) |
 | `--set touch_opacity=<n>` | `touch_opacity` | `0` to `100` (default `30`) |
 | `--leaderboard`, `--no-leaderboard` | `leaderboard` | `true`, `false` (default): send your best scores to the leaderboard server |

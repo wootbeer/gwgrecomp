@@ -1,0 +1,26 @@
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index 461fc97..e267b09 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -817,7 +817,7 @@ void DrawHint()
+     return;
+   left -= std::min(ImGui::GetIO().DeltaTime, 0.05f);
+   const ImVec2 display = ImGui::GetIO().DisplaySize;
+-  const char* text = g_touch.load() ? "Settings: Back" : "Menu and settings: Start + Select, or F10";
++  const char* text = g_touch.load() ? "Settings: MENU, Back, or Start + Select" : "Menu and settings: Start + Select, or F10";
+   const float size = std::max(ImGui::GetFontSize(), display.y * 0.032f);
+   const ImVec2 area = ImGui::GetFont()->CalcTextSizeA(size, 10000.0f, 0.0f, text);
+   const ImVec2 at((display.x - area.x) * 0.5f, display.y * 0.93f - area.y);
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 71726b8..0bf1b31 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -332,7 +332,7 @@ const std::vector<Setting> &PageSettings(Page page) {
+             "Raise it a little if the ship moves or fires by itself."),
+       Toggle("Swap sticks", &C::swap_sticks, "Move with the right stick, fire with the left."),
+       Pick("Touch controls", &C::touch,
+-           {{"auto", "Auto (hidden while a gamepad is connected)"},
++           {{"auto", "Auto (hidden while a gamepad is used)"},
+             {"always", "Always"},
+             {"off", "Off"}},
+            "In game, the phone's Back button changes these too.", kAndroid),

@@ -4,6 +4,7 @@
  *  - DESCORE_TOUCH_NO_GL builds without GL; descore_touch_draw() is then left out, and the host draws the
  *    controls from descore_touch_get_shapes() instead (the same shapes and alphas as the GLES3 path).
  *  - descore_touch_hit_test(), so a host can pass a touch that lands on no control to what is beneath.
+ * Changed here for Geometry Wars: Galaxies: descore_touch_set_stick_zone() (a stick that comes to the thumb).
  * To merge back when descore becomes its own project. Taken unchanged from wootbeer/btgarecomp (its Android
  * branch) for Sin and Punishment, and from there (wootbeer/snprecomp) for Panzer Dragoon Orta; from
  * there (wootbeer/ortarecomp) unchanged for Geometry Wars: Galaxies. */
@@ -136,6 +137,10 @@ void descore_touch_draw(void);
 typedef void (*DescoreTouchStickFn)(int stick_index, float x, float y);
 /* Circle at (cx, cy) with radius in screen pixels. A touch starting within 1.3x radius grabs it. */
 void descore_touch_set_stick(int index, float cx, float cy, float radius, DescoreTouchStickFn fn);
+/* Optional, after descore_touch_set_stick() (which clears it): a touch in this rectangle that misses the
+ * stick takes it too, and the stick's centre comes to the finger; and a finger further out than the radius
+ * pulls the centre along, so turning back answers at once. Let go, the stick returns to its place. */
+void descore_touch_set_stick_zone(int index, float x, float y, float w, float h);
 /* How a stick looks and reads. ANALOG (the default): a disc with a thumb that follows the finger. DPAD: a
  * cross-shaped digital pad for 2D games; the same finger tracking (slide between directions without lifting),
  * drawn as a cross with the pressed arm(s) lit. The callback still gets x, y; decode them with

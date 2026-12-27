@@ -8,8 +8,10 @@
 // player 1's Classic Controller through Dolphin's touch input overrider
 // (InputCommon/ControllerInterface/Touch), the same emulated controller a
 // gamepad drives: the left stick moves, the right stick aims and fires, BOMB is
-// L (the game bombs with it), PAUSE is +, OK and BACK are A and B for the
-// menus. A control is locked while a finger holds it: a plain override ends as
+// L (the game bombs with it), START is + (it pauses), OK and BACK are A and B
+// for the game's menus. Those listen to the D-pad only, and the D-pad does
+// nothing in play, so the left stick presses it too. MENU opens the in-game
+// menu (settings, quit). A control is locked while a finger holds it: a plain override ends as
 // soon as the gamepad's own input changes, and a handheld's built-in sticks
 // report tiny changes at rest, which let go of the touch sticks.
 
@@ -30,8 +32,10 @@ extern "C" {
 #include <jni.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -39,11 +43,12 @@ namespace {
 
 using ciface::Touch::ControlID;
 
-enum Button { BUTTON_A, BUTTON_B, BUTTON_BOMB, BUTTON_PAUSE, BUTTON_COUNT };
-const char *const kLabels[BUTTON_COUNT] = {"OK", "BACK", "BOMB", "PAUSE"};
+enum Button { BUTTON_A, BUTTON_B, BUTTON_BOMB, BUTTON_START, BUTTON_MENU, BUTTON_COUNT };
+const char *const kLabels[BUTTON_COUNT] = {"OK", "BACK", "BOMB", "START", "MENU"};
+constexpr int kGameButtons = BUTTON_MENU; // those before it are the controller's
 // The Classic Controller inputs each button holds (BOMB: L, both its click
 // and its analog travel, as a pad's trigger pulled all the way).
-const ControlID kControls[BUTTON_COUNT][2] = {
+const ControlID kControls[kGameButtons][2] = {
     {ControlID::CLASSIC_A_BUTTON, ControlID::CLASSIC_A_BUTTON},
     {ControlID::CLASSIC_B_BUTTON, ControlID::CLASSIC_B_BUTTON},
     {ControlID::CLASSIC_L_DIGITAL, ControlID::CLASSIC_L_ANALOG},
@@ -68,17 +73,70 @@ bool ButtonsHidden() {
   }
 }
 
+// To the app's log ("Share log"). Not SDL_Log: once the game runs, Dolphin's
+// gamepad code has SDL's messages.
+template <typename... Args> void Log(const char *format, Args... args) {
+  std::fprintf(stderr, (std::string("touch: ") + format + "\n").c_str(), args...);
+}
+
+// What the fingers hold. The in-game menu holds controls of its own the same
+// way (the game's Home button always, the buttons while it is open), and those
+// aren't let go here.
+std::array<bool, ControlID::NUMBER_OF_CONTROLS> held{};
+
+bool IsStick(ControlID control) {
+  return control == ControlID::CLASSIC_LEFT_STICK_X || control == ControlID::CLASSIC_LEFT_STICK_Y ||
+         control == ControlID::CLASSIC_RIGHT_STICK_X || control == ControlID::CLASSIC_RIGHT_STICK_Y;
+}
+
 void Hold(int player, ControlID control, double state) {
+  held[control] = true;
   ciface::Touch::LockControlState(player, control, state);
 }
 
 void LetGo(int player, ControlID control) {
-  ciface::Touch::ClearControlState(player, control);
+  if (!held[control])
+    return;
+  held[control] = false;
+  if (IsStick(control) || !moderngekko::menu::IsOpen())
+    ciface::Touch::ClearControlState(player, control);
+}
+
+// The game ignores a stick up to about 0.3 of the way, a third of the circle
+// under the thumb, and the ship stopped there on each change of direction.
+// Past a small rest area the stick is beyond that at once, and all the way
+// at about half the circle. Aiming is a direction only: all the way.
+constexpr float kRest = 0.07f, kFull = 0.55f, kGameDeadZone = 0.40f;
+
+// The D-pad direction the left stick holds: 0 none, else a ControlID.
+int dpad_held = 0;
+void HoldDpad(float x, float y) {
+  const float ax = std::fabs(x), ay = std::fabs(y);
+  int wanted = 0;
+  // One direction at a time; the one held stays through the corners.
+  if (std::max(ax, ay) >= (dpad_held ? 0.35f : 0.5f)) {
+    const bool was_x = dpad_held == ControlID::CLASSIC_DPAD_LEFT || dpad_held == ControlID::CLASSIC_DPAD_RIGHT;
+    const bool use_x = dpad_held ? ax * (was_x ? 1.4f : 1.0f) > ay * (was_x ? 1.0f : 1.4f) : ax > ay;
+    wanted = use_x ? (x < 0 ? ControlID::CLASSIC_DPAD_LEFT : ControlID::CLASSIC_DPAD_RIGHT)
+                   : (y < 0 ? ControlID::CLASSIC_DPAD_UP : ControlID::CLASSIC_DPAD_DOWN);
+  }
+  if (wanted == dpad_held)
+    return;
+  if (dpad_held)
+    LetGo(Player(), static_cast<ControlID>(dpad_held));
+  dpad_held = wanted;
+  if (wanted)
+    Hold(Player(), static_cast<ControlID>(wanted), 1.0);
 }
 
 void OnKey(unsigned char key, int down) {
   if (key >= BUTTON_COUNT || !overrider_registered)
     return;
+  if (key == BUTTON_MENU) {
+    if (down && !moderngekko::menu::IsOpen())
+      moderngekko::menu::Back(); // opens it
+    return;
+  }
   for (const ControlID control : kControls[key]) {
     if (down)
       Hold(Player(), control, 1.0);
@@ -95,13 +153,21 @@ void OnStick(int index, float x, float y) {
   const bool move = index == kMoveStick;
   const ControlID cx = move ? ControlID::CLASSIC_LEFT_STICK_X : ControlID::CLASSIC_RIGHT_STICK_X;
   const ControlID cy = move ? ControlID::CLASSIC_LEFT_STICK_Y : ControlID::CLASSIC_RIGHT_STICK_Y;
+  if (move)
+    HoldDpad(x, y);
   if (x == 0.0f && y == 0.0f) {
     LetGo(Player(), cx);
     LetGo(Player(), cy);
     return;
   }
-  Hold(Player(), cx, std::clamp(x, -1.0f, 1.0f));
-  Hold(Player(), cy, std::clamp(-y, -1.0f, 1.0f));
+  const float length = std::hypot(x, y);
+  float scale = 0.0f;
+  if (length > kRest) {
+    const float pushed = std::min(1.0f, (length - kRest) / (kFull - kRest));
+    scale = (move ? kGameDeadZone + (1.0f - kGameDeadZone) * pushed : 1.0f) / length;
+  }
+  Hold(Player(), cx, std::clamp(x * scale, -1.0f, 1.0f));
+  Hold(Player(), cy, std::clamp(-y * scale, -1.0f, 1.0f));
 }
 
 void ReleaseAll() {
@@ -113,9 +179,10 @@ void ReleaseAll() {
     LetGo(Player(), static_cast<ControlID>(i));
 }
 
-// Both sticks low in the corners, where thumbs rest; BOMB just above the aim
-// stick, toward the middle; OK above the move stick; BACK top left and PAUSE
-// top right, away from the sticks. Sizes follow the screen height and the
+// Both sticks low in the corners, where thumbs rest, and each comes to a thumb
+// put down elsewhere in its part of the screen; BOMB just above the aim stick,
+// OK beside it (the other thumb has the menu's direction); MENU and BACK top
+// left and START top right, away from the sticks. Sizes follow the screen height and the
 // Size setting (descore's scale steps).
 void Layout(int width, int height) {
   const float w = static_cast<float>(width), h = static_cast<float>(height);
@@ -124,24 +191,28 @@ void Layout(int width, int height) {
                   descore_touch_scale_value(DESCORE_TOUCH_SCALE_DEFAULT_STEP);
   const float m = h * 0.04f;
   const float r = c * 1.35f; // stick radius
-  // BACK and PAUSE: small, in the very corners, over as little of the HUD
+  // MENU, BACK and START: small, along the top edge, over as little of the HUD
   // (score, multiplier, the target) as can be.
-  const float tw = c * 1.15f, th = c * 0.55f;
-  const unsigned char keys[BUTTON_COUNT] = {BUTTON_A, BUTTON_B, BUTTON_BOMB, BUTTON_PAUSE};
+  const float tw = c * 1.35f, th = c * 0.65f;
+  const unsigned char keys[BUTTON_COUNT] = {BUTTON_A, BUTTON_B, BUTTON_BOMB, BUTTON_START, BUTTON_MENU};
 
   descore_touch_set_screen_size(width, height);
   descore_touch_set_stick(kMoveStick, m + r * 1.15f, h - m - r * 1.15f, r, OnStick);
   descore_touch_set_stick(kAimStick, w - m - r * 1.15f, h - m - r * 1.15f, r, OnStick);
+  const float zone_top = h * 0.2f, zone_width = w * 0.42f;
+  descore_touch_set_stick_zone(kMoveStick, 0, zone_top, zone_width, h - zone_top);
+  descore_touch_set_stick_zone(kAimStick, w - zone_width, zone_top, zone_width, h - zone_top);
   descore_touch_set_stick_style(kMoveStick, DESCORE_TOUCH_STICK_ANALOG);
   descore_touch_set_stick_style(kAimStick, DESCORE_TOUCH_STICK_ANALOG);
 
   const float above = h - m - r * 2.3f - c * 0.25f - c; // a row above the sticks
-  descore_touch_set_button(BUTTON_A, m + r * 1.15f - c * 0.5f, above, c, c, &keys[BUTTON_A], 1, false);
+  descore_touch_set_button(BUTTON_A, w - m - r * 1.15f - c * 1.8f, above, c, c, &keys[BUTTON_A], 1, false);
   descore_touch_set_button(BUTTON_BOMB, w - m - r * 1.15f - c * 0.5f, above, c, c, &keys[BUTTON_BOMB], 1,
                            false);
   const float corner = m * 0.5f;
-  descore_touch_set_button(BUTTON_B, corner, corner, tw, th, &keys[BUTTON_B], 1, false);
-  descore_touch_set_button(BUTTON_PAUSE, w - corner - tw, corner, tw, th, &keys[BUTTON_PAUSE], 1,
+  descore_touch_set_button(BUTTON_MENU, corner, corner, tw, th, &keys[BUTTON_MENU], 1, false);
+  descore_touch_set_button(BUTTON_B, corner * 2.0f + tw, corner, tw, th, &keys[BUTTON_B], 1, false);
+  descore_touch_set_button(BUTTON_START, w - corner - tw, corner, tw, th, &keys[BUTTON_START], 1,
                            false);
 }
 
@@ -176,6 +247,7 @@ JNIEXPORT void JNICALL TOUCH_JNI(nativeLayout)(JNIEnv *, jclass, jint width, jin
     descore_touch_init(BUTTON_COUNT, OnKey, nullptr);
     initialized = true;
   }
+  ReleaseAll(); // a finger held through it would leave its control held
   setting_mode = mode;
   descore_touch_set_display_density(density);
   descore_touch_set_scale_step(size_step);
@@ -184,7 +256,7 @@ JNIEXPORT void JNICALL TOUCH_JNI(nativeLayout)(JNIEnv *, jclass, jint width, jin
   if (ButtonsHidden())
     ReleaseAll();
   descore_touch_set_gamepad_connected(ButtonsHidden());
-  SDL_Log("touch: laid out at %dx%d (mode %d, size step %d, opacity %d%%)", width, height, mode,
+  Log("laid out at %dx%d (mode %d, size step %d, opacity %d%%)", width, height, mode,
           size_step, opacity);
 }
 
@@ -198,16 +270,24 @@ JNIEXPORT jint JNICALL TOUCH_JNI(nativeTouch)(JNIEnv *, jclass, jint action, jin
   return taken ? (1 | 4) : 0;
 }
 
-JNIEXPORT void JNICALL TOUCH_JNI(nativeReleaseAll)(JNIEnv *, jclass) {
-  if (initialized)
-    ReleaseAll();
+// `reason`: why every finger was let go, for the log (empty: not worth a line).
+JNIEXPORT void JNICALL TOUCH_JNI(nativeReleaseAll)(JNIEnv *env, jclass, jstring reason) {
+  if (!initialized)
+    return;
+  const char *text = reason ? env->GetStringUTFChars(reason, nullptr) : nullptr;
+  static int lines;
+  if (text && *text && std::find(held.begin(), held.end(), true) != held.end() && ++lines <= 50)
+    Log("let go of what the fingers held: %s", text);
+  if (text)
+    env->ReleaseStringUTFChars(reason, text);
+  ReleaseAll();
 }
 
 // A gamepad (a handheld's built-in one too) connected or gone: on Auto the
 // controls hide while there is one.
 JNIEXPORT void JNICALL TOUCH_JNI(nativeSetGamepadConnected)(JNIEnv *, jclass, jboolean connected) {
   if (gamepad_connected != static_cast<bool>(connected))
-    SDL_Log("touch: gamepad %s", connected ? "connected" : "gone");
+    Log("%s", connected ? "a gamepad has the game (Auto hides the controls)" : "no gamepad in use");
   gamepad_connected = connected;
   if (!initialized)
     return;
@@ -253,7 +333,7 @@ JNIEXPORT jint JNICALL TOUCH_JNI(nativePoll)(JNIEnv *, jclass) {
   if (running && !overrider_registered) {
     ciface::Touch::RegisterWiiInputOverrider(Player());
     overrider_registered = true;
-    SDL_Log("touch: controls hooked into player %d", Player() + 1);
+    Log("controls hooked into player %d", Player() + 1);
   }
   return (running ? 1 : 0) | (moderngekko::menu::IsOpen() ? 2 : 0);
 }
@@ -302,7 +382,7 @@ JNIEXPORT void JNICALL TOUCH_JNI(nativeSaveTouchSettings)(JNIEnv *env, jclass,
                                                           jint size_step, jint opacity) {
   moderngekko::frontend::ConfigResult config = LoadUserConfig(env, user_directory);
   if (!config) {
-    SDL_Log("touch: settings not saved, config.ini: %s", config.error.c_str());
+    Log("settings not saved, config.ini: %s", config.error.c_str());
     return;
   }
   config.touch = mode == 1 ? "always" : mode == 2 ? "off" : "auto";
@@ -310,7 +390,7 @@ JNIEXPORT void JNICALL TOUCH_JNI(nativeSaveTouchSettings)(JNIEnv *env, jclass,
   config.touch_opacity = std::clamp<int>(opacity, 0, 100);
   std::string error;
   if (!moderngekko::frontend::SaveConfig(UserDirectory(env, user_directory), config, &error))
-    SDL_Log("touch: settings not saved: %s", error.c_str());
+    Log("settings not saved: %s", error.c_str());
 }
 
 // Netplay's chat, from the in-game menu (Android has no T key for the

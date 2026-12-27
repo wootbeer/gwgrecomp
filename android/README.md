@@ -44,16 +44,18 @@ Settings and saves are in the app's storage (`user/`, the same files as on the d
 ## Controls
 
 Gamepads work through SDL (the same mapping as on desktop). Touch controls appear over the
-game while no gamepad is connected:
+game while no gamepad is used; with one connected (a handheld's own too), touch the screen to
+show them, and they hide when the gamepad is used again:
 
-- left stick: move; right stick: aim and fire
-- **BOMB** (above the right stick), **OK** (above the left stick, menus' A)
-- **BACK** and **PAUSE**, small, in the top corners
+- left stick: move, and choose in the game's menus; right stick: aim and fire. Each comes to
+  the thumb: put it down anywhere on that side.
+- **BOMB** (above the right stick), **OK** (beside it, menus' A)
+- **MENU** (settings and quit), **BACK** and **START** (pause), small, along the top
 
-In the game, press the phone's Back button for the in-game menu: tap a row to choose it, or the
+In the game, press MENU, the phone's Back button, or Start + Select on a gamepad for the in-game menu: tap a row to choose it, or the
 left or right side of a value to change it. It has the sound and picture settings, online the
 players and the chat, Quit, and **Touch controls**: show them automatically (hidden while a
-gamepad is connected), always or never; size; opacity.
+gamepad is used), always or never; size; opacity.
 
 ## Launcher and settings
 

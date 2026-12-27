@@ -10,6 +10,7 @@ import android.hardware.input.InputManager;
 import android.os.Bundle;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
@@ -239,7 +240,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         layout.setPadding(pad, pad, pad, 0);
 
         RadioGroup mode = new RadioGroup(this);
-        String[] modes = {"Auto (hidden while a gamepad is connected)", "Always", "Off"};
+        String[] modes = {"Auto (hidden while a gamepad is used)", "Always", "Off"};
         for (int i = 0; i < modes.length; i++) {
             RadioButton button = new RadioButton(this);
             button.setId(View.generateViewId());
@@ -352,8 +353,31 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             }
             return true;
         }
+        if (touchControls != null && event.getAction() == KeyEvent.ACTION_DOWN
+                && isGamepadEvent(event.getSource())) {
+            touchControls.gamepadUsed();
+        }
         return super.dispatchKeyEvent(event);
     }
+
+    // A stick, trigger or D-pad pushed well past what sticks report at rest.
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (touchControls != null && isGamepadEvent(event.getSource())) {
+            for (int axis : GAMEPAD_AXES) {
+                if (Math.abs(event.getAxisValue(axis)) > 0.5f) {
+                    touchControls.gamepadUsed();
+                    break;
+                }
+            }
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
+    private static final int[] GAMEPAD_AXES = {MotionEvent.AXIS_X, MotionEvent.AXIS_Y,
+            MotionEvent.AXIS_Z, MotionEvent.AXIS_RZ, MotionEvent.AXIS_HAT_X,
+            MotionEvent.AXIS_HAT_Y, MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER,
+            MotionEvent.AXIS_GAS, MotionEvent.AXIS_BRAKE};
 
     // On Auto the controls hide while a gamepad is connected, a handheld's built-in one included.
     @Override
