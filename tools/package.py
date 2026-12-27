@@ -42,6 +42,8 @@ README = """Geometry Wars: Galaxies Recompiled {version}
    (ISO, RVZ or WBFS), or put it in this folder first and it is found by
    itself. Its files are unpacked once; after that, Play starts the game.
 
+{needs}
+
 No game files are included: you need your own dump of the disc.
 Settings, saves and logs go in the "user" folder here.
 Start + Select on the controller, or F10, opens the menu in the game.
@@ -51,6 +53,13 @@ Unofficial, and not affiliated with the rights holders. The program is free
 software under the GPL version 3 (COPYING); see licenses/ for the parts it
 is built from.
 """
+
+
+NEEDS_WINDOWS = """Nothing else needs installing: the C++ runtime is in this folder. It needs
+64-bit Windows 10 (1903) or 11 and an up-to-date graphics driver."""
+NEEDS_LINUX = """Nothing else needs installing on a desktop Linux from 2024 on, or an up-to-date Steam Deck.
+It needs glibc {glibc} or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later)
+and a Vulkan driver, which comes with the graphics driver."""
 
 
 def newest_module():
@@ -169,6 +178,7 @@ def check_glibc(paths):
         text = subprocess.run(["objdump", "-T", str(path)], capture_output=True, text=True).stdout
         need = max([need] + [(int(a), int(b)) for a, b in re.findall(r"GLIBC_(\d+)\.(\d+)", text)])
     print(f"needs glibc {need[0]}.{need[1]} or newer on the player's Linux")
+    return f"{need[0]}.{need[1]}"
 
 
 def main():
@@ -195,14 +205,15 @@ def main():
             sys.exit(f"error: {src} is missing; run the tools step first")
     if WINDOWS:
         check_dlls([src for src, _ in programs])
+        needs = NEEDS_WINDOWS
     else:
         programs = [(stripped(src, work), arc) for src, arc in programs]
         libs = needed_libs([src for src, _ in programs])
         programs += libs
-        check_glibc([src for src, _ in programs])
+        needs = NEEDS_LINUX.format(glibc=check_glibc([src for src, _ in programs]))
 
     readme = work / "README.txt"
-    readme.write_text(README.format(version=version, launcher=launcher, game_id=GAME_ID),
+    readme.write_text(README.format(version=version, launcher=launcher, game_id=GAME_ID, needs=needs),
                       encoding="utf-8", newline="\r\n" if WINDOWS else "\n")
     files = programs + [(readme, "README.txt"), (ROOT / "COPYING", "COPYING"),
                         (ROOT / "icons/app.png", "icon.png")]

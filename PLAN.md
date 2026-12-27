@@ -984,6 +984,13 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   libbz2.so.1.0), libbluetooth goes along in lib/, and package.py stops at any
   library that isn't on every desktop. Checked in clean Fedora 42, Debian 13 and Arch
   containers.
+- Names and paths (ModernGekko/0087): the Windows programs run with UTF-8 as
+  their code page (tools/windows.manifest). Before, some code read a name as UTF-8
+  and some in the PC's own code page, so a folder with letters outside plain
+  English could fail. `default-game.txt` holds a path relative to the program
+  when the game is beside it, with `/`: the unpacked folder can be moved, also
+  between Windows and Linux. CI's self-test and packing run in folders with
+  accents and Chinese letters.
 
 ## The app without the game's code (2026-12-27)
 

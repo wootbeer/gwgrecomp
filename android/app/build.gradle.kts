@@ -6,18 +6,18 @@ plugins {
     id("com.android.application")
 }
 
-// By itself the app has nothing of the game in it: the game's code is translated on the device,
-// from the player's disc. That is the build for others.
+// The app has nothing of the game in it: the game's code is translated on the device, from the
+// player's disc.
 //
-// With gwg.desktopDir (a desktop checkout, in android/local.properties or -Pgwg.desktopDir=...)
-// the game's code, recompiled there from your own disc (BUILDING.md), is compiled into the app:
-// modules/RGLE7D/<hash>/dolrecomp-output/generated. That build is for yourself. -PwithoutGame
-// makes the other one there too.
+// -PownGame: a build for yourself, with the game's code, recompiled from your own disc in the
+// desktop checkout gwg.desktopDir (android/local.properties or -Pgwg.desktopDir=...; BUILDING.md),
+// compiled into the app: modules/RGLE7D/<hash>/dolrecomp-output/generated.
+val ownGame: Boolean = hasProperty("ownGame")
 val localProperties = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.exists()) file.inputStream().use { load(it) }
 }
-val desktopDir: String? = if (hasProperty("withoutGame")) null else
+val desktopDir: String? = if (!ownGame) null else
     (findProperty("gwg.desktopDir") as String?) ?: localProperties.getProperty("gwg.desktopDir")
 
 // The newest recompile there (make recompile keeps one folder per main.dol and recompiler).
@@ -148,11 +148,12 @@ android {
 // Without the generated code the configure would fail deep in CMake; say so plainly instead.
 tasks.matching { it.name.startsWith("configureCMake") }.configureEach {
     doFirst {
-        if (desktopDir != null && generatedDir == null) {
+        if (ownGame && generatedDir == null) {
             throw GradleException(
-                "No recompiled game in $desktopDir/modules/RGLE7D: run make recompile " +
-                "(or tools\\build-windows.ps1 recompile) there first (BUILDING.md), or build " +
-                "the app without the game's code: -PwithoutGame.")
+                (if (desktopDir == null) "-PownGame needs gwg.desktopDir in android/local.properties"
+                else "No recompiled game in $desktopDir/modules/RGLE7D: run make recompile " +
+                    "(or tools\\build-windows.ps1 recompile) there first (BUILDING.md)") +
+                ". The standard app needs neither: leave out -PownGame.")
         }
     }
 }

@@ -88,14 +88,16 @@ jobs:
         timeout-minutes: 5
         run: |
           set +e
-          build/moderngekko/moderngekko-self-test "$RUNNER_TEMP/self test"
+          folder="$RUNNER_TEMP/self test é 中文"
+          build/moderngekko/moderngekko-self-test "$folder"
           code=$?
           echo "exit code $code"
-          echo "--- log.txt"; cat "$RUNNER_TEMP/self test/log.txt"
+          echo "--- log.txt"; cat "$folder/log.txt"
           [ $code -eq 42 ]
 
       # The players' download, with a stand-in for the translated game (which
-      # needs the disc): it packs, unpacks and starts with nothing installed.
+      # needs the disc): it packs, unpacks and starts with nothing installed, in a
+      # folder with a name that isn't plain.
       - name: Packing
         shell: bash
         timeout-minutes: 5
@@ -110,7 +112,7 @@ jobs:
           cd ../..; echo "modules/RGLE7D/$module" > modules/RGLE7D/active-module.txt
           python tools/package.py 2>&1 | tee packing.txt
           ! grep WARNING packing.txt
-          mkdir unpacked && cd unpacked
+          mkdir "unpacked é 中文" && cd "unpacked é 中文"
           if [ "$RUNNER_OS" = Windows ]; then 7z x -bso0 ../dist/*.zip; else tar xzf ../dist/*.tar.gz; fi
           cd gwgrecomp-*; ls
           PATH=/usr/bin:/c/Windows/System32 ./gwgrecomp --extract nothing.iso 2>&1 | tee ../start.txt || true

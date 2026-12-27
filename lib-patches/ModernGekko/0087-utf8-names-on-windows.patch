@@ -1,0 +1,88 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b720c58..637b13c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -755,6 +755,11 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         target_compile_definitions(moderngekko-launcher PRIVATE
+             MODERNGEKKO_WII_CLASSIC_CONTROLLERS=1)
+     endif()
++    if(MSVC)
++        target_sources(moderngekko-run PRIVATE tools/windows.manifest)
++        target_sources(moderngekko-launcher PRIVATE tools/windows.manifest)
++        target_sources(moderngekko-self-test PRIVATE tools/windows.manifest)
++    endif()
+     if(WIN32 AND MODERNGEKKO_APP_ICON_RES)
+         # The linker takes a .res as an input; the window class loads icon 101.
+         target_link_libraries(moderngekko-run PRIVATE "${MODERNGEKKO_APP_ICON_RES}")
+@@ -794,6 +799,9 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         tools/moderngekko_port.cpp
+         tools/pgo_support.cpp)
+     target_link_libraries(moderngekko-port PRIVATE ModernGekko::Runtime)
++    if(MSVC)
++        target_sources(moderngekko-port PRIVATE tools/windows.manifest)
++    endif()
+     target_include_directories(moderngekko-port PRIVATE
+         "${CMAKE_CURRENT_SOURCE_DIR}/tools")
+     target_compile_definitions(moderngekko-port PRIVATE
+diff --git a/tests/port_self_test.cpp b/tests/port_self_test.cpp
+index 8f03c52..cdb6857 100644
+--- a/tests/port_self_test.cpp
++++ b/tests/port_self_test.cpp
+@@ -138,6 +138,14 @@ int main(int argc, char **argv) {
+   frontend::crash_report::SetUserDirectory(folder);
+ 
+   if (arguments.size() == 2) {
++    // Text and paths mean the same everywhere, whatever the PC's language (tools/windows.manifest).
++    const fs::path plain(arguments[1]);
++    Check(plain == folder && folder.string() == arguments[1],
++          "a folder's name reads the same as text and as a path");
++    std::ofstream(folder / fs::path(u8"D\u00e9j\u00e0 \u4e2d\u6587.txt")) << "found";
++    std::string found;
++    std::ifstream(arguments[1] + "/D\xc3\xa9j\xc3\xa0 \xe4\xb8\xad\xe6\x96\x87.txt") >> found;
++    Check(found == "found", "a file opens by a name with accents and Chinese letters");
+     TestMusic(folder);
+     if (g_failed)
+       return 1;
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index 8a904ac..1fc90d8 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -248,8 +248,15 @@ bool WriteDefaultGame(const fs::path& user_directory, const fs::path& release_di
+   const fs::path relative = fs::relative(game, release_directory, ec);
+   if (!ec && !relative.empty())
+     stored = relative;
++#else
++  // A game kept beside the program (portable) is found again after the folder moves.
++  const fs::path relative = fs::absolute(game, ec).lexically_relative(
++      fs::absolute(release_directory, ec));
++  if (!relative.empty() && *relative.begin() != "..")
++    stored = relative;
+ #endif
+-  file << stored.string() << '\n';
++  // With '/', which Windows reads too: the folder may move to a Linux PC or a Steam Deck.
++  file << stored.generic_string() << '\n';
+   return true;
+ }
+ 
+diff --git a/tools/windows.manifest b/tools/windows.manifest
+new file mode 100644
+index 0000000..1b73eae
+--- /dev/null
++++ b/tools/windows.manifest
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
++  <!-- Text without wide characters is UTF-8, as in the code: file and folder names with letters
++       outside the PC's own code page work (Windows 10 1903 and later). -->
++  <application xmlns="urn:schemas-microsoft-com:asm.v3">
++    <windowsSettings>
++      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
++      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
++    </windowsSettings>
++  </application>
++  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
++    <application>
++      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
++    </application>
++  </compatibility>
++</assembly>

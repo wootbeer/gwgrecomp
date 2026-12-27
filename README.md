@@ -8,7 +8,7 @@ a runtime built on [Dolphin](https://dolphin-emu.org/).
 Unofficial, and not affiliated with the rights holders. **No game data is
 included.** You need your own dump of the game to build or play this.
 
-Status: early work. Plays on Windows and Linux (built from source); the Android app builds but has seen little testing. See [PLAN.md](PLAN.md).
+Status: early work. Plays on Windows and Linux (built from source); the Android app plays on a Retroid Pocket 6 and has seen no other device yet. See [PLAN.md](PLAN.md).
 
 ## Planned features
 - Windows, Linux and Steam Deck (one-script setup, adds itself to Steam); Android in testing (an app with nothing of the game in it: the code is translated on the device, from your disc)
@@ -49,7 +49,8 @@ Unpack it, start `gwgrecomp` and pick your disc image. Its files are unpacked
 once, then Play starts the game. There is nothing to compile. Nothing else
 needs installing: Windows' C++ runtime comes with it, and on Linux and the
 Steam Deck it uses what a desktop system has (glibc 2.38 or newer: Ubuntu
-24.04, Debian 13, Fedora 39 and later). (No release is
+24.04, Debian 13, Fedora 39 and later). The graphics card's own driver, with
+Vulkan, is the one thing to keep up to date. (No release is
 out yet.)
 
 ### Slow phone or PC

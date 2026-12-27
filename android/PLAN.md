@@ -5,9 +5,10 @@ game module, Sys, our defaults, touch controls, the launcher); not yet run on a
 device.
 Build steps are in [README.md](README.md).
 
-Update (2026-12-27): the app also builds without the game's code
-(`-PwithoutGame`, or no `gwg.desktopDir`), and that is the build for others: the
-game's code is translated on the device by Dolphin's JIT. Translating all of it
+Update (2026-12-27): the standard app has none of the game's code (`-PownGame`
+compiles in your own recompiled game, for yourself). Tried on a Retroid Pocket 6:
+about three minutes at 60 FPS and full speed, at most 16.5 ms of translating in
+one frame while starting, 3.5 ms after that. The game's code is translated on the device by Dolphin's JIT. Translating all of it
 up front with a compiler was ruled out: this game makes about 138 MB of C, and
 gsrandroid's first start took minutes and could hang. See PLAN.md, "The app
 without the game's code".

@@ -3,7 +3,7 @@
 An arm64 Android app (Android 11 or later, Vulkan). On first start it asks for your disc image and
 extracts it into the app's own storage. There are two builds:
 
-- **Without the game's code** (`GWGRecomp-v<version>-android.apk`): nothing of the game is in the
+- **The standard app** (`GWGRecomp-v<version>-android.apk`): nothing of the game is in the
   APK. The game's code is translated on the device, from your own disc, piece by piece as the game
   gets to it; there is nothing to wait for or to compile first. The app knows from the start where
   the game's code pieces begin (`config/CodeAddresses/RGLE7D.bin`: addresses, no code) and
@@ -15,9 +15,9 @@ extracts it into the app's own storage. There are two builds:
 
 ## Build
 
-Without the game's code, no desktop build is needed: fetch the submodules (`make submodules
-android-submodules`), then `cd android && ./gradlew assembleDebug`. With `gwg.desktopDir` set (below),
-add `-PwithoutGame`.
+The standard app needs no desktop build: fetch the submodules (`make submodules
+android-submodules`), then `cd android && ./gradlew assembleDebug`, or open `android/` in Android
+Studio and press Run. (The NDK is 28.2.13676358, CMake 3.31.6; Android Studio offers to install them.)
 
 With your own recompiled game:
 
@@ -34,18 +34,17 @@ With your own recompiled game:
 
 3. Copy `android/local.properties.example` to `android/local.properties` and set
    `gwg.desktopDir` to your checkout (forward slashes, also on Windows).
-4. Open `android/` in Android Studio (it installs the NDK 28.2.13676358 and CMake 3.31.6 it
-   asks for), pick your device and press Run. Or from the command line:
+4. Build with `-PownGame`:
 
    ```bash
-   cd android && ./gradlew assembleDebug
+   cd android && ./gradlew assembleDebug -PownGame
    ```
 
    The APK is `android/app/build/outputs/apk/debug/GWGRecomp-v0.1.0-android-own-game-debug.apk`.
 
-The build stops with a message if `gwg.desktopDir` has no recompiled game, and fails if any of the
-game's files (disc images, `main.dol`, the game's sound and texture files), or its code in the build
-without it, would end up in the APK.
+With `-PownGame` the build stops with a message if `gwg.desktopDir` has no recompiled game. Any build
+fails if one of the game's files (disc images, `main.dol`, the game's sound and texture files), or its
+code in the standard app, would end up in the APK.
 
 ## First start
 

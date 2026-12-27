@@ -86,8 +86,8 @@ Back in Gaming Mode they are under Library, Non-Steam.
 
 ## Android
 
-Build the desktop version first (up to `make recompile`), then the APK from
-`android/` in Android Studio: see [android/README.md](android/README.md).
+Needs no desktop build: fetch the submodules, then build the APK from `android/`
+in Android Studio or with Gradle: see [android/README.md](android/README.md).
 
 ## Windows
 
@@ -565,10 +565,14 @@ or `make package` on Linux. It writes `dist/gwgrecomp-v<version>-windows-x64.zip
 (or `-linux-x86_64.tar.gz`). The player unpacks it, starts `gwgrecomp` and
 picks their own disc image; its files are unpacked once, then Play starts the
 game. The disc's files are never packed, but the game's program code is in
-there in translated form, as in other recompilations' releases. A Linux
-package needs at least the glibc of the system that built it.
+there in translated form, as in other recompilations' releases.
 
-The Android app has a build with nothing of the game in it, which translates the
+Everything the programs need goes along: on Windows Microsoft's C++ runtime, on
+Linux libbluetooth. The packing stops if a program needs a library that is
+neither packed nor part of every desktop system. A Linux package needs at least
+the glibc of the system that built it: 2.38 when built on Ubuntu 24.04.
+
+The standard Android app has nothing of the game in it; it translates the
 code on the device: see [android/README.md](android/README.md).
 
 `VERSION` names the release; the launcher's update check expects the GitHub
