@@ -1,0 +1,327 @@
+diff --git a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
+index 208afd3..0dbbbea 100644
+--- a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
++++ b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
+@@ -293,7 +293,7 @@ void CommandBufferManager::WaitForCommandBufferCompletion(u32 index)
+   CmdBufferResources& resources = m_command_buffers[index];
+ 
+   // Ensure this command buffer has been submitted.
+-  std::optional<GPUWait::Scope> gpu_wait(std::in_place);
++  std::optional<GPUWait::Scope> gpu_wait(std::in_place, GPUWait::g_drawing_ns);
+   if (resources.waiting_for_submit.load(std::memory_order_acquire))
+   {
+     WaitForWorkerThreadIdle();
+@@ -400,7 +400,9 @@ void CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
+ 
+   if (advance_to_next_frame)
+   {
+-    m_current_frame = (m_current_frame + 1) % NUM_FRAMES_IN_FLIGHT;
++    // (Fewer again: the ones left over are waited for when they are next used.)
++    m_current_frame = (m_current_frame + 1) %
++                      (GPUWait::g_own_pace ? MAX_FRAMES_IN_FLIGHT : NUM_FRAMES_IN_FLIGHT);
+ 
+     // Wait for all command buffers that used the descriptor pool to finish
+     u32 cmd_buffer_index = (m_current_cmd_buffer + 1) % NUM_COMMAND_BUFFERS;
+@@ -505,7 +507,7 @@ void CommandBufferManager::SubmitCommandBuffer(u32 command_buffer_index,
+ 
+     {
+       // Some drivers wait for the picture to be finished here.
+-      const GPUWait::Scope present_wait;
++      const GPUWait::Scope present_wait(GPUWait::g_handing_ns);
+       m_last_present_result =
+           vkQueuePresentKHR(g_vulkan_context->GetPresentQueue(), &present_info);
+     }
+diff --git a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
+index 1cb479f..6a52d59 100644
+--- a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
++++ b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
+@@ -146,7 +146,7 @@ private:
+   u64 m_next_fence_counter = 1;
+   u64 m_completed_fence_counter = 0;
+ 
+-  std::array<FrameResources, NUM_FRAMES_IN_FLIGHT> m_frame_resources;
++  std::array<FrameResources, MAX_FRAMES_IN_FLIGHT> m_frame_resources;
+   std::array<CmdBufferResources, NUM_COMMAND_BUFFERS> m_command_buffers;
+   u32 m_current_frame = 0;
+   u32 m_current_cmd_buffer = 0;
+diff --git a/Source/Core/VideoBackends/Vulkan/Constants.h b/Source/Core/VideoBackends/Vulkan/Constants.h
+index afb70e0..8bddd5d 100644
+--- a/Source/Core/VideoBackends/Vulkan/Constants.h
++++ b/Source/Core/VideoBackends/Vulkan/Constants.h
+@@ -12,10 +12,13 @@
+ namespace Vulkan
+ {
+ // Number of command buffers.
+-constexpr size_t NUM_COMMAND_BUFFERS = 8;
++constexpr size_t NUM_COMMAND_BUFFERS = 16;
+ 
+ // Number of frames in flight, will be used to decide how many descriptor pools are used
+ constexpr size_t NUM_FRAMES_IN_FLIGHT = 2;
++// With pictures in between the game's (GPUWait::g_own_pace): each of them counts as a frame, and
++// two would be over in a fraction of the game's.
++constexpr size_t MAX_FRAMES_IN_FLIGHT = 4;
+ 
+ // Staging buffer usage - optimize for uploads or readbacks
+ enum STAGING_BUFFER_TYPE
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+index a76810a..2c6fd6e 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+@@ -44,6 +44,8 @@ SwapChain::~SwapChain()
+ {
+   DestroySwapChainImages();
+   DestroySwapChain();
++  if (m_image_free != VK_NULL_HANDLE)
++    vkDestroyFence(g_vulkan_context->GetDevice(), m_image_free, nullptr);
+   DestroySurface();
+ }
+ 
+@@ -477,6 +479,8 @@ bool SwapChain::SetupSwapChainImages()
+     return false;
+   }
+ 
++  GPUWait::g_present_mode = static_cast<int>(m_present_mode);
++  GPUWait::g_screen_pictures = static_cast<int>(image_count);
+   m_swap_chain_images.reserve(image_count);
+   for (uint32_t i = 0; i < image_count; i++)
+   {
+@@ -504,8 +508,64 @@ bool SwapChain::SetupSwapChainImages()
+   return true;
+ }
+ 
++void SwapChain::ForgetPendingImage()
++{
++  if (!std::exchange(m_image_pending, false))
++    return;
++  if (vkWaitForFences(g_vulkan_context->GetDevice(), 1, &m_image_free, VK_TRUE, 200'000'000) ==
++      VK_SUCCESS)
++  {
++    vkResetFences(g_vulkan_context->GetDevice(), 1, &m_image_free);
++  }
++  else
++  {
++    m_image_free = VK_NULL_HANDLE;  // may still be in use: left alone, and a new one made
++  }
++}
++
++VkResult SwapChain::AcquireFreeImage()
++{
++  const VkDevice device = g_vulkan_context->GetDevice();
++  std::optional<GPUWait::Scope> screen_wait(std::in_place, GPUWait::g_screen_ns);
++  m_current_swap_chain_image_is_valid = false;
++  if (!m_image_pending)
++  {
++    if (m_image_free == VK_NULL_HANDLE)
++    {
++      const VkFenceCreateInfo info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
++      if (const VkResult res = vkCreateFence(device, &info, nullptr, &m_image_free);
++          res != VK_SUCCESS)
++      {
++        LOG_VULKAN_ERROR(res, "vkCreateFence failed: ");
++        return res;
++      }
++    }
++    const VkResult res =
++        vkAcquireNextImageKHR(device, m_swap_chain, GPUWait::g_dont_wait ? 0 : UINT64_MAX,
++                              VK_NULL_HANDLE, m_image_free, &m_pending_image_index);
++    if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
++    {
++      if (res != VK_NOT_READY && res != VK_TIMEOUT && res != VK_ERROR_OUT_OF_DATE_KHR)
++        LOG_VULKAN_ERROR(res, "vkAcquireNextImageKHR failed: ");
++      return res;
++    }
++    m_pending_result = res;
++    m_image_pending = true;
++  }
++  const VkResult res =
++      vkWaitForFences(device, 1, &m_image_free, VK_TRUE, GPUWait::g_dont_wait ? 0 : UINT64_MAX);
++  if (res != VK_SUCCESS)
++    return res == VK_TIMEOUT ? VK_NOT_READY : res;
++  vkResetFences(device, 1, &m_image_free);
++  m_image_pending = false;
++  m_current_swap_chain_image_index = m_pending_image_index;
++  m_current_swap_chain_image_is_valid = true;
++  return m_pending_result;
++}
++
+ void SwapChain::DestroySwapChainImages()
+ {
++  ForgetPendingImage();
+   for (auto& it : m_swap_chain_images)
+   {
+     // Images themselves are cleaned up by the swap chain object
+@@ -537,8 +597,11 @@ VkResult SwapChain::AcquireNextImage()
+     return VK_ERROR_SURFACE_LOST_KHR;
+   }
+ 
++  if (GPUWait::g_own_pace || m_image_pending)
++    return AcquireFreeImage();
++
+   // A free picture comes only when the GPU is done with an earlier one (or the screen is).
+-  std::optional<GPUWait::Scope> gpu_wait(std::in_place);
++  std::optional<GPUWait::Scope> gpu_wait(std::in_place, GPUWait::g_screen_ns);
+   VkResult res = vkAcquireNextImageKHR(g_vulkan_context->GetDevice(), m_swap_chain,
+                                        GPUWait::g_dont_wait ? 0 : UINT64_MAX,
+                                        g_command_buffer_mgr->GetCurrentCommandBufferSemaphore(),
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.h b/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
+index 5a44067..92da143 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
+@@ -54,6 +54,7 @@ public:
+   {
+     return m_swap_chain_images[m_current_swap_chain_image_index].framebuffer.get();
+   }
++  // With GPUWait::g_dont_wait: VK_NOT_READY if the screen has none free yet.
+   VkResult AcquireNextImage();
+ 
+   bool RecreateSurface(void* native_handle);
+@@ -81,6 +82,11 @@ private:
+   bool CreateSwapChain();
+   void DestroySwapChain();
+ 
++  // The screen can give a picture it still shows, and the GPU then waits until it is free, with all
++  // that comes after. Here nothing is drawn on it before.
++  VkResult AcquireFreeImage();
++  void ForgetPendingImage();
++
+   bool SetupSwapChainImages();
+   void DestroySwapChainImages();
+ 
+@@ -108,6 +114,11 @@ private:
+   std::vector<SwapChainImage> m_swap_chain_images;
+   u32 m_current_swap_chain_image_index = 0;
+ 
++  VkFence m_image_free = VK_NULL_HANDLE;  // signaled once the pending one is
++  bool m_image_pending = false;
++  u32 m_pending_image_index = 0;
++  VkResult m_pending_result = VK_SUCCESS;
++
+   u32 m_width = 0;
+   u32 m_height = 0;
+   u32 m_layers = 0;
+diff --git a/Source/Core/VideoCommon/GPUWait.h b/Source/Core/VideoCommon/GPUWait.h
+index 06fcfe7..7e9fb57 100644
+--- a/Source/Core/VideoCommon/GPUWait.h
++++ b/Source/Core/VideoCommon/GPUWait.h
+@@ -19,23 +19,38 @@ inline std::atomic<u64> g_busy_ns{0};
+ // The GPU thread's: the picture being shown is one that may be left out (VideoCommon/SmoothMotion).
+ // If the screen has no room for it yet, it isn't shown, and g_no_room says so.
+ inline bool g_dont_wait = false;
++// More pictures than the game's own are shown, each at its time (SmoothMotion): the screen's next
++// one is only drawn on once it is free, and more of them are under way at once.
++inline bool g_own_pace = false;
++
++// What the waiting was for: earlier pictures to be drawn, a free one from the screen, or (another
++// thread's, so not the game's loss) the screen to take a finished one.
++inline std::atomic<u64> g_drawing_ns{0};
++inline std::atomic<u64> g_screen_ns{0};
++inline std::atomic<u64> g_handing_ns{0};
++// The screen's queue, for the log: a VkPresentModeKHR and its number of pictures.
++inline std::atomic<int> g_present_mode{-1};
++inline std::atomic<int> g_screen_pictures{0};
++
+ inline bool g_no_room = false;
+ 
+ class Scope
+ {
+ public:
+-  Scope() : m_start(std::chrono::steady_clock::now()) {}
++  explicit Scope(std::atomic<u64>& what) : m_start(std::chrono::steady_clock::now()), m_what(what) {}
+   ~Scope()
+   {
+-    g_total_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+-                             std::chrono::steady_clock::now() - m_start)
+-                             .count(),
+-                         std::memory_order_relaxed);
++    const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                       std::chrono::steady_clock::now() - m_start)
++                       .count();
++    g_total_ns.fetch_add(ns, std::memory_order_relaxed);
++    m_what.fetch_add(ns, std::memory_order_relaxed);
+   }
+   Scope(const Scope&) = delete;
+   Scope& operator=(const Scope&) = delete;
+ 
+ private:
+   std::chrono::steady_clock::time_point m_start;
++  std::atomic<u64>& m_what;
+ };
+ }  // namespace GPUWait
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 32ecaaa..74cfd9b 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -245,6 +245,7 @@ void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
+       Present(&present_info);
+     }
+     SmoothMotion::GiveBack(before);
++    SmoothMotion::Poll(true);
+     ProcessFrameDumping(ticks);
+ 
+     video_events.after_present_event.Trigger(present_info);
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index aac79ea..59d82e3 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+ #include "VideoCommon/SmoothMotion.h"
++#include "VideoCommon/GPUWait.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -158,6 +159,7 @@ struct Due
+ };
+ std::deque<Due> s_waiting;
+ int s_polls = 0;
++double s_late_ns = 0;  // how late the game's frames usually come
+ s64 s_try_again_ns = 0;  // the one that is due had no room: not before this
+ std::atomic<u64> s_left_out = 0;
+ 
+@@ -1168,8 +1170,12 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+ {
+   ++s_fields;
+   *nothing_now = false;
+-  if (const double rate = WantedRate(); rate != 0)
+-    Pace(now_ns, rate);
++  const double rate_now = WantedRate();
++  if (rate_now != 0)
++    Pace(now_ns, rate_now);
++#ifndef ANDROID
++  GPUWait::g_own_pace = rate_now != 0;
++#endif
+   const auto found = std::ranges::find_if(
+       s_ready, [&entry](const Ready& ready) { return ready.frame == entry; });
+   if (found == s_ready.end())
+@@ -1185,14 +1191,21 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+     Drop(*it);
+   s_ready.erase(s_ready.begin(), found + 1);
+   s_on_screen = ready.frame;
+-  const s64 start = now_ns - when_ns < 4'000'000 ? when_ns : now_ns;
++  // The game's frames come a little late, each by another time. The pictures keep one distance from
++  // the game's clock that follows how late they usually are: not one for each, or their times would
++  // jump to and fro and some fall on each other.
++  const double late = static_cast<double>(std::max<s64>(now_ns - when_ns, 0));
++  s_late_ns += (late - s_late_ns) * (late > s_late_ns ? 0.25 : 0.03);
++  const s64 start = when_ns + static_cast<s64>(s_late_ns);
+   const auto due = [&](const Picture& picture) {
+     return start + static_cast<s64>(picture.at * kField);
+   };
+   // The last frame's own can fall on this one's arrival (144 a second: no whole
+   // number of pictures a frame): it still comes first, at its time.
+   std::deque<Due> before = std::exchange(s_waiting, {});
+-  const bool at_once = ready.pictures.empty() || due(ready.pictures.front()) <= now_ns + 500'000;
++  // (At their own pace, the first one goes through Poll too: it mustn't wait for the screen either.)
++  const bool at_once = ready.pictures.empty() ||
++                       (!GPUWait::g_own_pace && due(ready.pictures.front()) <= now_ns + 500'000);
+   for (Due& waiting : before)
+   {
+     if (!at_once && waiting.due_ns < due(ready.pictures.front()) -
+@@ -1299,5 +1312,6 @@ void Shutdown()
+   s_hold_for = 600;
+   s_steady = 0;
+   s_tried = false;
++  GPUWait::g_own_pace = false;
+ }
+ }  // namespace SmoothMotion

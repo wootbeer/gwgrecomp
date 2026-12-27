@@ -1000,6 +1000,19 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   all of it. Leaving pictures out whenever the graphics card was behind was tried
   too: far fewer got on the screen, so it isn't done. The log now says how busy
   the graphics card is, how many were left out, and the picture settings.
+- The cause, found from the next log (dolphin/0057, ModernGekko/0089): the card was
+  23% busy, yet the video thread waited 30-43% of the time. A driver may hand out
+  a screen picture that is still being shown; the GPU then holds everything drawn
+  after it until the next refresh, and with two "frames" (pictures) under way the
+  video thread waited for that, and the game for the video thread. A pretend
+  screen that does this gave the log's own numbers (38% waiting, 233 left out in
+  10 s). Now a screen picture is only drawn on once it is free, four are under way,
+  and the game's own frame doesn't wait either: 0% waiting. The rest were left out
+  because each frame coming over 4 ms late moved the pictures' times: they now
+  keep a steady distance from the game's clock. Together, on a pretend 90 Hz
+  screen: 900 of 900 shown in 10 s (460 before). Not for Android yet.
+- Left: the grid's physics (0x80056A00) and the particles (0x8005C200), about 40%
+  of the game's thread in the busiest seconds.
 
 ## The app without the game's code (2026-12-27)
 

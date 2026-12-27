@@ -1,0 +1,51 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index fbf3bc1..77ed72b 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -2139,27 +2139,33 @@ RuntimeRunResult Runtime::Run() {
+                 << std::endl;
+       // What held the pictures up, if something did: the graphics card at its limit, or not.
+       {
+-        static u64 busy_before = 0, waited_before = 0, left_before = 0;
++        static std::array<u64, 5> before{};
+         static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(seconds);
+         const auto now = std::chrono::steady_clock::now();
+         const double ns = std::chrono::duration<double, std::nano>(now - last).count();
+         last = now;
+-        const u64 busy = GPUWait::g_busy_ns.load(std::memory_order_relaxed);
+-        const u64 waited = GPUWait::g_total_ns.load(std::memory_order_relaxed);
+-        const u64 left = SmoothMotion::PicturesLeftOut();
++        const std::array<u64, 5> total = {GPUWait::g_busy_ns, GPUWait::g_drawing_ns,
++                                          GPUWait::g_screen_ns, GPUWait::g_handing_ns,
++                                          SmoothMotion::PicturesLeftOut()};
++        const auto percent = [&](int i) { return 100.0 * (total[i] - before[i]) / ns; };
++        const int mode = GPUWait::g_present_mode;
+         std::cout << fmt::format(
+-                         "graphics card: {} busy, {:.0f}% of the time spent waiting for it or the "
+-                         "screen{}",
+-                         busy == 0 ? std::string("not known how") :
+-                                     fmt::format("{:.0f}%", 100.0 * (busy - busy_before) / ns),
+-                         100.0 * (waited - waited_before) / ns,
++                         "graphics card: {} busy; waited {:.0f}% of the time for it to finish "
++                         "pictures, {:.0f}% for a free one from the screen ({}, {} in its queue), "
++                         "{:.0f}% handing them over{}",
++                         total[0] == 0 ? std::string("not known how") :
++                                         fmt::format("{:.0f}%", percent(0)),
++                         percent(1), percent(2),
++                         mode == 0 ? "no vsync" :
++                         mode == 1 ? "newest first" :
++                         mode == 2 ? "vsync" :
++                                     "vsync not known",
++                         GPUWait::g_screen_pictures.load(), percent(3),
+                          SmoothMotion::Rate() > 0 ?
+-                             fmt::format(", {} in-between pictures left out", left - left_before) :
++                             fmt::format("; {} in-between pictures left out", total[4] - before[4]) :
+                              std::string())
+                   << std::endl;
+-        busy_before = busy;
+-        waited_before = waited;
+-        left_before = left;
++        before = total;
+       }
+       // The sine/cosine shortcut (and its cache) and floor: how often they
+       // ran and how they ended, so a log shows whether they are working.
