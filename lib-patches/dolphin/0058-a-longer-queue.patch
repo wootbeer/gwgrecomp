@@ -1,0 +1,150 @@
+diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+index 7391f9c..4c3e2a3 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+@@ -230,6 +230,13 @@ bool VKGfx::BindBackbuffer(const ClearColor& clear_color)
+   // Handle host window resizes.
+   CheckForSurfaceChange();
+   CheckForSurfaceResize();
++  if (m_swap_chain && m_swap_chain->WantsOtherQueue())
++  {
++    ExecuteCommandBuffer(false, true);
++    g_command_buffer_mgr->CheckLastPresentFail();
++    m_swap_chain->RecreateSwapChain();
++    OnSwapChainResized();
++  }
+ 
+   // Check for exclusive fullscreen request.
+   if (m_swap_chain->GetCurrentFullscreenState() != m_swap_chain->GetNextFullscreenState() &&
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+index 2c6fd6e..11fab66 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+@@ -24,6 +24,7 @@
+ #include "VideoBackends/Vulkan/VulkanContext.h"
+ #include "VideoCommon/GPUWait.h"
+ #include "VideoCommon/Present.h"
++#include "VideoCommon/SmoothMotion.h"
+ 
+ #if defined(VK_USE_PLATFORM_XLIB_KHR)
+ #include <X11/Xlib.h>
+@@ -304,6 +305,17 @@ bool SwapChain::SelectPresentMode()
+   return true;
+ }
+ 
++// With more pictures than the game's 60 a second, none waits for the screen: with a queue just long
++// enough, one that stays on the screen a little longer costs another its turn.
++bool SwapChain::WantsLongQueue()
++{
++#ifdef ANDROID
++  return false;
++#else
++  return SmoothMotion::Rate() > 61;
++#endif
++}
++
+ bool SwapChain::CreateSwapChain()
+ {
+   // Look up surface properties to determine image count and dimensions
+@@ -321,7 +333,8 @@ bool SwapChain::CreateSwapChain()
+     return false;
+ 
+   // Select number of images in swap chain, we prefer one buffer in the background to work on
+-  uint32_t image_count = surface_capabilities.minImageCount + 1;
++  m_long_queue = WantsLongQueue();
++  uint32_t image_count = surface_capabilities.minImageCount + (m_long_queue ? 2 : 1);
+ 
+   // maxImageCount can be zero, in which case there isn't an upper limit on the number of buffers.
+   if (surface_capabilities.maxImageCount > 0)
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.h b/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
+index 92da143..6a329b7 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
+@@ -41,6 +41,8 @@ public:
+   bool IsCurrentImageValid() const { return m_current_swap_chain_image_is_valid; }
+   // The surface is gone: nothing to draw to until RecreateSurface.
+   void ForgetCurrentImage() { m_current_swap_chain_image_is_valid = false; }
++  // The frame rate chosen asks for more pictures in the screen's queue, or no longer does.
++  bool WantsOtherQueue() const { return m_long_queue != WantsLongQueue(); }
+   size_t GetSwapChainImageCount() const { return m_swap_chain_images.size(); }
+   VkImage GetCurrentImage() const
+   {
+@@ -104,7 +106,10 @@ private:
+   VkSurfaceFormatKHR m_surface_format = {};
+   VkPresentModeKHR m_present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+   AbstractTextureFormat m_texture_format = AbstractTextureFormat::Undefined;
++  static bool WantsLongQueue();
++
+   bool m_vsync_enabled = false;
++  bool m_long_queue = false;
+   bool m_fullscreen_supported = false;
+   bool m_current_fullscreen_state = false;
+   bool m_next_fullscreen_state = false;
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index 59d82e3..89bffea 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -156,12 +156,13 @@ struct Due
+   std::shared_ptr<TCacheEntry> entry;
+   bool ours;  // or the game's own
+   s64 due_ns;
++  bool refused = false;  // the screen had no room for it yet
+ };
+ std::deque<Due> s_waiting;
+ int s_polls = 0;
+ double s_late_ns = 0;  // how late the game's frames usually come
+ s64 s_try_again_ns = 0;  // the one that is due had no room: not before this
+-std::atomic<u64> s_left_out = 0;
++std::atomic<u64> s_left_out = 0, s_refused = 0;
+ 
+ // Too much for this PC: fewer for a while.
+ s64 s_last_field_ns = 0, s_window_ns = 0;
+@@ -1054,6 +1055,11 @@ u64 PicturesLeftOut()
+   return s_left_out.load(std::memory_order_relaxed);
+ }
+ 
++u64 PicturesRefused()
++{
++  return s_refused.load(std::memory_order_relaxed);
++}
++
+ void CountPicture()
+ {
+   const u64 count = s_shown.fetch_add(1, std::memory_order_relaxed) + 1;
+@@ -1214,6 +1220,7 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+     else
+     {
+       s_left_out.fetch_add(1, std::memory_order_relaxed);
++      s_refused.fetch_add(waiting.refused, std::memory_order_relaxed);
+       if (waiting.ours)
+         Recycle(std::move(waiting.entry));
+     }
+@@ -1259,6 +1266,7 @@ void Poll(bool now)
+   // each one): that one is left out, and the rest are on time.
+   while (s_waiting.size() > 1 && s_waiting[1].due_ns <= soon)
+   {
++    s_refused.fetch_add(s_waiting.front().refused, std::memory_order_relaxed);
+     if (s_waiting.front().ours)
+       Recycle(std::move(s_waiting.front().entry));
+     s_waiting.pop_front();
+@@ -1271,6 +1279,7 @@ void Poll(bool now)
+     // The screen still has earlier ones to show, or the graphics chip to draw. Waiting here would
+     // hold up the game's next frame: it is tried again until the next one is due.
+     s_try_again_ns = now_ns + 1'000'000;
++    due.refused = true;
+     s_waiting.push_front(std::move(due));
+     s_alarm.Set(s_try_again_ns);
+     return;
+diff --git a/Source/Core/VideoCommon/SmoothMotion.h b/Source/Core/VideoCommon/SmoothMotion.h
+index 3f68ab6..e05feb8 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.h
++++ b/Source/Core/VideoCommon/SmoothMotion.h
+@@ -34,6 +34,8 @@ u64 PicturesShown();
+ double PicturesPerSecond();
+ // Left out in all, because the screen or the graphics chip had no room for them in time.
+ u64 PicturesLeftOut();
++// Of those, the ones that were tried and the screen had no room for (the others came too late).
++u64 PicturesRefused();
+ // One was shown (GPU thread).
+ void CountPicture();
+ 

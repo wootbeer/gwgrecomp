@@ -1,0 +1,34 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 77ed72b..92125ce 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -2139,14 +2139,15 @@ RuntimeRunResult Runtime::Run() {
+                 << std::endl;
+       // What held the pictures up, if something did: the graphics card at its limit, or not.
+       {
+-        static std::array<u64, 5> before{};
++        static std::array<u64, 6> before{};
+         static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(seconds);
+         const auto now = std::chrono::steady_clock::now();
+         const double ns = std::chrono::duration<double, std::nano>(now - last).count();
+         last = now;
+-        const std::array<u64, 5> total = {GPUWait::g_busy_ns, GPUWait::g_drawing_ns,
++        const std::array<u64, 6> total = {GPUWait::g_busy_ns, GPUWait::g_drawing_ns,
+                                           GPUWait::g_screen_ns, GPUWait::g_handing_ns,
+-                                          SmoothMotion::PicturesLeftOut()};
++                                          SmoothMotion::PicturesLeftOut(),
++                                          SmoothMotion::PicturesRefused()};
+         const auto percent = [&](int i) { return 100.0 * (total[i] - before[i]) / ns; };
+         const int mode = GPUWait::g_present_mode;
+         std::cout << fmt::format(
+@@ -2162,7 +2163,9 @@ RuntimeRunResult Runtime::Run() {
+                                      "vsync not known",
+                          GPUWait::g_screen_pictures.load(), percent(3),
+                          SmoothMotion::Rate() > 0 ?
+-                             fmt::format("; {} in-between pictures left out", total[4] - before[4]) :
++                             fmt::format("; {} in-between pictures left out ({} the screen had no room "
++                                         "for)",
++                                         total[4] - before[4], total[5] - before[5]) :
+                              std::string())
+                   << std::endl;
+         before = total;

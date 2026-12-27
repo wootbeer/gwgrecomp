@@ -1011,6 +1011,11 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   because each frame coming over 4 ms late moved the pictures' times: they now
   keep a steady distance from the game's clock. Together, on a pretend 90 Hz
   screen: 900 of 900 shown in 10 s (460 before). Not for Android yet.
+- On the user's PC that made it 100% speed throughout, but still about 123 of 144
+  a second: 205 left out in 10 s, with 3 pictures in the screen's queue. Likely,
+  not proven: that is just enough, and any that stays longer costs another its
+  turn. dolphin/0058 asks for one more above 60, and the log now says how many of
+  those left out the screen refused (the others came too late).
 - Left: the grid's physics (0x80056A00) and the particles (0x8005C200), about 40%
   of the game's thread in the busiest seconds.
 
