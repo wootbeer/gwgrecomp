@@ -184,7 +184,11 @@ abstract class CollectAssets : DefaultTask() {
                 (relative.startsWith("wiitdb-") && relative != "wiitdb-en.txt")
             if (file.isFile && !skip) file.copyTo(sys.resolve(relative), overwrite = true)
         }
-        configDir.get().asFile.copyRecursively(out.resolve("config"), overwrite = true)
+        val config = configDir.get().asFile
+        // (Not ModuleProfiles: for the compiler, 7 MB.)
+        config.walkTopDown().onEnter { it.name != "ModuleProfiles" }.filter { it.isFile }.forEach {
+            it.copyTo(out.resolve("config").resolve(it.relativeTo(config)), overwrite = true)
+        }
         val licenses = out.resolve("licenses")
         licenses.mkdirs()
         noticeFiles.forEach { file ->

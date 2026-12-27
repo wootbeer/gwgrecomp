@@ -1,0 +1,39 @@
+diff --git a/Source/Core/Common/StringUtil.cpp b/Source/Core/Common/StringUtil.cpp
+index 2e69cdc..a7a4e3e 100644
+--- a/Source/Core/Common/StringUtil.cpp
++++ b/Source/Core/Common/StringUtil.cpp
+@@ -711,6 +711,17 @@ std::string UTF16BEToUTF8(const char16_t* str, size_t max_size)
+ 
+ #else
+ 
++// Text that is the same bytes in Shift-JIS and UTF-8. Converting it
++// needs nothing from the system: some Linux distributions ship iconv's
++// Shift-JIS separately, and without it every name on a disc came out empty.
++// (0x5C and 0x7E are a yen sign and an overline in Shift-JIS.)
++static bool IsPlainText(std::string_view input)
++{
++  return std::ranges::all_of(input, [](char c) {
++    return static_cast<unsigned char>(c) < 0x80 && c != '\\' && c != '~';
++  });
++}
++
+ template <typename T>
+ static std::string CodeTo(const char* tocode, const char* fromcode, std::basic_string_view<T> input)
+ {
+@@ -783,12 +794,16 @@ std::string CP1252ToUTF8(std::string_view input)
+ 
+ std::string SHIFTJISToUTF8(std::string_view input)
+ {
++  if (IsPlainText(input))
++    return std::string(input);
+   // return CodeToUTF8("CP932", input);
+   return CodeToUTF8("SJIS", input);
+ }
+ 
+ std::string UTF8ToSHIFTJIS(std::string_view input)
+ {
++  if (IsPlainText(input))
++    return std::string(input);
+   return CodeTo("SJIS", "UTF-8", input);
+ }
+ 

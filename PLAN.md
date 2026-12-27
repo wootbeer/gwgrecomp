@@ -1018,4 +1018,10 @@ desktop; Android does it by itself when the app has no module.
 - **In step**: recorded games replayed without a module gave the same random numbers
   throughout (94 of 94 samples), and two players stay in step with a module on
   one side, or on neither. So the match number (netplay-10) no longer asks for the
-  same module. JitArm64 against x86 hasn't been compared.
+  same module. JitArm64 (the ARM runner under qemu-aarch64) gave the
+  same random numbers as the x86 recordings on every one of 4,609 frames of two games.
+- **Testing ARM that way**: build the ARM runner with `-DUSE_SYSTEM_ICONV=OFF`, as Android is.
+  A cross toolchain's glibc has no Shift-JIS table, every file name on the disc then came out
+  empty, the disc was laid out differently, and a save state made on x86 read music where
+  it wanted a level: it looked like an ARM desync. Plain ASCII names now skip iconv
+  (dolphin/0055), which also covers Linux systems that ship that table separately.

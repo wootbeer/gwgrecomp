@@ -95,8 +95,8 @@ player list: who is playing, waiting or gone, ping, input delay) and **Touch con
 and chat are plain ASCII: accents and Cyrillic are spelled out, emoji are dropped.
 
 A phone and a PC can be in one game, with either build: both need the same version and the same game
-files. Recompiled game code gives the same results on both (tested with an ARM emulator). Code
-translated on the device stays in step with it on x86; on a real phone neither has been tried. If two
+files. Recompiled game code and code translated on the device both give the same results on ARM as on a
+PC (tested with an ARM emulator); on a real phone neither has been tried online. If two
 games ever differ, both say so. The
 game runs in step, so a phone below full speed slows everyone down. In netplay every player skips the safety
 and logo screens, the same way on every device. See PLAN.md, "Netplay".
