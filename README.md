@@ -11,7 +11,7 @@ included.** You need your own dump of the game to build or play this.
 Status: early work. Plays on Windows and Linux (built from source); the Android app builds but has seen little testing. See [PLAN.md](PLAN.md).
 
 ## Planned features
-- Windows, Linux and Steam Deck (one-script setup, adds itself to Steam); Android in progress (builds, first device test to come)
+- Windows, Linux and Steam Deck (one-script setup, adds itself to Steam); Android in testing (an app with nothing of the game in it: the code is translated on the device, from your disc)
 - Bloom/glow and anti-aliasing matching the console, plus higher resolutions and widescreen
 - Picture options: MSAA/SSAA, FXAA, anisotropic and forced texture filtering, upscaling filters, VSync, a smooth neon glow, sharpening, scanlines, a curved screen, an LCD grid, color correction and a CRT look, with one-press looks (done)
 - More than 60 fps, our own way: the scene drawn again in between the game's frames, at 90, 120, 144, 240 or whatever the screen shows, on every platform; the game's speed, scores and netplay unchanged (done)

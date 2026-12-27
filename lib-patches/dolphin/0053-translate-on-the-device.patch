@@ -1,0 +1,785 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index f30654c..4843ae8 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -591,6 +591,8 @@ add_library(core
+   PowerPC/JitCommon/JitAsmCommon.cpp
+   PowerPC/JitCommon/JitAsmCommon.h
+   PowerPC/JitCommon/JitBase.cpp
++  PowerPC/JitCommon/JitTranslation.cpp
++  PowerPC/JitCommon/JitTranslation.h
+   PowerPC/JitCommon/JitBase.h
+   PowerPC/JitCommon/JitCache.cpp
+   PowerPC/JitCommon/JitCache.h
+diff --git a/Source/Core/Core/PowerPC/Jit64/Jit_Compile.cpp b/Source/Core/Core/PowerPC/Jit64/Jit_Compile.cpp
+index 9d13544..e6c25ff 100644
+--- a/Source/Core/Core/PowerPC/Jit64/Jit_Compile.cpp
++++ b/Source/Core/Core/PowerPC/Jit64/Jit_Compile.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "Core/PowerPC/Jit64/Jit.h"
++#include "Core/PowerPC/JitCommon/JitTranslation.h"
+ 
+ #include <map>
+ #include <span>
+@@ -49,6 +50,7 @@ using namespace PowerPC;
+ 
+ void Jit64::Jit(u32 em_address)
+ {
++  const JitTranslation::Timer timer(*this, em_address);
+   Jit(em_address, true);
+ }
+ 
+@@ -147,6 +149,7 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
+     // Code generation failed due to not enough free space in either the near or far code regions.
+     // Clear the entire JIT cache and retry.
+     WARN_LOG_FMT(DYNA_REC, "flushing code caches, please report if this happens a lot");
++    ++JitTranslation::g_stats.clears;
+     ClearCache();
+     Jit(em_address, false);
+     return;
+@@ -252,10 +255,12 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+         J_CC(CC_NZ, target);
+       }
+       js.constantGqrValid = gqr_static;
++      m_block_guesses_gqrs = true;
+     }
+   }
+ 
+-  if (!js.noSpeculativeConstantsAddresses.contains(js.blockStart))
++  if (!js.noSpeculativeConstantsAddresses.contains(js.blockStart) &&
++      !JitTranslation::IsTranslatingAhead())
+   {
+     IntializeSpeculativeConstants();
+   }
+@@ -611,6 +616,7 @@ void Jit64::IntializeSpeculativeConstants()
+         m_mmu.IsOptimizableGatherPipeWrite(compileTimeValue - 0x8000) ||
+         compileTimeValue == 0xCC000000)
+     {
++      m_block_guesses_gprs = true;
+       if (!target)
+       {
+         SwitchToFarCode();
+@@ -651,6 +657,22 @@ void Jit64::FlushRegistersBeforeSlowAccess()
+ 
+ bool Jit64::HandleFunctionHooking(u32 address)
+ {
++  if (JitTranslation::IsHostCall(address))
++  {
++    gpr.Flush();
++    fpr.Flush();
++    ABI_PushRegistersAndAdjustStack({}, 0);
++    ABI_CallFunctionPC(&JitTranslation::RunHostCall, static_cast<JitBase*>(this), address);
++    ABI_PopRegistersAndAdjustStack({}, 0);
++    if (JitTranslation::HostCallReplaces(address))
++    {
++      MOV(32, R(RSCRATCH), PPCSTATE(npc));
++      js.downcountAmount += js.st.numCycles;
++      WriteExitDestInRSCRATCH();
++      return true;
++    }
++  }
++
+   const auto result = HLE::TryReplaceFunction(m_ppc_symbol_db, address, PowerPC::CoreMode::JIT);
+   if (!result)
+     return false;
+diff --git a/Source/Core/Core/PowerPC/JitArm64/Jit.cpp b/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
+index 9a19643..0b2b9d3 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "Core/PowerPC/JitArm64/Jit.h"
++#include "Core/PowerPC/JitCommon/JitTranslation.h"
+ 
+ #include <cstdio>
+ #include <optional>
+@@ -190,6 +191,7 @@ void JitArm64::IntializeSpeculativeConstants()
+         m_mmu.IsOptimizableGatherPipeWrite(compile_time_value - 0x8000) ||
+         compile_time_value == 0xCC000000)
+     {
++      m_block_guesses_gprs = true;
+       if (!fail)
+       {
+         SwitchToFarCode();
+@@ -698,6 +700,21 @@ void JitArm64::WriteConditionalExceptionExit(int exception, ARM64Reg temp_gpr, A
+ 
+ bool JitArm64::HandleFunctionHooking(u32 address)
+ {
++  if (JitTranslation::IsHostCall(address))
++  {
++    FlushCarry();
++    gpr.Flush(FlushMode::All, ARM64Reg::INVALID_REG);
++    fpr.Flush(FlushMode::All, ARM64Reg::INVALID_REG);
++    ABI_CallFunction(&JitTranslation::RunHostCall, static_cast<JitBase*>(this), address);
++    if (JitTranslation::HostCallReplaces(address))
++    {
++      LDR(IndexType::Unsigned, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(npc));
++      js.downcountAmount += js.st.numCycles;
++      WriteExit(DISPATCHER_PC);
++      return true;
++    }
++  }
++
+   const auto result = HLE::TryReplaceFunction(m_ppc_symbol_db, address, PowerPC::CoreMode::JIT);
+   if (!result)
+     return false;
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_Compile.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_Compile.cpp
+index c255601..cf40dc5 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_Compile.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_Compile.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "Core/PowerPC/JitArm64/Jit.h"
++#include "Core/PowerPC/JitCommon/JitTranslation.h"
+ 
+ #include <cstdio>
+ #include <optional>
+@@ -42,6 +43,7 @@ using namespace Arm64Gen;
+ 
+ void JitArm64::Jit(u32 em_address)
+ {
++  const JitTranslation::Timer timer(*this, em_address);
+   Jit(em_address, true);
+ }
+ 
+@@ -140,6 +142,7 @@ void JitArm64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
+     // Code generation failed due to not enough free space in either the near or far code regions.
+     // Clear the entire JIT cache and retry.
+     WARN_LOG_FMT(DYNA_REC, "flushing code caches, please report if this happens a lot");
++    ++JitTranslation::g_stats.clears;
+     ClearCache();
+     Jit(em_address, false);
+     return;
+@@ -263,6 +266,7 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+       SwitchToNearCode();
+       SetJumpTarget(no_fail);
+       js.assumeNoPairedQuantize = true;
++      m_block_guesses_gqrs = true;
+     }
+   }
+ 
+@@ -271,7 +275,8 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+ 
+   m_constant_propagation.Clear();
+ 
+-  if (!js.noSpeculativeConstantsAddresses.contains(js.blockStart))
++  if (!js.noSpeculativeConstantsAddresses.contains(js.blockStart) &&
++      !JitTranslation::IsTranslatingAhead())
+   {
+     IntializeSpeculativeConstants();
+   }
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitBase.h b/Source/Core/Core/PowerPC/JitCommon/JitBase.h
+index 1e66045..2090f74 100644
+--- a/Source/Core/Core/PowerPC/JitCommon/JitBase.h
++++ b/Source/Core/Core/PowerPC/JitCommon/JitBase.h
+@@ -224,6 +224,13 @@ public:
+   static const u8* Dispatch(JitBase& jit);
+   virtual JitBaseBlockCache* GetBlockCache() = 0;
+ 
++  // For JitTranslation.
++  Core::System& GetSystem() { return m_system; }
++  PowerPC::PowerPCState& GetPPCState() { return m_ppc_state; }
++  // The block just translated assumes these keep the values they had.
++  bool m_block_guesses_gprs = false;
++  bool m_block_guesses_gqrs = false;
++
+   virtual void Jit(u32 em_address) = 0;
+ 
+   virtual void EraseSingleBlock(const JitBlock& block) = 0;
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp b/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
+index fe4ec83..4b65925 100644
+--- a/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
++++ b/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
+@@ -19,6 +19,7 @@
+ #include "Core/Core.h"
+ #include "Core/Host.h"
+ #include "Core/PowerPC/JitCommon/JitBase.h"
++#include "Core/PowerPC/JitCommon/JitTranslation.h"
+ #include "Core/PowerPC/MMU.h"
+ #include "Core/PowerPC/PPCSymbolDB.h"
+ #include "Core/PowerPC/PowerPC.h"
+@@ -80,6 +81,7 @@ void JitBaseBlockCache::Clear()
+ #if defined(_DEBUG) || defined(DEBUGFAST)
+   Core::DisplayMessage("Clearing code cache.", 3000);
+ #endif
++  JitTranslation::Cleared();
+   m_jit.js.fifoWriteAddresses.clear();
+   m_jit.js.pairedQuantizeAddresses.clear();
+   m_jit.js.noSpeculativeConstantsAddresses.clear();
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitTranslation.cpp b/Source/Core/Core/PowerPC/JitCommon/JitTranslation.cpp
+new file mode 100644
+index 0000000..f55e088
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/JitCommon/JitTranslation.cpp
+@@ -0,0 +1,272 @@
++// Copyright 2026 gwgrecomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Core/PowerPC/JitCommon/JitTranslation.h"
++
++#include <mutex>
++#include <unordered_set>
++#include <utility>
++
++#include "Core/HW/Memmap.h"
++#include "Core/HW/SystemTimers.h"
++#include "Core/PowerPC/Gekko.h"
++#include "Core/PowerPC/JitCommon/JitBase.h"
++#include "Core/PowerPC/MMU.h"
++#include "Core/PowerPC/PowerPC.h"
++#include "Core/PowerPC/StaticRecomp/StaticRecompCore.h"
++#include "Core/System.h"
++
++namespace JitTranslation
++{
++namespace
++{
++using Clock = std::chrono::steady_clock;
++
++// How the game's code runs. (The exception handlers' first instructions,
++// without address translation, are few.)
++constexpr u32 GAME_FEATURES = FEATURE_FLAG_MSR_DR | FEATURE_FLAG_MSR_IR;
++constexpr size_t MAX_ADDRESSES = 100000;
++
++std::atomic<bool> s_on{false};
++std::vector<Piece> s_known;     // the CPU thread's, once started
++std::vector<Piece> s_todo;      // of those, what to go through
++std::vector<Piece> s_later;     // of those, for other values of the GQRs
++u32 s_later_gqrs = 0;           // what they were when s_later was gone through
++size_t s_next = 0;              // in s_todo
++bool s_ahead = false;           // in TranslateAhead
++std::unordered_set<u32> s_seen;  // s_known's and s_new's
++std::mutex s_new_mutex;
++std::vector<Piece> s_new;
++
++u32 HashGQRs(const PowerPC::PowerPCState& ppc)
++{
++  u32 hash = 0x811C9DC5u;
++  for (int i = 0; i < 8; ++i)
++    hash = (hash ^ GQR(ppc, i)) * 0x01000193u;
++  return hash | 1u;  // never 0
++}
++
++void Again()
++{
++  s_todo = s_known;
++  s_later.clear();
++  s_later_gqrs = 0;
++  s_next = 0;
++}
++
++StaticRecompModuleSource s_source;
++std::unordered_set<u32> s_return_sites;  // where watched functions returned to
++CPUState s_state;
++
++// The hooks' accesses outside the game's memory (the graphics FIFO).
++u64 ReadHardware(CPUState*, u32 address, u8 size)
++{
++  auto& mmu = Core::System::GetInstance().GetMMU();
++  switch (size)
++  {
++  case 1:
++    return mmu.Read<u8>(address);
++  case 2:
++    return mmu.Read<u16>(address);
++  case 4:
++    return mmu.Read<u32>(address);
++  default:
++    return mmu.Read<u64>(address);
++  }
++}
++
++void WriteHardware(CPUState*, u32 address, u64 value, u8 size)
++{
++  auto& mmu = Core::System::GetInstance().GetMMU();
++  switch (size)
++  {
++  case 1:
++    mmu.Write<u8>(static_cast<u8>(value), address);
++    break;
++  case 2:
++    mmu.Write<u16>(static_cast<u16>(value), address);
++    break;
++  case 4:
++    mmu.Write<u32>(static_cast<u32>(value), address);
++    break;
++  default:
++    mmu.Write<u64>(value, address);
++    break;
++  }
++}
++}  // namespace
++
++Timer::Timer(JitBase& jit, u32 address) : m_jit(jit), m_address(address), m_start(Clock::now())
++{
++  m_jit.m_block_guesses_gprs = m_jit.m_block_guesses_gqrs = false;
++}
++
++Timer::~Timer()
++{
++  static Clock::time_point s_frame_start;
++  static u64 s_frame_ns = 0;
++  const auto now = Clock::now();
++  const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_start).count();
++  if (now - s_frame_start > std::chrono::microseconds(16667))
++  {
++    s_frame_start = m_start;
++    s_frame_ns = 0;
++  }
++  s_frame_ns += ns;
++  g_stats.blocks.fetch_add(1, std::memory_order_relaxed);
++  g_stats.total_ns.fetch_add(ns, std::memory_order_relaxed);
++  if (s_ahead)
++    g_stats.ahead.fetch_add(1, std::memory_order_relaxed);
++  if (s_frame_ns > g_stats.worst_frame_ns.load(std::memory_order_relaxed))
++    g_stats.worst_frame_ns.store(s_frame_ns, std::memory_order_relaxed);
++
++  // A block made for an address in a register has to wait for its moment: not
++  // one to translate ahead.
++  if (s_ahead || m_jit.m_block_guesses_gprs || !s_on.load(std::memory_order_relaxed) ||
++      m_jit.GetPPCState().feature_flags != GAME_FEATURES || s_seen.size() >= MAX_ADDRESSES)
++  {
++    return;
++  }
++  if (s_seen.insert(m_address).second)
++  {
++    std::lock_guard lock(s_new_mutex);
++    s_new.push_back({m_address, m_jit.m_block_guesses_gqrs ? HashGQRs(m_jit.GetPPCState()) : 0});
++  }
++}
++
++void Start(const std::vector<Piece>& pieces)
++{
++  s_known.clear();
++  s_seen.clear();
++  for (const Piece& piece : pieces)
++  {
++    if ((piece.address & 3) == 0 && s_seen.size() < MAX_ADDRESSES &&
++        s_seen.insert(piece.address).second)
++    {
++      s_known.push_back(piece);
++    }
++  }
++  Again();
++  {
++    std::lock_guard lock(s_new_mutex);
++    s_new.clear();
++  }
++  s_on = true;
++}
++
++void Stop()
++{
++  s_on = false;
++}
++
++std::vector<Piece> TakeNew()
++{
++  std::lock_guard lock(s_new_mutex);
++  return std::exchange(s_new, {});
++}
++
++void Cleared()
++{
++  Again();
++}
++
++void TranslateAhead(JitBase& jit, std::chrono::microseconds budget)
++{
++  auto& ppc = jit.GetPPCState();
++  if (!s_on.load(std::memory_order_relaxed) || ppc.feature_flags != GAME_FEATURES)
++    return;
++  if (s_next >= s_todo.size() && s_later.empty())
++    return;
++  const u32 gqrs = HashGQRs(ppc);
++  if (s_next >= s_todo.size())
++  {
++    if (gqrs == s_later_gqrs)
++      return;
++    s_todo = std::exchange(s_later, {});
++    s_next = 0;
++  }
++  s_later_gqrs = gqrs;
++  const u32 ram_end = 0x80000000u + jit.GetSystem().GetMemory().GetRamSizeReal();
++  const u64 clears = g_stats.clears.load(std::memory_order_relaxed);
++  const auto until = Clock::now() + budget;
++  s_ahead = true;
++  while (s_next < s_todo.size() && Clock::now() < until)
++  {
++    const Piece piece = s_todo[s_next++];
++    const u32 address = piece.address;
++    if (piece.gqrs != 0 && piece.gqrs != gqrs)
++    {
++      s_later.push_back(piece);
++      continue;
++    }
++    // (The loader's own code, below the game's, is gone by now.)
++    if (address < 0x80003100u || address >= ram_end ||
++        jit.GetBlockCache()->GetBlockFromStartAddress(address, ppc.feature_flags))
++    {
++      continue;
++    }
++    jit.Jit(address);
++    // Out of room: only what is needed, then.
++    if (g_stats.clears.load(std::memory_order_relaxed) != clears)
++    {
++      s_later.clear();
++      s_next = s_todo.size();
++    }
++  }
++  s_ahead = false;
++}
++
++bool IsTranslatingAhead()
++{
++  return s_ahead;
++}
++
++void SetHostCalls(const StaticRecompModuleSource& source)
++{
++  s_source = source;
++  s_return_sites.clear();
++}
++
++bool IsHostCall(u32 address)
++{
++  return s_source.host_call && (s_source.host_call_contains(address, s_source.host_call_user) ||
++                                s_return_sites.contains(address));
++}
++
++bool HostCallReplaces(u32 address)
++{
++  return s_source.host_call_replaces &&
++         s_source.host_call_replaces(address, s_source.host_call_user);
++}
++
++void RunHostCall(JitBase* jit, u32 address)
++{
++  auto& ppc = jit->GetPPCState();
++  auto& memory = jit->GetSystem().GetMemory();
++  StaticRecompCore::SetGuestStateFromPPCState(ppc, s_state);
++  s_state.pc = address;
++  s_state.timebase = jit->GetSystem().GetSystemTimers().GetFakeTimeBase();
++  s_state.ram = memory.GetRAM();
++  s_state.ram_size = memory.GetRamSizeReal();
++  s_state.exram = memory.GetEXRAM();
++  s_state.exram_size = memory.GetExRamSizeReal();
++  s_state.downcount = 0;
++  s_state.external_read = ReadHardware;
++  s_state.external_write = WriteHardware;
++  const bool handled = s_source.host_call(&s_state, address, s_source.host_call_user);
++  // It waits for the function's return: the code there, translated without
++  // the call to it, once more. (Branches into functions aren't followed with
++  // hooks, so it is a block of its own, not the one running.)
++  const u32 lr = ppc.spr[SPR_LR] & ~3u;
++  if (!s_return_sites.contains(lr) && s_source.host_call_contains(lr, s_source.host_call_user))
++  {
++    s_return_sites.insert(lr);
++    jit->GetBlockCache()->InvalidateICache(lr, 4, true);
++  }
++  if (handled)
++  {
++    StaticRecompCore::SetPPCStateFromGuestState(s_state, ppc);
++    PowerPC::RoundingModeUpdated(ppc);
++  }
++}
++}  // namespace JitTranslation
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitTranslation.h b/Source/Core/Core/PowerPC/JitCommon/JitTranslation.h
+new file mode 100644
+index 0000000..609add8
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/JitCommon/JitTranslation.h
+@@ -0,0 +1,79 @@
++// Copyright 2026 gwgrecomp contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++//
++// For a game run from its own code, translated by the JIT as it is first run
++// (no module translated ahead): how long that takes, translating what is known
++// to be needed before it is, and the host's hooks into the game's functions.
++
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <vector>
++
++#include "Common/CommonTypes.h"
++
++class JitBase;
++struct StaticRecompModuleSource;
++
++namespace JitTranslation
++{
++// For the log: the time it took, and the most within a sixtieth of a second
++// (what could be felt as a stall). `ahead`: the part done by TranslateAhead.
++struct Stats
++{
++  std::atomic<u64> blocks{0};
++  std::atomic<u64> total_ns{0};
++  std::atomic<u64> worst_frame_ns{0};
++  std::atomic<u64> ahead{0};
++  std::atomic<u64> clears{0};
++};
++inline Stats g_stats;
++
++// Around one block's translation (the CPU thread's).
++class Timer
++{
++public:
++  Timer(JitBase& jit, u32 address);
++  ~Timer();
++  Timer(const Timer&) = delete;
++  Timer& operator=(const Timer&) = delete;
++
++private:
++  JitBase& m_jit;
++  u32 m_address;
++  std::chrono::steady_clock::time_point m_start;
++};
++
++// A block: where it starts and, if it was made for the quantization registers'
++// values of the moment, those (GQRs: a hash), else 0.
++struct Piece
++{
++  u32 address;
++  u32 gqrs;
++};
++
++// The blocks earlier runs translated, in that order. Before the game boots.
++void Start(const std::vector<Piece>& pieces);
++void Stop();
++// Those translated since the last call that weren't known (any thread).
++std::vector<Piece> TakeNew();
++// From the known ones, what isn't translated now, for at most `budget`. On the
++// CPU thread between blocks (a CoreTiming event), each frame.
++void TranslateAhead(JitBase& jit, std::chrono::microseconds budget);
++// The block cache was emptied (a savestate loaded): from the start again.
++void Cleared();
++// True while it does: a block mustn't guess from the registers' values then.
++bool IsTranslatingAhead();
++
++// Hooks into the game's functions (StaticRecompModuleSource's host_call), for
++// the JIT by itself. Translated into the blocks: only the hooked functions,
++// and where they return to, cost anything.
++void SetHostCalls(const StaticRecompModuleSource& source);
++bool IsHostCall(u32 address);
++// Whether the hook takes the function's place (else it only watches).
++bool HostCallReplaces(u32 address);
++// Called by the translated code, at `address`. If it replaces the function,
++// npc is where the game goes on.
++void RunHostCall(JitBase* jit, u32 address);
++}  // namespace JitTranslation
+diff --git a/Source/Core/Core/PowerPC/JitInterface.cpp b/Source/Core/Core/PowerPC/JitInterface.cpp
+index d098c19..6088288 100644
+--- a/Source/Core/Core/PowerPC/JitInterface.cpp
++++ b/Source/Core/Core/PowerPC/JitInterface.cpp
+@@ -17,6 +17,7 @@
+ #include "Core/PowerPC/MMU.h"
+ #include "Core/PowerPC/PPCSymbolDB.h"
+ #include "Core/PowerPC/PowerPC.h"
++#include "Core/PowerPC/JitCommon/JitTranslation.h"
+ #include "Core/PowerPC/StaticRecomp/StaticRecompCore.h"
+ #include "Core/System.h"
+ 
+@@ -45,6 +46,12 @@ void JitInterface::SetStaticRecompModuleSource(StaticRecompModuleSource source)
+   m_static_recomp_module_source = std::move(source);
+ }
+ 
++void JitInterface::TranslateAhead(std::chrono::microseconds budget)
++{
++  if (m_jit)
++    JitTranslation::TranslateAhead(*m_jit, budget);
++}
++
+ void JitInterface::DoState(PointerWrap& p)
+ {
+   if (m_jit && p.IsReadMode())
+@@ -79,6 +86,10 @@ CPUCoreBase* JitInterface::InitJitCore(PowerPC::CPUCore core)
+     m_jit.reset();
+     return nullptr;
+   }
++  // With the module's core, its own hooks.
++  JitTranslation::SetHostCalls(core == PowerPC::CPUCore::StaticRecomp ?
++                                   StaticRecompModuleSource{} :
++                                   m_static_recomp_module_source);
+   m_jit->Init();
+   return m_jit.get();
+ }
+diff --git a/Source/Core/Core/PowerPC/JitInterface.h b/Source/Core/Core/PowerPC/JitInterface.h
+index 1bac829..4e6d9ec 100644
+--- a/Source/Core/Core/PowerPC/JitInterface.h
++++ b/Source/Core/Core/PowerPC/JitInterface.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <chrono>
+ #include <cstddef>
+ #include <cstdio>
+ #include <functional>
+@@ -104,6 +105,9 @@ public:
+   /// used for the page fault unit test, don't use outside of tests!
+   void SetJit(std::unique_ptr<JitBase> jit);
+ 
++  // JitTranslation.h: each frame, on the CPU thread.
++  void TranslateAhead(std::chrono::microseconds budget);
++
+   void Shutdown();
+ 
+ private:
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
+index db14d9a..524cefc 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
+@@ -36,6 +36,10 @@ class StaticRecompLockstepVerifier;
+ class StaticRecompCore : public JitBase
+ {
+ public:
++  // The registers (not the time base, nor the MSR into Dolphin's).
++  static void SetPPCStateFromGuestState(const CPUState& s, PowerPC::PowerPCState& ppc);
++  static void SetGuestStateFromPPCState(const PowerPC::PowerPCState& ppc, CPUState& s);
++
+   friend class StaticRecompLockstep::StaticRecompLockstepVerifier;
+ 
+   explicit StaticRecompCore(Core::System& system, StaticRecompModuleSource module_source);
+@@ -132,7 +136,6 @@ private:
+   u32 TranslateRelAddress(u32 linked_address);
+   void RefreshRelSections();
+ 
+-  static void SetPPCStateFromGuestState(const CPUState& s, PowerPC::PowerPCState& ppc);
+ 
+   // D1 state residency: registers live in m_guest while native code runs;
+   // full sync at every native-burst boundary.
+@@ -170,6 +173,9 @@ private:
+   bool m_module_active = false;
+   u32 m_host_call_passthrough_pc = 0;
+   bool m_host_call_passthrough = false;
++  // The address Run() is dispatching: its hook has been called, so the module's
++  // dispatcher, which asks again, doesn't call it a second time.
++  u32 m_host_called_pc = 0;
+   std::unique_ptr<JitBase> m_fallback_jit;
+ 
+   u64 m_native_dispatches = 0;
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
+index f4339f6..db5e144 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
+@@ -22,6 +22,11 @@ constexpr u32 LOCKED_CACHE_BASE = 0xE0000000u;
+ bool StaticRecompCore::HookHostCall(CPUState* cpu, u32 address)
+ {
+   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
++  if (address == core->m_host_called_pc)
++  {
++    core->m_host_called_pc = 0;
++    return false;
++  }
+   return core->m_module_source.host_call &&
+          core->m_module_source.host_call(cpu, address, core->m_module_source.host_call_user);
+ }
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+index b8b4298..bd39cfa 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+@@ -234,6 +234,7 @@ void StaticRecompCore::Run()
+           if (m_has_rel_modules)
+             ResolveNativeAddress(runtime_dispatch_address, &linked_dispatch_address, nullptr);
+           m_guest.pc = linked_dispatch_address;
++          m_host_called_pc = linked_dispatch_address;
+           m_module->dispatch(&m_guest, linked_dispatch_address);
+           // The FIFO bytes the guest wrote stay in the pipe across dispatches
+           // (up to kGuestGatherPipeBatch, when it bursts itself): every
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
+index e8d0287..761e636 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
+@@ -37,6 +37,35 @@ void StaticRecompCore::SetPPCStateFromGuestState(const CPUState& s, PowerPC::Pow
+   ppc.reserve = s.reserve_valid;
+ }
+ 
++void StaticRecompCore::SetGuestStateFromPPCState(const PowerPC::PowerPCState& ppc, CPUState& s)
++{
++  std::memcpy(s.gpr, ppc.gpr, sizeof(s.gpr));
++  for (int i = 0; i < 32; ++i)
++  {
++    std::memcpy(&s.fpr[i], &ppc.ps[i].ps0, sizeof(u64));
++    std::memcpy(&s.ps1[i], &ppc.ps[i].ps1, sizeof(u64));
++  }
++  s.pc = ppc.pc;
++  s.lr = ppc.spr[SPR_LR];
++  s.ctr = ppc.spr[SPR_CTR];
++  s.cr = ppc.cr.Get();
++  s.xer = ppc.GetXER().Hex;
++  s.fpscr = ppc.fpscr.Hex;
++  s.msr = ppc.msr.Hex;
++  s.srr0 = ppc.spr[SPR_SRR0];
++  s.srr1 = ppc.spr[SPR_SRR1];
++  s.dar = ppc.spr[SPR_DAR];
++  s.dsisr = ppc.spr[SPR_DSISR];
++  s.ear = ppc.spr[SPR_EAR];
++  s.hid2 = ppc.spr[SPR_HID2];
++  for (int i = 0; i < 16; ++i)
++    s.sr[i] = ppc.sr[i];
++  for (int i = 0; i < 8; ++i)
++    s.gqr[i] = ppc.spr[SPR_GQR0 + i];
++  s.reserve_addr = ppc.reserve_address;
++  s.reserve_valid = ppc.reserve;
++}
++
+ void StaticRecompCore::AdvanceGuestTimebase(u64 cpu_cycles)
+ {
+   const u64 total_cycles = m_timebase_cycle_remainder + cpu_cycles;
+@@ -49,37 +78,13 @@ void StaticRecompCore::SyncIn()
+   auto& power_pc = m_system.GetPowerPC();
+   auto& ppc = power_pc.GetPPCState();
+ 
+-  std::memcpy(m_guest.gpr, ppc.gpr, sizeof(m_guest.gpr));
+-  for (int i = 0; i < 32; ++i)
+-  {
+-    std::memcpy(&m_guest.fpr[i], &ppc.ps[i].ps0, sizeof(u64));
+-    std::memcpy(&m_guest.ps1[i], &ppc.ps[i].ps1, sizeof(u64));
+-  }
+-  m_guest.pc = ppc.pc;
+-  m_guest.lr = ppc.spr[SPR_LR];
+-  m_guest.ctr = ppc.spr[SPR_CTR];
+-  m_guest.cr = ppc.cr.Get();
+-  m_guest.xer = ppc.GetXER().Hex;
+-  m_guest.fpscr = ppc.fpscr.Hex;
+-  m_guest.msr = ppc.msr.Hex;
+-  m_guest.srr0 = ppc.spr[SPR_SRR0];
+-  m_guest.srr1 = ppc.spr[SPR_SRR1];
+-  m_guest.dar = ppc.spr[SPR_DAR];
+-  m_guest.dsisr = ppc.spr[SPR_DSISR];
+-  m_guest.ear = ppc.spr[SPR_EAR];
+-  m_guest.hid2 = ppc.spr[SPR_HID2];
+-  for (int i = 0; i < 16; ++i)
+-    m_guest.sr[i] = ppc.sr[i];
+-  for (int i = 0; i < 8; ++i)
+-    m_guest.gqr[i] = ppc.spr[SPR_GQR0 + i];
++  SetGuestStateFromPPCState(ppc, m_guest);
+   // Dolphin materializes TB lazily on read (spr[TL/TU] is a stale cache);
+   // GetFakeTimeBase() is the live value, matching the interpreter's mftb.
+   m_guest.timebase = m_system.GetSystemTimers().GetFakeTimeBase();
+   const auto& core_timing = m_system.GetCoreTiming();
+   m_timebase_cycle_remainder =
+       (core_timing.GetTicks() - core_timing.GetFakeTBStartTicks()) % SystemTimers::TIMER_RATIO;
+-  m_guest.reserve_addr = ppc.reserve_address;
+-  m_guest.reserve_valid = ppc.reserve;
+   m_guest.exception = 0;
+   m_guest.program_exception = 0;
+   m_guest.downcount = 0;  // charge accumulator, not a copy of ppc.downcount
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h
+index 07e1385..cab09d0 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h
+@@ -42,6 +42,7 @@ struct StaticRecompModuleSource
+   const StaticRecompModuleDesc* descriptor = nullptr;
+   HostCall host_call = nullptr;
+   HostCallContains host_call_contains = nullptr;
++  HostCallContains host_call_replaces = nullptr;  // for the JIT (JitTranslation.h)
+   HostCallRangeContains host_call_range_contains = nullptr;
+   void* host_call_user = nullptr;
+ };

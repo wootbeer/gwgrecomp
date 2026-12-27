@@ -1,11 +1,25 @@
 # Android
 
-An arm64 Android app (Android 11 or later, Vulkan). You build the APK yourself from your own
-disc, the same way as the desktop build: the game's code is recompiled on your computer and
-compiled into the APK. The APK contains none of the disc's files; on first start it asks for
-your disc image and extracts it into the app's own storage.
+An arm64 Android app (Android 11 or later, Vulkan). On first start it asks for your disc image and
+extracts it into the app's own storage. There are two builds:
+
+- **Without the game's code** (`GWGRecomp-v<version>-android.apk`): nothing of the game is in the
+  APK. The game's code is translated on the device, from your own disc, piece by piece as the game
+  gets to it; there is nothing to wait for or to compile first. The app knows from the start where
+  the game's code pieces begin (`config/CodeAddresses/RGLE7D.bin`: addresses, no code) and
+  translates them a little each frame during the first screens, so play doesn't stop for it;
+  pieces it meets for the first time are added to the list in `user/CodeAddresses/`.
+- **With your own recompiled game** (`...-android-own-game.apk`): the code from your desktop build
+  is compiled into the APK, as on the desktop. That APK contains the game in translated form: keep
+  it to yourself.
 
 ## Build
+
+Without the game's code, no desktop build is needed: fetch the submodules (`make submodules
+android-submodules`), then `cd android && ./gradlew assembleDebug`. With `gwg.desktopDir` set (below),
+add `-PwithoutGame`.
+
+With your own recompiled game:
 
 1. Do the desktop build first, up to `make recompile` (or `tools\build-windows.ps1
    recompile` on Windows), with your disc: see [BUILDING.md](../BUILDING.md). That makes
@@ -27,11 +41,11 @@ your disc image and extracts it into the app's own storage.
    cd android && ./gradlew assembleDebug
    ```
 
-   The APK is `android/app/build/outputs/apk/debug/GWGRecomp-v0.1.0-android-debug.apk`.
+   The APK is `android/app/build/outputs/apk/debug/GWGRecomp-v0.1.0-android-own-game-debug.apk`.
 
-The build stops with a message if `gwg.desktopDir` is not set or has no recompiled game, and
-fails if any of the game's files (disc images, `main.dol`, the game's sound and texture files)
-would end up in the APK.
+The build stops with a message if `gwg.desktopDir` has no recompiled game, and fails if any of the
+game's files (disc images, `main.dol`, the game's sound and texture files), or its code in the build
+without it, would end up in the APK.
 
 ## First start
 
@@ -80,8 +94,10 @@ In an online game, **Back** opens a menu: **Chat** (type a line and send), **Sho
 player list: who is playing, waiting or gone, ping, input delay) and **Touch controls**. Names
 and chat are plain ASCII: accents and Cyrillic are spelled out, emoji are dropped.
 
-A phone and a PC can be in one game: both need the same version and the same game files. The game's
-code gives the same results on both (tested with an ARM emulator); not yet tried on real phones. The
+A phone and a PC can be in one game, with either build: both need the same version and the same game
+files. Recompiled game code gives the same results on both (tested with an ARM emulator). Code
+translated on the device stays in step with it on x86; on a real phone neither has been tried. If two
+games ever differ, both say so. The
 game runs in step, so a phone below full speed slows everyone down. In netplay every player skips the safety
 and logo screens, the same way on every device. See PLAN.md, "Netplay".
 
@@ -106,8 +122,9 @@ also holds how Android saw the last runs end and Android's own log of the app, w
 for a crash and its call stack.
 
 `adb logcat -s moderngekko` shows the game's log, with a line every 10 seconds of play: the
-frame rate, the longest frame, how many took over 50 ms and the busiest threads. That is what
-to share if a phone runs the game slowly.
+frame rate, the longest frame, how many took over 50 ms and the busiest threads, and in the build
+without the game's code a "game code:" line: how much was translated, how much of it before it was
+needed, and the most time it took in one frame. That is what to share if a phone runs the game slowly.
 
 ## Status
 

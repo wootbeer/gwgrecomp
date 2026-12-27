@@ -1,0 +1,365 @@
+diff --git a/include/moderngekko/mod_loader.hpp b/include/moderngekko/mod_loader.hpp
+index a33dd1d..2698883 100644
+--- a/include/moderngekko/mod_loader.hpp
++++ b/include/moderngekko/mod_loader.hpp
+@@ -75,6 +75,8 @@ public:
+   bool Empty() const;
+ 
+   static bool HostCall(CPUState *state, std::uint32_t address, void *user_data);
++  // The hook at the address takes the function's place.
++  static bool HostCallReplaces(std::uint32_t address, void *user_data);
+   static bool HostCallContains(std::uint32_t address, void *user_data);
+   static bool HostCallRangeContains(std::uint32_t start, std::uint32_t end,
+                                     void *user_data);
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index f208a01..2b1908d 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -35,6 +35,7 @@
+ #include "Core/HW/Memmap.h"
+ #include "Core/Host.h"
+ #include "Core/NetPlay/NetPlayClient.h"
++#include "Core/PowerPC/JitCommon/JitTranslation.h"
+ #include "Core/PowerPC/JitInterface.h"
+ #include "Core/PowerPC/PowerPC.h"
+ #include "Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h"
+@@ -162,12 +163,15 @@ std::string FormatWindowTitle(const std::string &title, double fps, double speed
+                      s_net_wait_ms_per_second, telemetry.buffer_size);
+ }
+ 
+-PowerPC::CPUCore SelectCPUCore() {
++// With the game's code translated ahead (a module): the module's core. Without:
++// Dolphin's JIT, which translates it piece by piece as it is first run
++// (JitTranslation.h).
++PowerPC::CPUCore SelectCPUCore(bool module) {
+   static const bool static_recomp = [] {
+     const char *v = std::getenv("MODERNGEKKO_STATICRECOMP");
+     return !v || !*v || *v != '0';
+   }();
+-  if (static_recomp)
++  if (static_recomp && module)
+     return PowerPC::CPUCore::StaticRecomp;
+ #ifdef _M_ARM_64
+   return PowerPC::CPUCore::JITARM64;
+@@ -900,6 +904,61 @@ void Begin(const std::string& disc_id)
+ }
+ }  // namespace faststart
+ 
++// Where the pieces of the game's code start that earlier runs translated on
++// this device (their addresses, none of the code): translated again during the first screens,
++// a little each frame, so nothing waits for it later. The app comes with a list.
++namespace code_addresses
++{
++std::filesystem::path s_file;
++bool s_active = false;
++
++void Start(const std::filesystem::path& user_directory, const std::string& disc_id)
++{
++  s_file = user_directory / "CodeAddresses" / (disc_id + ".bin");
++  std::vector<JitTranslation::Piece> pieces;
++  // A last entry cut short (the app was killed) would shift those added after.
++  std::error_code ec;
++  if (const auto size = std::filesystem::file_size(s_file, ec); !ec && size % 8 != 0)
++    std::filesystem::resize_file(s_file, size - size % 8, ec);
++  if (std::ifstream in{s_file, std::ios::binary})
++  {
++    unsigned char b[8];
++    const auto word = [&b](int i) {
++      return b[i] | b[i + 1] << 8 | b[i + 2] << 16 | static_cast<u32>(b[i + 3]) << 24;
++    };
++    while (in.read(reinterpret_cast<char*>(b), sizeof(b)))
++      pieces.push_back({word(0), word(4)});
++  }
++  std::cout << "game code: translated on this device; " << pieces.size()
++            << " pieces known from before" << std::endl;
++  JitTranslation::Start(pieces);
++  s_active = true;
++}
++
++void Save()
++{
++  if (!s_active)
++    return;
++  const std::vector<JitTranslation::Piece> added = JitTranslation::TakeNew();
++  if (added.empty())
++    return;
++  std::error_code ec;
++  std::filesystem::create_directories(s_file.parent_path(), ec);
++  std::string bytes;
++  for (const JitTranslation::Piece& piece : added)
++    for (const u32 word : {piece.address, piece.gqrs})
++      for (int shift = 0; shift < 32; shift += 8)
++        bytes += static_cast<char>(word >> shift);
++  std::ofstream(s_file, std::ios::binary | std::ios::app).write(bytes.data(), bytes.size());
++}
++
++void Frame()
++{
++  if (s_active)
++    Core::System::GetInstance().GetJitInterface().TranslateAhead(std::chrono::microseconds(3000));
++}
++}  // namespace code_addresses
++
+ bool g_intro_skip = false;
+ std::atomic<bool> g_widescreen = false;
+ bool g_leaderboard = false;
+@@ -916,6 +975,7 @@ void FrameHook(const Core::CPUThreadGuard& guard)
+     widescreen::Frame(guard);
+   gecko::Frame(guard);
+   runtime::auto_resolution::Frame();
++  code_addresses::Frame();
+   if (g_leaderboard)
+     runtime::leaderboard::Frame(guard);
+ #ifdef __ANDROID__
+@@ -1577,7 +1637,15 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   }
+   impl->platform->SetTitle(impl->title);
+ 
+-  Config::SetBase(Config::MAIN_CPU_CORE, SelectCPUCore());
++  const bool has_module = impl->config.module.kind != ModuleSource::Kind::None;
++  Config::SetBase(Config::MAIN_CPU_CORE, SelectCPUCore(has_module));
++  if (!has_module)
++    code_addresses::Start(impl->config.user_directory, impl->metadata.disc_id);
++  else
++    JitTranslation::Stop();
++  // The JIT puts the hooks into the blocks that start with a hooked function,
++  // or where one returns to: no calls followed into the middle of a block.
++  Config::SetBase(Config::MAIN_JIT_FOLLOW_BRANCH, has_module || impl->mods->Empty());
+   if (!impl->config.graphics.backend.empty())
+     Config::SetBase(Config::MAIN_GFX_BACKEND, impl->config.graphics.backend);
+   else if (impl->config.headless)
+@@ -1711,6 +1779,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   if (!impl->mods->Empty()) {
+     recomp_source.host_call = &ModManager::HostCall;
+     recomp_source.host_call_contains = &ModManager::HostCallContains;
++    recomp_source.host_call_replaces = &ModManager::HostCallReplaces;
+     recomp_source.host_call_range_contains =
+         &ModManager::HostCallRangeContains;
+     recomp_source.host_call_user = impl->mods.get();
+@@ -1929,7 +1998,8 @@ RuntimeRunResult Runtime::Run() {
+ #else
+   PatchEngine::SetFrameHook(
+       g_menu || g_intro_skip || s_starting || g_widescreen || g_leaderboard ||
+-              m_impl->config.graphics.auto_resolution || !gecko::g_codes.empty()
++              m_impl->config.graphics.auto_resolution || code_addresses::s_active ||
++              !gecko::g_codes.empty()
+           ? FrameHook
+                                                                               : nullptr);
+ #endif
+@@ -2059,7 +2129,7 @@ RuntimeRunResult Runtime::Run() {
+         if (!stats_module_path.empty() && stats_library.Open(stats_module_path.c_str()))
+           native_stats = reinterpret_cast<NativeStatsFn>(
+               stats_library.GetSymbolAddress("gx_native_stats"));
+-        if (native_stats == nullptr)
++        if (native_stats == nullptr && !stats_module_path.empty())
+           std::cout << "natives: this game module has no counters" << std::endl;
+       }
+       if (native_stats != nullptr) {
+@@ -2082,6 +2152,19 @@ RuntimeRunResult Runtime::Run() {
+                                    d[7], d[8], d[9])
+                     << std::endl;
+       }
++      // The game's code, translated while it runs (no module).
++      auto& translated = JitTranslation::g_stats;
++      if (const u64 blocks = translated.blocks.exchange(0)) {
++        const u64 clears = translated.clears.exchange(0);
++        std::cout << fmt::format("game code: {} pieces translated in the last 10 s ({} before they "
++                                 "were needed), {:.1f} ms, at most {:.1f} ms in one frame{}",
++                                 blocks, translated.ahead.exchange(0),
++                                 translated.total_ns.exchange(0) / 1e6,
++                                 translated.worst_frame_ns.exchange(0) / 1e6,
++                                 clears ? "; started over, out of room" : "")
++                  << std::endl;
++      }
++      code_addresses::Save();
+       // Disc reads: the host time they took and how long the game waited for
+       // them (a slow drive, network share or antivirus shows up here).
+       const DVD::ReadStats disc = DVD::TakeReadStats();
+diff --git a/src/runtime/lockstep.cpp b/src/runtime/lockstep.cpp
+index 6d868ed..b4314c7 100644
+--- a/src/runtime/lockstep.cpp
++++ b/src/runtime/lockstep.cpp
+@@ -202,6 +202,11 @@ constexpr u32 kNunchukCur = 120, kNunchukPrev = 170, kNunchukSize = 50;
+ moderngekko::lockstep::Bridge g_bridge;
+ bool g_have_reads = false;
+ moderngekko::lockstep::PortRead g_reads[kPorts];  // this frame's, every port
++// Every port's object from its mode on, as the reads so far leave it. The
++// game's own update fills the local player's and clears the others', so what
++// it leaves (last frame's buttons too) differs from PC to PC.
++constexpr u32 kKept = 8;
++u8 g_kept[kPorts][kObjectSize - kKept];
+ std::function<void()> g_frame_work;
+ 
+ // WPADProbe as the game's own does it, for this PC's controller.
+@@ -314,6 +319,7 @@ void NetUpdate(u32 objects) {
+ 
+   // Every port's object as the game's update would leave it with that read:
+   // the last one kept as the previous.
++  static_assert(kNunchukPrev + kNunchukSize <= kObjectSize);
+   for (int port = 0; port < kPorts; ++port) {
+     const u32 at = objects + static_cast<u32>(port) * kObjectSize;
+     u8 *object = Pointer(at, kObjectSize);
+@@ -324,21 +330,24 @@ void NetUpdate(u32 objects) {
+     MaskHome(read);
+     if (port >= g_bridge.players || read.probe == -1 || read.probe < -2) {
+       WriteU32(at + 4, 0);
+-      WriteU32(at + 8, 0);
+-      std::memset(object + 12, 0, kObjectSize - 12);
++      std::memset(g_kept[port], 0, sizeof(g_kept[port]));
+       read = PortRead{};
+       read.probe = -1;
+     } else if (read.probe == 0) {
+       // (The word at +4 is the game's own, never a peer's.)
+-      WriteU32(at + 8, read.mode);
+-      if (read.mode == 2) {
+-        std::memcpy(object + kClassicPrev, object + kClassicCur, kClassicSize);
+-        std::memcpy(object + kClassicCur, read.status, kClassicSize);
+-      } else if (read.mode == 1) {
+-        std::memcpy(object + kNunchukPrev, object + kNunchukCur, kNunchukSize);
+-        std::memcpy(object + kNunchukCur, read.status, kNunchukSize);
+-      }
++      u8 *kept = g_kept[port];
++      kept[0] = kept[1] = kept[2] = 0;
++      kept[3] = static_cast<u8>(read.mode);
++      const auto shift = [&](u32 current, u32 previous, u32 size) {
++        std::memcpy(kept + previous - kKept, kept + current - kKept, size);
++        std::memcpy(kept + current - kKept, read.status, size);
++      };
++      if (read.mode == 2)
++        shift(kClassicCur, kClassicPrev, kClassicSize);
++      else if (read.mode == 1)
++        shift(kNunchukCur, kNunchukPrev, kNunchukSize);
+     }
++    std::memcpy(object + kKept, g_kept[port], sizeof(g_kept[port]));
+     g_reads[port] = read;
+   }
+   g_have_reads = true;
+@@ -411,6 +420,7 @@ namespace moderngekko::lockstep {
+ void SetBridge(Bridge bridge) {
+   runtime::lockstep::g_net = bridge.players > 0 && static_cast<bool>(bridge.exchange);
+   runtime::lockstep::g_have_reads = false;
++  std::memset(runtime::lockstep::g_kept, 0, sizeof(runtime::lockstep::g_kept));
+   runtime::lockstep::g_press_a = false;
+   runtime::lockstep::g_bridge = std::move(bridge);
+ }
+diff --git a/src/runtime/mod_loader.cpp b/src/runtime/mod_loader.cpp
+index 4b2345f..0a802b1 100644
+--- a/src/runtime/mod_loader.cpp
++++ b/src/runtime/mod_loader.cpp
+@@ -675,6 +675,11 @@ bool ModManager::HostCallContains(std::uint32_t address, void *user_data) {
+          static_cast<ModManager *>(user_data)->HandlesAddress(address);
+ }
+ 
++bool ModManager::HostCallReplaces(std::uint32_t address, void *user_data) {
++  return user_data &&
++         static_cast<ModManager *>(user_data)->m_impl->patches.contains(address);
++}
++
+ bool ModManager::HostCallRangeContains(std::uint32_t start, std::uint32_t end,
+                                        void *user_data) {
+   return user_data &&
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index d02a3c6..2dd2d65 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -987,6 +987,11 @@ int RunMain(int argc, char **argv) {
+                      "and may run slower\n";
+     }
+   }
++#ifdef __ANDROID__
++  // The app without the game's code in it.
++  if (module_path.empty())
++    config.allow_interpreter = true;
++#endif
+   if (!module_path.empty())
+     config.module =
+         moderngekko::ModuleSource::DynamicPath(std::move(module_path));
+diff --git a/tools/netplay_compatibility.cpp b/tools/netplay_compatibility.cpp
+index 9171edb..832045f 100644
+--- a/tools/netplay_compatibility.cpp
++++ b/tools/netplay_compatibility.cpp
+@@ -33,15 +33,6 @@ void HashU64(Common::SHA1::Context &context, std::uint64_t value) {
+   context.Update(bytes);
+ }
+ 
+-void HashRanges(Common::SHA1::Context &context, const ModernGekkoRange *ranges,
+-                std::uint32_t count) {
+-  HashU32(context, count);
+-  for (std::uint32_t i = 0; i < count; ++i) {
+-    HashU32(context, ranges[i].start);
+-    HashU32(context, ranges[i].end);
+-  }
+-}
+-
+ void HashString(Common::SHA1::Context &context, const std::string &value) {
+   HashU64(context, value.size());
+   context.Update(
+@@ -92,40 +83,6 @@ std::string HacksFingerprint(const RuntimeConfig &config) {
+   return text;
+ }
+ 
+-std::string DescriptorFingerprint(const ModernGekkoModuleDesc &descriptor) {
+-  auto context = Common::SHA1::CreateContext();
+-  HashU32(*context, descriptor.abi_version);
+-  HashU32(*context, descriptor.cpu_abi_version);
+-  HashU32(*context, descriptor.cpu_state_size);
+-  context->Update(std::span(reinterpret_cast<const u8 *>(descriptor.game_id),
+-                            sizeof(descriptor.game_id)));
+-  HashU32(*context, descriptor.entry_point);
+-  HashU32(*context, descriptor.on_state_loaded ? 1 : 0);
+-  HashRanges(*context, descriptor.code_ranges, descriptor.num_code_ranges);
+-  HashRanges(*context, descriptor.smc_ranges, descriptor.num_smc_ranges);
+-  HashRanges(*context, descriptor.chunk_ranges, descriptor.num_chunk_ranges);
+-  for (std::uint32_t i = 0; i < descriptor.num_chunk_ranges; ++i)
+-    HashU64(*context, descriptor.chunk_hashes[i]);
+-  HashU32(*context, descriptor.num_rel_modules);
+-  for (std::uint32_t i = 0; i < descriptor.num_rel_modules; ++i) {
+-    const ModernGekkoRelModule &module = descriptor.rel_modules[i];
+-    HashU32(*context, module.module_id);
+-    HashU32(*context, module.version);
+-    HashU32(*context, module.section_count);
+-    HashU32(*context, module.section_info_offset);
+-    HashU32(*context, module.file_size);
+-    HashU32(*context, module.num_sections);
+-    for (std::uint32_t j = 0; j < module.num_sections; ++j) {
+-      const ModernGekkoRelSection &section = module.sections[j];
+-      HashU32(*context, section.module_id);
+-      HashU32(*context, section.section_index);
+-      HashU32(*context, section.linked_start);
+-      HashU32(*context, section.size);
+-    }
+-  }
+-  return Common::SHA1::DigestToString(context->Finish());
+-}
+-
+ #if defined(_WIN32)
+ std::vector<std::unique_ptr<ModuleLibrary>> &PinnedModuleLibraries() {
+   static auto *libraries = new std::vector<std::unique_ptr<ModuleLibrary>>();
+@@ -136,7 +93,9 @@ std::vector<std::unique_ptr<ModuleLibrary>> &PinnedModuleLibraries() {
+ 
+ std::string CompatibilityFingerprint(const RuntimeConfig &config,
+                                      const GameMetadata &game) {
+-  std::string module = "interpreter";
++  // The same game (its code's hash is below), whether translated ahead (a
++  // module) or on the device while it runs: the two stay in step (PLAN.md).
++  std::string module = "game code";
+   if (config.module.kind != ModuleSource::Kind::None) {
+     const ModernGekkoModuleRequirements requirements = {
+         MODERNGEKKO_CPU_ABI_VERSION,
+@@ -149,7 +108,6 @@ std::string CompatibilityFingerprint(const RuntimeConfig &config,
+       loaded = library->Attach(config.module.descriptor, requirements);
+     }
+     if (loaded.status == ModuleLoadStatus::Ok) {
+-      module = DescriptorFingerprint(*library->GetDescriptor());
+ #if defined(_WIN32)
+       if (config.module.kind == ModuleSource::Kind::DynamicPath)
+         PinnedModuleLibraries().push_back(std::move(library));
+@@ -158,7 +116,7 @@ std::string CompatibilityFingerprint(const RuntimeConfig &config,
+       module = "rejected";
+     }
+   }
+-  return "moderngekko-netplay-9|" + Common::GetScmRevGitStr() + "|" +
++  return "moderngekko-netplay-10|" + Common::GetScmRevGitStr() + "|" +
+          game.disc_id + "|" + game.dol_sha256 + "|" + game.rel_sha256 + "|" +
+          game.assets_sha256 + "|" +
+          std::to_string(MODERNGEKKO_MODULE_ABI_VERSION) + "|" +

@@ -984,3 +984,38 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   libbz2.so.1.0), libbluetooth goes along in lib/, and package.py stops at any
   library that isn't on every desktop. Checked in clean Fedora 42, Debian 13 and Arch
   containers.
+
+## The app without the game's code (2026-12-27)
+
+No module: Dolphin's JIT (JitArm64 on phones, Jit64 on x86) translates the game's
+code on the device as it is first run. `--allow-interpreter` tries it on the
+desktop; Android does it by itself when the app has no module.
+
+- **Speed**, game thread per frame on x86, Null graphics: 2.5-3.6 ms against 5.6-8.6
+  for the module, the same scenes. Not measured on ARM.
+- **Hooks** (netplay, 3D): the JIT's blocks call them directly (dolphin
+  JitTranslation), so they cost no more than without. Following the module's way
+  (unlinked blocks) was four times slower.
+- **Stalls**: `config/CodeAddresses/RGLE7D.bin` has where 13,698 pieces begin (address,
+  and a hash of the quantization registers for the 5% made for their values; no
+  code). FrameHook translates them for up to 3 ms a frame from the start. A cold
+  start and a game, no list: 2,957 pieces when needed after the first 10 s, at most
+  15.8 ms in one frame. With it: 251, at most 3.3 ms.
+- **The black screen at the start**: 6 of 82 starts without a module hung, none of 81 with
+  one. The game parks the graphics chip at a breakpoint between frames and waits
+  for tokens that go up by exactly one a refresh. The "breakpoint reached" flag
+  is the GPU thread's and stayed on after the CPU had set the next one, so the
+  handler could run twice for one; a frame went early, two tokens came in one
+  refresh, and both game threads slept for good. CommandProcessor now takes the flag
+  only while the read pointer is at the current breakpoint. 244 starts since,
+  none hung. The race was there with a module too, only never seen.
+- **Hooks ran twice with a module**: the core's loop and the module's own dispatcher both
+  called each. Netplay exchanged 120 times a second, not the 60 its input delay is
+  worked out for. Once called once, two players differed at the first check: the
+  game's own update leaves last frame's buttons differently for the local player
+  and the others, which the second exchange had covered up. lockstep keeps every
+  port's state itself now.
+- **In step**: recorded games replayed without a module gave the same random numbers
+  throughout (94 of 94 samples), and two players stay in step with a module on
+  one side, or on neither. So the match number (netplay-10) no longer asks for the
+  same module. JitArm64 against x86 hasn't been compared.

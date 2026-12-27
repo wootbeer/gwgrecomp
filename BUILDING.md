@@ -568,6 +568,9 @@ game. The disc's files are never packed, but the game's program code is in
 there in translated form, as in other recompilations' releases. A Linux
 package needs at least the glibc of the system that built it.
 
+The Android app has a build with nothing of the game in it, which translates the
+code on the device: see [android/README.md](android/README.md).
+
 `VERSION` names the release; the launcher's update check expects the GitHub
 release's tag to be `v<VERSION>`.
 

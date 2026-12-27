@@ -15,6 +15,8 @@ import android.view.View;
 import android.view.ViewGroup;
 
 import java.io.File;
+import java.util.List;
+import java.util.ArrayList;
 
 import org.libsdl.app.SDLActivity;
 
@@ -161,15 +163,22 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         // Restarted from the in-game menu: straight to the game.
         boolean play = getIntent() != null
                 && getIntent().getBooleanExtra(RelaunchActivity.EXTRA_PLAY, false);
-        String[] arguments = {
+        List<String> arguments = new ArrayList<>(List.of(
             "--sys-dir", new File(files, "Sys").getPath(),
             "--game", new File(files, "game/RGLE7D").getPath(),
-            "--module", new File(libs, "libgRGLE7D_recomp.so").getPath(),
             "--user-dir", new File(files, "user").getPath(),
-            "--fullscreen",
-            "--launcher",
-        };
-        return play ? java.util.Arrays.copyOf(arguments, arguments.length - 1) : arguments;
+            "--fullscreen"));
+        // Only a build of one's own has the game's code in it (android/README.md). Without,
+        // it is translated on the device while the game runs.
+        File module = new File(libs, "libgRGLE7D_recomp.so");
+        if (module.isFile()) {
+            arguments.add("--module");
+            arguments.add(module.getPath());
+        }
+        if (!play) {
+            arguments.add("--launcher");
+        }
+        return arguments.toArray(new String[0]);
     }
 
     @Override

@@ -6,14 +6,18 @@ plugins {
     id("com.android.application")
 }
 
-// The game's code is recompiled on the desktop from the player's own disc (BUILDING.md): this
-// build compiles the desktop checkout's modules/RGLE7D/<hash>/dolrecomp-output/generated. The
-// checkout is gwg.desktopDir in android/local.properties, or -Pgwg.desktopDir=... (README.md).
+// By itself the app has nothing of the game in it: the game's code is translated on the device,
+// from the player's disc. That is the build for others.
+//
+// With gwg.desktopDir (a desktop checkout, in android/local.properties or -Pgwg.desktopDir=...)
+// the game's code, recompiled there from your own disc (BUILDING.md), is compiled into the app:
+// modules/RGLE7D/<hash>/dolrecomp-output/generated. That build is for yourself. -PwithoutGame
+// makes the other one there too.
 val localProperties = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.exists()) file.inputStream().use { load(it) }
 }
-val desktopDir: String? =
+val desktopDir: String? = if (hasProperty("withoutGame")) null else
     (findProperty("gwg.desktopDir") as String?) ?: localProperties.getProperty("gwg.desktopDir")
 
 // The newest recompile there (make recompile keeps one folder per main.dol and recompiler).
@@ -70,10 +74,12 @@ android {
                 if (generatedDir != null) {
                     arguments += "-DGWG_GENERATED_DIR=${generatedDir.absolutePath.replace('\\', '/')}"
                 }
-                // libmain.so (the runner, Dolphin's core, SDL) and the game's module.
+                // libmain.so (the runner, Dolphin's core, SDL) and, in a build of one's own, the
+                // game's module.
                 // The hooks: libadrenotools loads them from the app's native libraries to
                 // open a custom GPU driver (Advanced > GPU driver), as Dolphin's app does.
-                targets += listOf("moderngekko-run", "gRGLE7D_recomp")
+                targets += "moderngekko-run"
+                if (generatedDir != null) targets += "gRGLE7D_recomp"
                 if (gwgAbi == "arm64-v8a") {
                     targets += listOf(
                         "hook_impl", "main_hook", "file_redirect_hook", "gsl_alloc_hook",
@@ -142,15 +148,11 @@ android {
 // Without the generated code the configure would fail deep in CMake; say so plainly instead.
 tasks.matching { it.name.startsWith("configureCMake") }.configureEach {
     doFirst {
-        if (desktopDir == null) {
-            throw GradleException(
-                "Set gwg.desktopDir in android/local.properties to your desktop checkout, " +
-                "e.g. gwg.desktopDir=C:/dev/gwgrecomp. See android/README.md.")
-        }
-        if (generatedDir == null) {
+        if (desktopDir != null && generatedDir == null) {
             throw GradleException(
                 "No recompiled game in $desktopDir/modules/RGLE7D: run make recompile " +
-                "(or tools\\build-windows.ps1 recompile) there first. See BUILDING.md.")
+                "(or tools\\build-windows.ps1 recompile) there first (BUILDING.md), or build " +
+                "the app without the game's code: -PwithoutGame.")
         }
     }
 }
@@ -199,12 +201,15 @@ val collectAssets = tasks.register<CollectAssets>("collectAssets") {
     outputDir.set(layout.buildDirectory.dir("generated/gwgassets"))
 }
 
-// The APK carries code compiled from the player's disc, but none of the disc's files. Fails the
-// build if a file in it is named like a disc image or one of the game's files, or starts like a
+// The APK has none of the disc's files, and the game's code only in a build of one's own (named
+// "-own-game"). Fails the build if a file in it is named like a disc image or one of the game's files, or starts like a
 // Wii disc image.
 abstract class CheckApkHasNoGameFiles : DefaultTask() {
     @get:InputFiles
     abstract val apkDir: DirectoryProperty
+
+    @get:Input
+    abstract val withGame: Property<Boolean>
 
     @TaskAction
     fun check() {
@@ -217,7 +222,8 @@ abstract class CheckApkHasNoGameFiles : DefaultTask() {
                 for (entry in zip.entries()) {
                     if (entry.isDirectory) continue
                     val name = entry.name.lowercase()
-                    val named = extensions.any { name.endsWith(it) } || name.contains("/rgle7d/")
+                    val code = name.contains("rgle7d_recomp") && !withGame.get()
+                    val named = extensions.any { name.endsWith(it) } || name.contains("/rgle7d/") || code
                     // A Wii disc has its magic word 0x5D1C9EA3 at 0x18.
                     val header = ByteArray(0x1C)
                     val read = zip.getInputStream(entry).use { it.readNBytes(header, 0, header.size) }
@@ -242,11 +248,13 @@ androidComponents {
         val name = variant.name.replaceFirstChar { it.uppercase() }
         val check = tasks.register<CheckApkHasNoGameFiles>("check${name}ApkHasNoGameFiles") {
             apkDir.set(variant.artifacts.get(SingleArtifact.APK))
+            withGame.set(generatedDir != null)
         }
         tasks.matching { it.name == "assemble$name" }.configureEach { dependsOn(check) }
 
         variant.outputs.forEach { output ->
-            val suffix = if (variant.buildType == "release") "" else "-${variant.buildType}"
+            val suffix = (if (generatedDir != null) "-own-game" else "") +
+                (if (variant.buildType == "release") "" else "-${variant.buildType}")
             val impl = output as? com.android.build.api.variant.impl.VariantOutputImpl
             impl?.outputFileName?.set(output.versionName.map { "GWGRecomp-v$it-android$suffix.apk" })
         }
