@@ -269,3 +269,17 @@ x86_64 build in the Android 13 emulator:
   image's search for its next part is skipped for it.
 - log.txt and the crash reports were empty on Android: both have the game's output now, and arm64
   crashes their callers.
+
+## Coming back from another app, or a file picker (2026-12-27, Retroid Pocket 6)
+
+"Add a driver..." ended in a black screen, before any driver was loaded. Android takes the window
+away as soon as another app is in front, a file picker too. SDL tells only event watches about it,
+never the event queue, so the launcher's and the lobby's code for it had never run; SDL's own Vulkan
+renderer then rebuilt itself and crashed. Now (ModernGekko `tools/menu_renderer.hpp`) the renderer
+goes in an event watch and is made again afterwards, and both screens draw with OpenGL ES, which has
+nothing to do with the game's Vulkan or a driver the player added. Tried in the emulator: the old app
+crashes the first time, the new one came back each time, added a picked song and started the game.
+
+- After a crash the app stayed open, black: ART kept the signal. The system ends it now.
+- Left: in the background SDL waits, and the netplay lobby with it. Leaving the app to send a join
+  code to a friend works only as long as the others' patience does.

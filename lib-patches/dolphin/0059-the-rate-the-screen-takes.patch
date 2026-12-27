@@ -1,0 +1,173 @@
+diff --git a/Externals/SDL/CMakeLists.txt b/Externals/SDL/CMakeLists.txt
+index 56c44a4..41da466 100644
+--- a/Externals/SDL/CMakeLists.txt
++++ b/Externals/SDL/CMakeLists.txt
+@@ -33,7 +33,12 @@ if(MODERNGEKKO_ENABLE_IMGUI_LAUNCHER)
+   set(SDL_X11_XSYNC OFF CACHE BOOL "" FORCE)
+   set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)
+   set(SDL_OPENGL OFF)
+-  set(SDL_OPENGLES OFF)
++  if(ANDROID)
++    # The launcher draws with it: SDL's Vulkan renderer doesn't get over a lost window.
++    set(SDL_OPENGLES ON)
++  else()
++    set(SDL_OPENGLES OFF)
++  endif()
+   set(SDL_VULKAN ON)
+   set(SDL_RENDER_VULKAN ON)
+ else()
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index 89bffea..d0848a9 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -51,6 +51,8 @@ constexpr float kUnmatched = 20.0f;
+ constexpr float kColorWeight = 0.15f;
+ 
+ std::atomic<double> s_rate{0};
++std::atomic<double> s_screen_rate{0};
++std::atomic<double> s_takes{0};
+ std::atomic<u64> s_shown{0};
+ std::atomic<double> s_shown_rate{0};
+ 
+@@ -174,6 +176,14 @@ int s_hold_for = 600;
+ bool s_tried = false;
+ int s_steady = 0;  // fields without trouble
+ 
++// More than the screen takes, whatever it says of itself (Measure).
++s64 s_measured_ns = 0;
++u64 s_measured_shown = 0, s_measured_refused = 0;
++double s_measured_rate = 0, s_measured_got = 0;
++int s_refusing = 0;       // measures in a row
++int s_takes_left = 0;     // measures until all are tried again
++int s_takes_for = 30;
++
+ s64 Now()
+ {
+   return std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now().time_since_epoch())
+@@ -900,9 +910,14 @@ std::shared_ptr<TCacheEntry> DrawAgain()
+   return std::move(s_drawn);
+ }
+ 
+-double WantedRate()
++// Without what the screen turned out to take.
++double AskedRate()
+ {
+-  const double rate = s_rate.load(std::memory_order_relaxed);
++  double rate = s_rate.load(std::memory_order_relaxed);
++  // (Windows calls 143.9 a second 143.)
++  if (const double screen = s_screen_rate.load(std::memory_order_relaxed);
++      screen > 0 && rate > screen + 1.5)
++    rate = screen;
+   // (Not while the game runs as fast as it can: its start.)
+   return rate > kGameRate * 1.02 && !HalfFrameRate::g_wanted && !FrameGeneration::Wanted() &&
+                  !Core::GetIsThrottlerTempDisabled() &&
+@@ -911,6 +926,67 @@ double WantedRate()
+              0;
+ }
+ 
++double WantedRate()
++{
++  const double rate = AskedRate();
++  const double takes = s_takes.load(std::memory_order_relaxed);
++  if (takes == 0 || rate <= takes)
++    return rate;
++  return takes > kGameRate * 1.02 ? takes : 0;
++}
++
++// A screen can take fewer pictures than it says (another screen, a variable rate, a limit in the
++// driver's settings). Each that finds no room is left out, and which ones is chance: uneven. So
++// they are drawn at the rate it does take, and now and then all of them are tried again.
++void Measure(s64 now_ns)
++{
++  const double rate = AskedRate();
++  if (rate != s_measured_rate)
++  {
++    s_measured_rate = rate;
++    s_takes = 0;
++    s_refusing = 0;
++    s_takes_for = 30;
++    s_measured_ns = 0;
++  }
++  const u64 shown = s_shown.load(std::memory_order_relaxed);
++  const u64 refused = s_refused.load(std::memory_order_relaxed);
++  const s64 passed = now_ns - s_measured_ns;
++  if (rate != 0 && s_measured_ns != 0 && passed < 2'000'000'000)
++    return;
++  const double got = (shown - std::exchange(s_measured_shown, shown)) * 1e9 / passed;
++  const double left = (refused - std::exchange(s_measured_refused, refused)) * 1e9 / passed;
++  const bool first = std::exchange(s_measured_ns, now_ns) == 0;
++  // (Much longer than that: it was paused.)
++  if (rate == 0 || first || passed > 2'500'000'000)
++    return;
++  if (s_takes != 0)
++  {
++    if (--s_takes_left <= 0)
++    {
++      s_takes = 0;
++      s_refusing = 1;  // the same again shows at once
++      s_takes_for = std::min(s_takes_for * 2, 900);
++    }
++    return;
++  }
++  // At half the rate, or slow, or with others missing as well, the numbers say nothing of the
++  // screen; and neither do two that differ.
++  const double before = std::exchange(s_measured_got, got);
++  if (s_divide > 1 || s_slow_seconds > 0 || left < rate * 0.05 ||
++      std::abs(got + left - rate) > rate * 0.03)
++  {
++    s_refusing = 0;
++    return;
++  }
++  if (++s_refusing < 2 || std::abs(got - before) > rate * 0.02)
++    return;
++  // A whole number for each of the game's frames, if it is about that: the evenest.
++  const double each = std::round(got / kGameRate) * kGameRate;
++  s_takes = std::abs(got - each) < each * 0.05 ? each : got * 0.99;
++  s_takes_left = s_takes_for;
++}
++
+ void DrawPictures(const std::shared_ptr<TCacheEntry>& entry)
+ {
+   const double rate = WantedRate();
+@@ -1040,6 +1116,16 @@ void SetRate(double rate)
+   s_rate.store(rate, std::memory_order_relaxed);
+ }
+ 
++void SetScreenRate(double rate)
++{
++  s_screen_rate.store(rate, std::memory_order_relaxed);
++}
++
++double ScreenTakes()
++{
++  return s_takes.load(std::memory_order_relaxed);
++}
++
+ double Rate()
+ {
+   return s_rate.load(std::memory_order_relaxed);
+@@ -1176,7 +1262,8 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+ {
+   ++s_fields;
+   *nothing_now = false;
+-  const double rate_now = WantedRate();
++  Measure(now_ns);
++  const double rate_now = AskedRate();
+   if (rate_now != 0)
+     Pace(now_ns, rate_now);
+ #ifndef ANDROID
+diff --git a/Source/Core/VideoCommon/SmoothMotion.h b/Source/Core/VideoCommon/SmoothMotion.h
+index e05feb8..852e650 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.h
++++ b/Source/Core/VideoCommon/SmoothMotion.h
+@@ -32,6 +32,10 @@ double Rate();
+ u64 PicturesShown();
+ // In the last half second.
+ double PicturesPerSecond();
++// The rate of the screen the window is on now (0: not known): no more than that is drawn.
++void SetScreenRate(double rate);
++// Fewer than were asked for, because the screen kept refusing pictures (0: not so).
++double ScreenTakes();
+ // Left out in all, because the screen or the graphics chip had no room for them in time.
+ u64 PicturesLeftOut();
+ // Of those, the ones that were tried and the screen had no room for (the others came too late).

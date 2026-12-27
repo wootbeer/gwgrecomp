@@ -1016,6 +1016,14 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   not proven: that is just enough, and any that stays longer costs another its
   turn. dolphin/0058 asks for one more above 60, and the log now says how many of
   those left out the screen refused (the others came too late).
+- The next log: still 123 a second, and the screen had refused every one of those
+  left out, with 4 in its queue as well. So it takes about 120, whatever it says:
+  the rate was that of the fastest screen connected, not the window's, and a
+  variable rate or a limit in the driver's settings would do the same.
+  dolphin/0059 and ModernGekko/0091: on Windows the window's own screen counts
+  (and is in the log), and a screen that keeps refusing pictures gets as many as
+  it takes, evenly (exactly two a frame at about 120), all being tried again
+  after a minute, then less and less often.
 - Left: the grid's physics (0x80056A00) and the particles (0x8005C200), about 40%
   of the game's thread in the busiest seconds.
 

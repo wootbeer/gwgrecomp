@@ -1,0 +1,438 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 92125ce..5a57f54 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -2093,6 +2093,27 @@ RuntimeRunResult Runtime::Run() {
+                                                  : "single core")
+                   << std::endl;
+       }
++#ifdef _WIN32
++      // The window can be on another screen than the fastest one, and be moved.
++      if (s_platform) {
++        const WindowSystemInfo window = s_platform->GetWindowSystemInfo();
++        MONITORINFOEXW monitor{};
++        monitor.cbSize = sizeof(monitor);
++        DEVMODEW mode{};
++        mode.dmSize = sizeof(mode);
++        static DWORD screen_said = 0;
++        if (window.render_window &&
++            GetMonitorInfoW(MonitorFromWindow(static_cast<HWND>(window.render_window),
++                                              MONITOR_DEFAULTTONEAREST),
++                            &monitor) &&
++            EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode)) {
++          const DWORD hz = mode.dmDisplayFrequency > 1 ? mode.dmDisplayFrequency : 0;
++          SmoothMotion::SetScreenRate(hz);
++          if (std::exchange(screen_said, hz) != hz && hz != 0)
++            std::cout << fmt::format("screen: the window is on one set to {} Hz", hz) << std::endl;
++        }
++      }
++#endif
+       const auto &perf = system.GetPerfMetrics();
+       const double speed = perf.GetSpeed() * 100.0;
+       sum += speed;
+@@ -2167,6 +2188,11 @@ RuntimeRunResult Runtime::Run() {
+                                          "for)",
+                                          total[4] - before[4], total[5] - before[5]) :
+                              std::string())
++                  << (SmoothMotion::ScreenTakes() > 0 ?
++                          fmt::format("; the screen takes no more than {:.0f} a second, so that "
++                                      "many are drawn",
++                                      SmoothMotion::ScreenTakes()) :
++                          std::string())
+                   << std::endl;
+         before = total;
+       }
+diff --git a/tools/crash_report.cpp b/tools/crash_report.cpp
+index 6c8415f..12ead97 100644
+--- a/tools/crash_report.cpp
++++ b/tools/crash_report.cpp
+@@ -31,6 +31,7 @@
+ #include <fcntl.h>
+ #include <pthread.h>
+ #include <sys/stat.h>
++#include <sys/syscall.h>
+ #include <sys/uio.h>
+ #include <ucontext.h>
+ #include <unistd.h>
+@@ -755,8 +756,21 @@ void SignalHandler(int sig, siginfo_t* info, void* uctx_void)
+   const bool access = sig == SIGSEGV || sig == SIGBUS;
+   Fault fault{what, (uint32_t)sig, "", pc, access, access ? (uintptr_t)info->si_addr : 0, false};
+   WriteReports(fault);
++#if defined(__ANDROID__)
++  // Android's own signal() goes through ART, which kept the app there, black, after the crash.
++  // The system itself ends it (and notes the crash for the next shared log).
++  const unsigned long to_default[8] = {};
++  syscall(__NR_rt_sigaction, sig, to_default, nullptr, 8);
++  sigset_t only;
++  sigemptyset(&only);
++  sigaddset(&only, sig);
++  syscall(__NR_rt_sigprocmask, SIG_UNBLOCK, &only, nullptr, 8);
++  syscall(__NR_tgkill, getpid(), gettid(), sig);
++  _exit(128 + sig);
++#else
+   signal(sig, SIG_DFL);
+   raise(sig);
++#endif
+ }
+ 
+ void ReportWithoutException(const char* what, uint32_t code, const char* detail)
+diff --git a/tools/launcher_android.cpp b/tools/launcher_android.cpp
+index f372886..fad9cbc 100644
+--- a/tools/launcher_android.cpp
++++ b/tools/launcher_android.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "frontend_config.hpp"
+ #include "launcher_savestates.hpp"
++#include "menu_renderer.hpp"
+ #include "settings_ui.hpp"
+ 
+ #include "Common/FileUtil.h"
+@@ -9,7 +10,6 @@
+ #include <SDL3/SDL.h>
+ #include <imgui.h>
+ #include <imgui_impl_sdl3.h>
+-#include <imgui_impl_sdlrenderer3.h>
+ 
+ #include <fstream>
+ 
+@@ -29,33 +29,6 @@ std::string GameId(const fs::path &game_root) {
+     return {};
+   return std::string(id, sizeof(id));
+ }
+-
+-// SDL's renderer draws to the window's surface, which Android takes away
+-// while the app is in the background: the renderer is made again on return.
+-struct Renderer {
+-  SDL_Window *window = nullptr;
+-  SDL_Renderer *renderer = nullptr;
+-
+-  bool Open() {
+-    renderer = SDL_CreateRenderer(window, "vulkan");
+-    if (!renderer)
+-      renderer = SDL_CreateRenderer(window, nullptr);
+-    if (!renderer) {
+-      SDL_Log("launcher: SDL_CreateRenderer failed: %s", SDL_GetError());
+-      return false;
+-    }
+-    SDL_SetRenderVSync(renderer, 1);
+-    ImGui_ImplSDLRenderer3_Init(renderer);
+-    return true;
+-  }
+-  void Close() {
+-    if (!renderer)
+-      return;
+-    ImGui_ImplSDLRenderer3_Shutdown();
+-    SDL_DestroyRenderer(renderer);
+-    renderer = nullptr;
+-  }
+-};
+ } // namespace
+ 
+ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_directory,
+@@ -77,16 +50,17 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+     config.dolphin_scale = 2;
+   }
+ 
+-  Renderer renderer;
+-  renderer.window = SDL_CreateWindow(MODERNGEKKO_DEFAULT_WINDOW_TITLE, 0, 0,
+-                                     SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+-  if (!renderer.window) {
++  MenuRenderer renderer;
++  SDL_Window *const window =
++      SDL_CreateWindow(MODERNGEKKO_DEFAULT_WINDOW_TITLE, 0, 0,
++                       SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
++  if (!window) {
+     SDL_Log("launcher: SDL_CreateWindow failed: %s", SDL_GetError());
+     return std::vector<std::string>{};
+   }
+   // ImGui works in the window's units; the display's scale is in pixels.
+-  const float density = SDL_GetWindowPixelDensity(renderer.window);
+-  float display_scale = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(renderer.window));
++  const float density = SDL_GetWindowPixelDensity(window);
++  float display_scale = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(window));
+   if (display_scale <= 0)
+     display_scale = 1;
+   if (density > 0)
+@@ -99,11 +73,11 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+   io.IniFilename = nullptr;
+   // Dolphin's on-screen display font, from the Sys folder (--sys-dir).
+   ui::ApplyStyle(display_scale, fs::path(File::GetSysDirectory()) / "Resources" / "OSD_Font.ttf");
+-  ImGui_ImplSDL3_InitForSDLRenderer(renderer.window, nullptr);
+-  if (!renderer.Open()) {
++  ImGui_ImplSDL3_InitForSDLRenderer(window, nullptr);
++  if (!renderer.Open(window)) {
+     ImGui_ImplSDL3_Shutdown();
+     ImGui::DestroyContext();
+-    SDL_DestroyWindow(renderer.window);
++    SDL_DestroyWindow(window);
+     return std::vector<std::string>{};
+   }
+ 
+@@ -115,30 +89,20 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+   ui::SettingsState settings;
+   enum class Result { None, Play, Quit } result = Result::None;
+   ui::NetplayAction netplay = ui::NetplayAction::None;
+-  bool background = false;
+ 
+   while (result == Result::None) {
+     SDL_Event event;
+-    while (background ? SDL_WaitEvent(&event) : SDL_PollEvent(&event)) {
++    while (SDL_PollEvent(&event)) {
+       if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_TERMINATING) {
+         result = Result::Quit;
+         break;
+       }
+-      if (event.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+-        background = true;
+-        renderer.Close();
+-        continue;
+-      }
+-      if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+-        background = false;
+-        if (!renderer.Open())
+-          result = Result::Quit;
+-        break;
+-      }
+-      if (!background)
+-        ImGui_ImplSDL3_ProcessEvent(&event);
++      ImGui_ImplSDL3_ProcessEvent(&event);
+     }
+-    if (result != Result::None || background || !renderer.renderer)
++    // (Back from another app, or from a file picker: the renderer is made again.)
++    if (result == Result::None && !renderer.Ready())
++      result = Result::Quit;
++    if (result != Result::None)
+       continue;
+ 
+     ImGui_ImplSDLRenderer3_NewFrame();
+@@ -215,18 +179,13 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+     ImGui::End();
+ 
+     ImGui::Render();
+-    SDL_SetRenderScale(renderer.renderer, io.DisplayFramebufferScale.x,
+-                       io.DisplayFramebufferScale.y);
+-    SDL_SetRenderDrawColor(renderer.renderer, 18, 20, 28, 255);
+-    SDL_RenderClear(renderer.renderer);
+-    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer.renderer);
+-    SDL_RenderPresent(renderer.renderer);
++    renderer.Present();
+   }
+ 
+   renderer.Close();
+   ImGui_ImplSDL3_Shutdown();
+   ImGui::DestroyContext();
+-  SDL_DestroyWindow(renderer.window);
++  SDL_DestroyWindow(window);
+   // The game makes its own window; Back goes back to the activity there.
+   SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "0");
+   if (result != Result::Play)
+diff --git a/tools/menu_renderer.hpp b/tools/menu_renderer.hpp
+new file mode 100644
+index 0000000..5078041
+--- /dev/null
++++ b/tools/menu_renderer.hpp
+@@ -0,0 +1,90 @@
++#pragma once
++
++// SDL's renderer under ImGui, for the screens before the game (Android's
++// launcher and the netplay lobby).
++
++#include <SDL3/SDL.h>
++#include <imgui.h>
++#include <imgui_impl_sdlrenderer3.h>
++
++namespace moderngekko::frontend {
++
++// Android takes the window away while the app is in the background (a file
++// picker is enough). SDL tells only event watches of that, never the queue, and
++// waits inside its event loop until the app is back. Its Vulkan renderer then
++// rebuilds itself, which crashed: on the window that was gone, or by leaving
++// ImGui's textures without their insides. So the renderer goes at once, in the
++// watch, and Ready makes it again when the events come back.
++class MenuRenderer {
++public:
++  MenuRenderer() = default;
++  MenuRenderer(const MenuRenderer &) = delete;
++  MenuRenderer &operator=(const MenuRenderer &) = delete;
++  ~MenuRenderer() { Close(); }
++
++  bool Open(SDL_Window *window) {
++    Close();
++    m_window = window;
++#ifdef __ANDROID__
++    // The way every phone's driver is used to; nothing of the game's own
++    // graphics or of a GPU driver the player added is involved.
++    m_renderer = SDL_CreateRenderer(window, "opengles2");
++    SDL_AddEventWatch(Watch, this);
++#endif
++    if (!m_renderer)
++      m_renderer = SDL_CreateRenderer(window, "vulkan");
++    if (!m_renderer)
++      m_renderer = SDL_CreateRenderer(window, nullptr);
++    if (!m_renderer) {
++      SDL_Log("menu: SDL_CreateRenderer failed: %s", SDL_GetError());
++      return false;
++    }
++    SDL_SetRenderVSync(m_renderer, 1);
++    ImGui_ImplSDLRenderer3_Init(m_renderer);
++    return true;
++  }
++
++  void Close() {
++#ifdef __ANDROID__
++    SDL_RemoveEventWatch(Watch, this);
++#endif
++    Drop();
++  }
++
++  // Before a frame, after the events. False: there is nothing to draw on.
++  bool Ready() { return m_renderer || (m_window && Open(m_window)); }
++
++  // After ImGui::Render(). The window can have gone since the frame began.
++  void Present() {
++    if (!m_renderer)
++      return;
++    const ImGuiIO &io = ImGui::GetIO();
++    SDL_SetRenderScale(m_renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
++    SDL_SetRenderDrawColor(m_renderer, 18, 20, 28, 255);
++    SDL_RenderClear(m_renderer);
++    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), m_renderer);
++    SDL_RenderPresent(m_renderer);
++  }
++
++private:
++  void Drop() {
++    if (!m_renderer)
++      return;
++    ImGui_ImplSDLRenderer3_Shutdown();
++    SDL_DestroyRenderer(m_renderer);
++    m_renderer = nullptr;
++  }
++
++#ifdef __ANDROID__
++  static bool SDLCALL Watch(void *self, SDL_Event *event) {
++    if (event->type == SDL_EVENT_DID_ENTER_BACKGROUND)
++      static_cast<MenuRenderer *>(self)->Drop();
++    return true;
++  }
++#endif
++
++  SDL_Window *m_window = nullptr;
++  SDL_Renderer *m_renderer = nullptr;
++};
++
++} // namespace moderngekko::frontend
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index 10303b7..7b577e0 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -18,9 +18,9 @@
+ 
+ #include <SDL3/SDL.h>
+ #include <imgui.h>
++#include "menu_renderer.hpp"
+ #include "settings_ui.hpp"
+ #include <imgui_impl_sdl3.h>
+-#include <imgui_impl_sdlrenderer3.h>
+ 
+ #include <algorithm>
+ #include <array>
+@@ -128,7 +128,7 @@ public:
+     ui::ApplyStyle(m_scale, fs::path(File::GetSysDirectory()) / "Resources" / "OSD_Font.ttf");
+     ImGui_ImplSDL3_InitForSDLRenderer(m_window, nullptr);
+     m_open = true;
+-    return OpenRenderer();
++    return m_renderer.Open(m_window);
+   }
+ 
+   float Scale() const { return m_scale; }
+@@ -138,7 +138,7 @@ public:
+   void Close() {
+     if (!m_open)
+       return;
+-    CloseRenderer();
++    m_renderer.Close();
+     ImGui_ImplSDL3_Shutdown();
+     ImGui::DestroyContext();
+     SDL_DestroyWindow(m_window);
+@@ -152,32 +152,22 @@ public:
+     m_open = false;
+   }
+ 
+-  // One frame's events; false when the window closed. *draw is false while
+-  // the app is in the background (Android): no surface to draw on, so the
+-  // lobby goes on without a picture.
++  // One frame's events; false when the window closed. *draw is false when
++  // there is nothing to draw on. (In the background Android's SDL waits in
++  // here, and the lobby with it.)
+   bool Frame(bool *draw) {
+     SDL_Event event;
+     const auto handle = [&](const SDL_Event &e) {
+       if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_TERMINATING ||
+           e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+         return false;
+-      if (e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+-        m_background = true;
+-        CloseRenderer();
+-      } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+-        m_background = false;
+-        if (!OpenRenderer())
+-          return false;
+-      }
+       ImGui_ImplSDL3_ProcessEvent(&e);
+       return true;
+     };
+-    if (m_background && SDL_WaitEventTimeout(&event, 100) && !handle(event))
+-      return false;
+     while (SDL_PollEvent(&event))
+       if (!handle(event))
+         return false;
+-    *draw = !m_background && m_renderer;
++    *draw = m_renderer.Ready();
+     if (!*draw)
+       return true;
+     ImGui_ImplSDLRenderer3_NewFrame();
+@@ -188,40 +178,14 @@ public:
+ 
+   void Present() {
+     ImGui::Render();
+-    const ImGuiIO &io = ImGui::GetIO();
+-    SDL_SetRenderScale(m_renderer, io.DisplayFramebufferScale.x,
+-                       io.DisplayFramebufferScale.y);
+-    SDL_SetRenderDrawColor(m_renderer, 18, 20, 28, 255);
+-    SDL_RenderClear(m_renderer);
+-    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), m_renderer);
+-    SDL_RenderPresent(m_renderer);
++    m_renderer.Present();
+   }
+ 
+ private:
+-  bool OpenRenderer() {
+-    m_renderer = SDL_CreateRenderer(m_window, "vulkan");
+-    if (!m_renderer)
+-      m_renderer = SDL_CreateRenderer(m_window, nullptr);
+-    if (!m_renderer)
+-      return false;
+-    SDL_SetRenderVSync(m_renderer, 1);
+-    ImGui_ImplSDLRenderer3_Init(m_renderer);
+-    return true;
+-  }
+-
+-  void CloseRenderer() {
+-    if (!m_renderer)
+-      return;
+-    ImGui_ImplSDLRenderer3_Shutdown();
+-    SDL_DestroyRenderer(m_renderer);
+-    m_renderer = nullptr;
+-  }
+-
+   SDL_Window *m_window = nullptr;
+-  SDL_Renderer *m_renderer = nullptr;
++  frontend::MenuRenderer m_renderer;
+   float m_scale = 1;
+   bool m_open = false;
+-  bool m_background = false;
+ };
+ 
+ 
