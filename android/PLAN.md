@@ -306,5 +306,14 @@ crashes the first time, the new one came back each time, added a picked song and
   Now that picture is tried again or left out (dolphin/0062), and so is the game's own when none
   are drawn in between; after 50 ms with nothing new it does wait. On the PC with 80 ms put in for
   every 30th picture: slowest second 67% before, 73% after, and the first 10 s 73% and 91%.
-  Not yet seen on the device. The log says how long the longest took.
+  The log says how long the longest took.
 - The game's start asked the screen for 60 and then 120: it asks for 120 at once now.
+- On the device that helped (slowest second 87%, was 75%) but frames of 50 to 113 ms were left. The
+  same places without MSAA: a steady 120, nothing over 22 ms after the first 2 s, no sound missing.
+  So with 2x MSAA at 3x the graphics chip can't draw Drone Select 120 times a second, and it drew
+  them all the same: 300 of them in 10 s only to be left out, each putting it further behind. The
+  rate was only halved when the game itself ran at under 95%. Now (dolphin/0063) a frame gets no
+  pictures in between when the game had to wait for the chip, or one came too late because the one
+  before was still being handed over; and with 10 such frames in a second it is 60 for a while.
+  The log says when. On the PC, with a present too slow for 120: 53 left out in the first 10 s, not
+  799, and 60 on the screen, not 22. Not yet seen on the device.

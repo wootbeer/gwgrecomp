@@ -1,0 +1,118 @@
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index f7b514a..6f501df 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -10,6 +10,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <condition_variable>
++#include <cstdio>
+ #include <cstring>
+ #include <deque>
+ #include <mutex>
+@@ -159,6 +160,7 @@ struct Due
+   bool ours;  // or the game's own
+   s64 due_ns;
+   bool refused = false;  // the screen had no room for it yet
++  bool handing = false;  // or hadn't even been given the one before
+ };
+ std::deque<Due> s_waiting;
+ int s_polls = 0;
+@@ -176,6 +178,9 @@ int s_hold = 0;
+ int s_hold_for = 600;
+ bool s_tried = false;
+ int s_steady = 0;  // fields without trouble
++u64 s_chip_waited_ns = 0;  // GPUWait's, at the last frame
++bool s_too_late = false;   // since then a picture was left out with the one before not yet handed over
++int s_skipped = 0;         // frames without pictures in between, in this window
+ 
+ // More than the screen takes, whatever it says of itself (Measure).
+ s64 s_measured_ns = 0;
+@@ -1005,6 +1010,19 @@ void DrawPictures(const std::shared_ptr<TCacheEntry>& entry)
+   if (per_frame <= 1.0)
+     return;
+   const double step = 1.0 / per_frame;
++  // The game had to wait for the graphics chip to finish earlier pictures, or a picture came too
++  // late because the one before was still being handed over (which takes until it is drawn, on
++  // Android): the chip is behind. More now would hold the game up, only to be left out.
++  const u64 waited = GPUWait::g_drawing_ns.load(std::memory_order_relaxed) +
++                     GPUWait::g_screen_ns.load(std::memory_order_relaxed);
++  const bool too_late = std::exchange(s_too_late, false);
++  if (waited - std::exchange(s_chip_waited_ns, waited) > 1'000'000 || too_late)
++  {
++    ++s_skipped;
++    s_left_out.fetch_add(static_cast<u64>(std::ceil(per_frame)) - 1, std::memory_order_relaxed);
++    s_phase = 0;
++    return;
++  }
+   if (per_frame != s_phase_rate || s_phase <= 0 || s_phase > step + 1e-6)
+   {
+     s_phase = step;
+@@ -1073,26 +1091,39 @@ void Pace(s64 now_ns, double rate)
+   if (now_ns - std::exchange(s_last_field_ns, now_ns) > 250'000'000)
+     s_window_fields = 0;
+   if (s_window_fields == 0)
++  {
+     s_window_ns = now_ns;
++    s_skipped = 0;
++  }
+   bool slow = false;
++  bool behind = false;  // the graphics chip, for a good part of the second
+   if (s_window_fields++ == kFields)
+   {
+     slow = static_cast<double>(now_ns - s_window_ns) > kFields * kField * 1.05;
+     s_slow_seconds = slow ? s_slow_seconds + 1 : 0;
+     s_window_fields = 1;
+     s_window_ns = now_ns;
++    behind = std::exchange(s_skipped, 0) >= kFields / 6;
+   }
+-  if (slow && s_slow_seconds >= 3)
++  if ((slow && s_slow_seconds >= 3) || behind)
+   {
+     s_slow_seconds = 0;
+     s_steady = 0;
+     // (No further than the game's own pictures alone.)
+-    if (rate / s_divide > kGameRate * 1.02)
++    const bool fewer = rate / s_divide > kGameRate * 1.02;
++    if (fewer)
+       s_divide *= 2;
+     // More were tried and it was too much again: longer until the next try.
+     if (std::exchange(s_tried, false))
+       s_hold_for = std::min(s_hold_for * 2, 7200);
+     s_hold = s_hold_for;
++    if (fewer)
++    {
++      std::printf("pictures in between: too much for %s, %.0f a second for %.0f s\n",
++                  behind ? "the graphics chip" : "this device",
++                  std::max(rate / s_divide, kGameRate), s_hold / kGameRate);
++      std::fflush(stdout);
++    }
+   }
+   else if (s_divide > 1)
+   {
+@@ -1316,6 +1347,7 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+     {
+       s_left_out.fetch_add(1, std::memory_order_relaxed);
+       s_refused.fetch_add(waiting.refused, std::memory_order_relaxed);
++      s_too_late |= waiting.handing;
+       if (waiting.ours)
+         Recycle(std::move(waiting.entry));
+     }
+@@ -1362,6 +1394,7 @@ void Poll(bool now)
+   while (s_waiting.size() > 1 && s_waiting[1].due_ns <= soon)
+   {
+     s_refused.fetch_add(s_waiting.front().refused, std::memory_order_relaxed);
++    s_too_late |= s_waiting.front().handing;
+     if (s_waiting.front().ours)
+       Recycle(std::move(s_waiting.front().entry));
+     s_waiting.pop_front();
+@@ -1381,7 +1414,8 @@ void Poll(bool now)
+ #else
+     constexpr s64 kRefused = 1'000'000;
+ #endif
+-    s_try_again_ns = now_ns + (std::exchange(GPUWait::g_still_handing, false) ? 500'000 : kRefused);
++    due.handing = std::exchange(GPUWait::g_still_handing, false);
++    s_try_again_ns = now_ns + (due.handing ? 500'000 : kRefused);
+     due.refused = true;
+     s_waiting.push_front(std::move(due));
+     s_alarm.Set(s_try_again_ns);
