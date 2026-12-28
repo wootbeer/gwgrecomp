@@ -1,0 +1,49 @@
+diff --git a/tools/launcher_android.cpp b/tools/launcher_android.cpp
+index fad9cbc..68eef70 100644
+--- a/tools/launcher_android.cpp
++++ b/tools/launcher_android.cpp
+@@ -74,6 +74,9 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+   // Dolphin's on-screen display font, from the Sys folder (--sys-dir).
+   ui::ApplyStyle(display_scale, fs::path(File::GetSysDirectory()) / "Resources" / "OSD_Font.ttf");
+   ImGui_ImplSDL3_InitForSDLRenderer(window, nullptr);
++  // All of them: on a phone the first "gamepad" is often a fingerprint reader or
++  // the volume keys, and on a PC any player's may be used.
++  ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
+   if (!renderer.Open(window)) {
+     ImGui_ImplSDL3_Shutdown();
+     ImGui::DestroyContext();
+@@ -166,6 +169,7 @@ std::optional<std::vector<std::string>> RunAndroidLauncher(const fs::path &user_
+       ImGui::BeginDisabled(game_id.empty());
+       if (ui::PrimaryButton("Play", 240 * scale, 56 * scale))
+         result = Result::Play;
++      ImGui::SetItemDefaultFocus();
+       ImGui::EndDisabled();
+       ImGui::SameLine();
+       if (ImGui::Button("Quit", ImVec2(120 * scale, 56 * scale)))
+diff --git a/tools/moderngekko_launcher.cpp b/tools/moderngekko_launcher.cpp
+index 1fc90d8..ed73393 100644
+--- a/tools/moderngekko_launcher.cpp
++++ b/tools/moderngekko_launcher.cpp
+@@ -601,6 +601,9 @@ int main(int argc, char** argv)
+   moderngekko::frontend::ui::ApplyStyle(
+       display_scale, release_directory / "Sys" / "Resources" / "OSD_Font.ttf");
+   ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
++  // All of them: on a phone the first "gamepad" is often a fingerprint reader or
++  // the volume keys, and on a PC any player's may be used.
++  ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
+   ImGui_ImplSDLRenderer3_Init(renderer);
+ 
+   std::vector<fs::path> images = FindDiscImages(release_directory);
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index 7b577e0..b072dd5 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -127,6 +127,8 @@ public:
+     // The launcher's look (settings_ui.cpp), on every platform.
+     ui::ApplyStyle(m_scale, fs::path(File::GetSysDirectory()) / "Resources" / "OSD_Font.ttf");
+     ImGui_ImplSDL3_InitForSDLRenderer(m_window, nullptr);
++    // (All of them: see the launcher.)
++    ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
+     m_open = true;
+     return m_renderer.Open(m_window);
+   }

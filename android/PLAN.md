@@ -294,4 +294,9 @@ crashes the first time, the new one came back each time, added a picked song and
 - The added driver was found but not loaded: its hooks' folder was taken from the game module's
   path, and the app without the game's code has no module. It is libmain.so's folder now.
 - SDL_Log says nothing once the game runs (Dolphin's controller code takes SDL's log).
-- To be tried on the device: both. The emulator only shows that it draws and survives going away.
+- On the device: 100% speed and 120 with Turnip (Mesa 26) and with the phone's own driver, no frame
+  over 27 ms in play. For the first minute only 110: the screen was judged while it still changed
+  from 60 to 120. It isn't in the first 10 s now.
+- The gamepad did nothing in the launcher: ImGui listens to the first one only, and on a phone
+  anything with arrow keys counts as one (keys, a fingerprint reader). All of them now, in the PC's
+  launcher and the netplay lobby too. Tried in the emulator with a made-up pad: arrows, A, B.

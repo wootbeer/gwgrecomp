@@ -1,0 +1,30 @@
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index aa6a473..1c4e49d 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -178,6 +178,7 @@ int s_steady = 0;  // fields without trouble
+ 
+ // More than the screen takes, whatever it says of itself (Measure).
+ s64 s_measured_ns = 0;
++s64 s_settled_ns = 0;   // no judging of the screen before this
+ u64 s_measured_shown = 0, s_measured_refused = 0;
+ double s_measured_rate = 0, s_measured_got = 0;
+ int s_refusing = 0;       // measures in a row
+@@ -948,6 +949,7 @@ void Measure(s64 now_ns)
+     s_refusing = 0;
+     s_takes_for = 30;
+     s_measured_ns = 0;
++    s_settled_ns = now_ns + 10'000'000'000;
+   }
+   const u64 shown = s_shown.load(std::memory_order_relaxed);
+   const u64 refused = s_refused.load(std::memory_order_relaxed);
+@@ -958,7 +960,8 @@ void Measure(s64 now_ns)
+   const double left = (refused - std::exchange(s_measured_refused, refused)) * 1e9 / passed;
+   const bool first = std::exchange(s_measured_ns, now_ns) == 0;
+   // (Much longer than that: it was paused.)
+-  if (rate == 0 || first || passed > 2'500'000'000)
++  // (Nor in the first seconds: a phone's screen is still on its way from 60 to 120.)
++  if (rate == 0 || first || passed > 2'500'000'000 || now_ns < s_settled_ns)
+     return;
+   if (s_takes != 0)
+   {
