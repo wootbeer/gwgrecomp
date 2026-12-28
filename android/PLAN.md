@@ -283,3 +283,15 @@ crashes the first time, the new one came back each time, added a picked song and
 - After a crash the app stayed open, black: ART kept the signal. The system ends it now.
 - Left: in the background SDL waits, and the netplay lobby with it. Leaving the app to send a join
   code to a friend works only as long as the others' patience does.
+
+## 120 pictures a second, and a driver of one's own (2026-12-28, Retroid Pocket 6)
+
+- At 120 the game ran at 97 to 99% all the time, with 8 to 16 frames of 50 to 100 ms every 10 s, on
+  a chip that was 70% idle: the video thread waited for the screen 58% of the time, and with many
+  particles the rate fell back to 60. The PC's way (dolphin/0057: never wait, a picture without
+  room is left out) was off here, for fear of drivers that can't answer at once. Android's own
+  libvulkan does it, since Android 11, the oldest this runs on: it is on now.
+- The added driver was found but not loaded: its hooks' folder was taken from the game module's
+  path, and the app without the game's code has no module. It is libmain.so's folder now.
+- SDL_Log says nothing once the game runs (Dolphin's controller code takes SDL's log).
+- To be tried on the device: both. The emulator only shows that it draws and survives going away.

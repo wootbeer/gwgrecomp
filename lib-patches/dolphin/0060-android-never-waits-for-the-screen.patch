@@ -1,0 +1,42 @@
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 74cfd9b..1cba937 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -255,9 +255,7 @@ void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
+ bool Presenter::PresentPicture(const RcTcacheEntry& picture)
+ {
+   RcTcacheEntry frame = std::exchange(m_xfb_entry, picture);
+-#ifndef ANDROID  // (Not every phone's driver can answer at once.)
+-  GPUWait::g_dont_wait = true;
+-#endif
++  GPUWait::g_dont_wait = true;  // (Android can answer at once since 11, the oldest it runs on.)
+   GPUWait::g_no_room = false;
+   Present();
+   GPUWait::g_dont_wait = false;
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index d0848a9..aa6a473 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -1266,9 +1266,7 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+   const double rate_now = AskedRate();
+   if (rate_now != 0)
+     Pace(now_ns, rate_now);
+-#ifndef ANDROID
+   GPUWait::g_own_pace = rate_now != 0;
+-#endif
+   const auto found = std::ranges::find_if(
+       s_ready, [&entry](const Ready& ready) { return ready.frame == entry; });
+   if (found == s_ready.end())
+@@ -1365,7 +1363,12 @@ void Poll(bool now)
+   {
+     // The screen still has earlier ones to show, or the graphics chip to draw. Waiting here would
+     // hold up the game's next frame: it is tried again until the next one is due.
++    // (Android writes a line in the system's log for each no.)
++#ifdef ANDROID
++    s_try_again_ns = now_ns + 2'000'000;
++#else
+     s_try_again_ns = now_ns + 1'000'000;
++#endif
+     due.refused = true;
+     s_waiting.push_front(std::move(due));
+     s_alarm.Set(s_try_again_ns);

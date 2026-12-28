@@ -1024,6 +1024,8 @@ More than 60 fps, the menu's box, faster starts (2026-12-25, ModernGekko/0075, d
   (and is in the log), and a screen that keeps refusing pictures gets as many as
   it takes, evenly (exactly two a frame at about 120), all being tried again
   after a minute, then less and less often.
+- The next log: a steady 120, none left out, 100% speed. (A slow second reported at
+  the very end was the game's own shutdown, waiting; no report then any more.)
 - Left: the grid's physics (0x80056A00) and the particles (0x8005C200), about 40%
   of the game's thread in the busiest seconds.
 

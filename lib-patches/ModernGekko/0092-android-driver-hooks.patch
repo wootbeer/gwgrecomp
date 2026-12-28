@@ -1,0 +1,109 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 5a57f54..9caf568 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1849,6 +1849,7 @@ namespace {
+ std::mutex s_alert_mutex;
+ std::string s_first_alert;
+ std::atomic<bool> s_game_started{false};
++std::atomic<bool> s_closing{false};  // the player closed it, the game may still shut down
+ 
+ char s_graphics_description[512] = "";
+ 
+@@ -1922,6 +1923,7 @@ RuntimeRunResult Runtime::Run() {
+     g_menu = true;
+   }
+   s_game_started = false;
++  s_closing = false;
+   {
+     std::lock_guard lock(s_alert_mutex);
+     s_first_alert.clear();
+@@ -2120,6 +2122,9 @@ RuntimeRunResult Runtime::Run() {
+       slowest = std::min(slowest, speed);
+       // After the boot, samples are taken all the time (a few seconds kept), so
+       // that the report covers the slow second itself, short ones included.
++      // (Not while the game shuts down: its wait for that looks like a slow game.)
++      if (s_closing.load())
++        continue;
+       if (++total_seconds > 20 && profiles < 8 && runtime::profiler::Available())
+         runtime::profiler::StartRolling();
+       if (total_seconds > 20 && speed < 90 && profiles < 8 && runtime::profiler::Available() &&
+@@ -2258,6 +2263,7 @@ RuntimeRunResult Runtime::Run() {
+   // Closing: silent at once while the game shuts down (the window hides too,
+   // on Windows), so quitting feels immediate.
+   PlatformInput::SetClosingHook(+[] {
++    s_closing = true;
+     runtime::profiler::StopRolling();
+ #if MODERNGEKKO_NATIVE_AUDIO
+     native_audio::SetVolumes(0, 0, 0);
+diff --git a/src/runtime/platform_android.cpp b/src/runtime/platform_android.cpp
+index 076add2..0285844 100644
+--- a/src/runtime/platform_android.cpp
++++ b/src/runtime/platform_android.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
+ #include <thread>
+ 
+ namespace {
+@@ -119,8 +120,9 @@ private:
+     const int result = ANativeWindow_setFrameRate(
+         static_cast<ANativeWindow *>(surface), m_asked_rate,
+         ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+-    SDL_Log("surface frame rate %.0f Hz: %s", m_asked_rate,
+-            result == 0 ? "requested" : "not supported");
++    // (Not SDL_Log: Dolphin's controller code takes SDL's log over.)
++    std::fprintf(stderr, "surface frame rate %.0f Hz: %s\n", m_asked_rate,
++                 result == 0 ? "requested" : "not supported");
+   }
+ 
+   void *Surface() const {
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 2dd2d65..a9a280e 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -52,6 +52,7 @@
+ #include <SDL3/SDL_messagebox.h>
+ #include <SDL3/SDL_system.h>
+ #include <android/log.h>
++#include <dlfcn.h>
+ #include <jni.h>
+ #include <unistd.h>
+ #endif
+@@ -1003,10 +1004,16 @@ int RunMain(int argc, char **argv) {
+ 
+ #ifdef __ANDROID__
+   // A custom Vulkan driver (gpu_driver.hpp). libadrenotools' hooks are with
+-  // the app's other native libraries, where the game module is.
++  // the app's other native libraries, this one (libmain.so) among them.
+   if (!frontend_config.gpu_driver.empty()) {
+     namespace gpu = moderngekko::frontend::gpu_driver;
+     const std::string library = gpu::Library(config.user_directory, frontend_config.gpu_driver);
++    std::filesystem::path hooks;
++    static const char here = 0;
++    if (Dl_info info{}; dladdr(&here, &info) && info.dli_fname)
++      hooks = std::filesystem::path(info.dli_fname).parent_path();
++    if (std::error_code ec; !std::filesystem::exists(hooks / "libmain_hook.so", ec))
++      hooks.clear();
+     if (!gpu::Supported())
+       std::cerr << "gpu driver: " << frontend_config.gpu_driver
+                 << ": this GPU can't load custom drivers; the phone's own\n";
+@@ -1015,13 +1022,13 @@ int RunMain(int argc, char **argv) {
+                 << " is not installed; the phone's own\n";
+     else if (config.graphics.backend != "Vulkan")
+       std::cerr << "gpu driver: " << frontend_config.gpu_driver << " needs Vulkan\n";
+-    else if (config.module.path.empty())
+-      std::cerr << "gpu driver: no module path for the hooks; the phone's own\n";
++    else if (hooks.empty())
++      std::cerr << "gpu driver: no path for the hooks; the phone's own\n";
+     else {
+       auto &g = config.graphics;
+       g.gpu_driver_dir = gpu::Directory(config.user_directory) / frontend_config.gpu_driver;
+       g.gpu_driver_library = library;
+-      g.gpu_driver_hooks = config.module.path.parent_path();
++      g.gpu_driver_hooks = hooks;
+       g.gpu_driver_guard = gpu::GuardFile(config.user_directory);
+     }
+   }
