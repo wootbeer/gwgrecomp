@@ -316,4 +316,6 @@ crashes the first time, the new one came back each time, added a picked song and
   pictures in between when the game had to wait for the chip, or one came too late because the one
   before was still being handed over; and with 10 such frames in a second it is 60 for a while.
   The log says when. On the PC, with a present too slow for 120: 53 left out in the first 10 s, not
-  799, and 60 on the screen, not 22. Not yet seen on the device.
+  799, and 60 on the screen, not 22.
+- On the device, 2x MSAA at 3x, three minutes: 100% all the time, no sound missing, one frame over
+  50 ms (72, in the first 2 s). 60 three times, at the start and near the end, 120 in between.
