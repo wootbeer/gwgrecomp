@@ -1,0 +1,224 @@
+diff --git a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
+index 0dbbbea..797ca6d 100644
+--- a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
++++ b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
+@@ -256,6 +256,8 @@ bool CommandBufferManager::CreateSubmitThread()
+                         submit.present_image_index);
+     CmdBufferResources& resources = m_command_buffers[submit.command_buffer_index];
+     resources.waiting_for_submit.store(false, std::memory_order_release);
++    if (submit.present_swap_chain != VK_NULL_HANDLE)
++      m_presents_pending.fetch_sub(1, std::memory_order_release);
+   });
+ 
+   return true;
+@@ -266,6 +268,10 @@ void CommandBufferManager::WaitForWorkerThreadIdle()
+   if (!m_use_threaded_submission)
+     return;
+ 
++  // (A picture still being given to the screen: that is what is waited for.)
++  std::optional<GPUWait::Scope> screen_wait;
++  if (IsPresentPending())
++    screen_wait.emplace(GPUWait::g_screen_ns);
+   m_submit_thread.WaitForCompletion();
+ }
+ 
+@@ -386,6 +392,8 @@ void CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
+   {
+     resources.waiting_for_submit.store(true, std::memory_order_relaxed);
+     // Push to the pending submit queue.
++    if (present_swap_chain != VK_NULL_HANDLE)
++      m_presents_pending.fetch_add(1, std::memory_order_relaxed);
+     m_submit_thread.Push({present_swap_chain, present_image_index, m_current_cmd_buffer});
+   }
+   else
+@@ -507,7 +515,7 @@ void CommandBufferManager::SubmitCommandBuffer(u32 command_buffer_index,
+ 
+     {
+       // Some drivers wait for the picture to be finished here.
+-      const GPUWait::Scope present_wait(GPUWait::g_handing_ns);
++      const GPUWait::Scope present_wait(GPUWait::g_handing_ns, &GPUWait::g_longest_handing_ns);
+       m_last_present_result =
+           vkQueuePresentKHR(g_vulkan_context->GetPresentQueue(), &present_info);
+     }
+diff --git a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
+index 6a52d59..402a135 100644
+--- a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
++++ b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <functional>
+ #include <memory>
+ #include <vector>
+@@ -71,6 +72,8 @@ public:
+ 
+   // Ensure that the worker thread has submitted any previous command buffers and is idle.
+   void WaitForWorkerThreadIdle();
++  // The worker thread still has a picture to give to the screen: the swap chain is its own.
++  bool IsPresentPending() const { return m_presents_pending.load(std::memory_order_acquire) != 0; }
+ 
+   // Wait for a fence to be completed.
+   // Also invokes callbacks for completion.
+@@ -163,6 +166,7 @@ private:
+   Common::Flag m_last_present_failed;
+   VkResult m_last_present_result = VK_SUCCESS;
+   bool m_use_threaded_submission = false;
++  std::atomic<u32> m_presents_pending{0};
+   u32 m_descriptor_set_count = DESCRIPTOR_SETS_PER_POOL;
+ };
+ 
+diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+index 4c3e2a3..ab99d21 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+@@ -225,7 +225,18 @@ bool VKGfx::BindBackbuffer(const ClearColor& clear_color)
+ {
+   StateTracker::GetInstance()->EndRenderPass();
+ 
+-  g_command_buffer_mgr->WaitForWorkerThreadIdle();
++  // Android can take tens of milliseconds to accept a picture. The game mustn't wait for that
++  // either: this one is tried again, or left out.
++  if (!GPUWait::g_dont_wait)
++  {
++    g_command_buffer_mgr->WaitForWorkerThreadIdle();
++  }
++  else if (g_command_buffer_mgr->IsPresentPending())
++  {
++    GPUWait::g_still_handing = true;
++    GPUWait::g_no_room = true;
++    return false;
++  }
+ 
+   // Handle host window resizes.
+   CheckForSurfaceChange();
+diff --git a/Source/Core/VideoCommon/GPUWait.h b/Source/Core/VideoCommon/GPUWait.h
+index 7e9fb57..d1df71d 100644
+--- a/Source/Core/VideoCommon/GPUWait.h
++++ b/Source/Core/VideoCommon/GPUWait.h
+@@ -28,16 +28,22 @@ inline bool g_own_pace = false;
+ inline std::atomic<u64> g_drawing_ns{0};
+ inline std::atomic<u64> g_screen_ns{0};
+ inline std::atomic<u64> g_handing_ns{0};
++inline std::atomic<u64> g_longest_handing_ns{0};  // one time; the log starts it over
+ // The screen's queue, for the log: a VkPresentModeKHR and its number of pictures.
+ inline std::atomic<int> g_present_mode{-1};
+ inline std::atomic<int> g_screen_pictures{0};
+ 
+ inline bool g_no_room = false;
++// (As well: the screen hasn't been asked, the picture before is still being handed to it.)
++inline bool g_still_handing = false;
+ 
+ class Scope
+ {
+ public:
+-  explicit Scope(std::atomic<u64>& what) : m_start(std::chrono::steady_clock::now()), m_what(what) {}
++  explicit Scope(std::atomic<u64>& what, std::atomic<u64>* longest = nullptr)
++      : m_start(std::chrono::steady_clock::now()), m_what(what), m_longest(longest)
++  {
++  }
+   ~Scope()
+   {
+     const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+@@ -45,6 +51,8 @@ public:
+                        .count();
+     g_total_ns.fetch_add(ns, std::memory_order_relaxed);
+     m_what.fetch_add(ns, std::memory_order_relaxed);
++    if (m_longest && ns > m_longest->load(std::memory_order_relaxed))
++      m_longest->store(ns, std::memory_order_relaxed);
+   }
+   Scope(const Scope&) = delete;
+   Scope& operator=(const Scope&) = delete;
+@@ -52,5 +60,6 @@ public:
+ private:
+   std::chrono::steady_clock::time_point m_start;
+   std::atomic<u64>& m_what;
++  std::atomic<u64>* m_longest;
+ };
+ }  // namespace GPUWait
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 1cba937..d177169 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -252,10 +252,10 @@ void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
+   }
+ }
+ 
+-bool Presenter::PresentPicture(const RcTcacheEntry& picture)
++bool Presenter::PresentPicture(const RcTcacheEntry& picture, bool wait)
+ {
+   RcTcacheEntry frame = std::exchange(m_xfb_entry, picture);
+-  GPUWait::g_dont_wait = true;  // (Android can answer at once since 11, the oldest it runs on.)
++  GPUWait::g_dont_wait = !wait;  // (Android can answer at once since 11, the oldest it runs on.)
+   GPUWait::g_no_room = false;
+   Present();
+   GPUWait::g_dont_wait = false;
+diff --git a/Source/Core/VideoCommon/Present.h b/Source/Core/VideoCommon/Present.h
+index 7ce07ea..062dca1 100644
+--- a/Source/Core/VideoCommon/Present.h
++++ b/Source/Core/VideoCommon/Present.h
+@@ -44,7 +44,7 @@ public:
+   void Present(PresentInfo* present_info = nullptr);
+   // A picture in between the game's (SmoothMotion).
+   // One in between the game's. False: there is no room for it yet, and it wasn't shown.
+-  bool PresentPicture(const RcTcacheEntry& picture);
++  bool PresentPicture(const RcTcacheEntry& picture, bool wait = false);
+   void ClearLastXfbId() { m_last_xfb_id = std::numeric_limits<u64>::max(); }
+ 
+   bool Initialize();
+diff --git a/Source/Core/VideoCommon/SmoothMotion.cpp b/Source/Core/VideoCommon/SmoothMotion.cpp
+index 1c4e49d..f7b514a 100644
+--- a/Source/Core/VideoCommon/SmoothMotion.cpp
++++ b/Source/Core/VideoCommon/SmoothMotion.cpp
+@@ -162,6 +162,7 @@ struct Due
+ };
+ std::deque<Due> s_waiting;
+ int s_polls = 0;
++s64 s_last_shown_ns = 0;
+ double s_late_ns = 0;  // how late the game's frames usually come
+ s64 s_try_again_ns = 0;  // the one that is due had no room: not before this
+ std::atomic<u64> s_left_out = 0, s_refused = 0;
+@@ -1278,6 +1279,12 @@ std::shared_ptr<TCacheEntry> OnSwap(const std::shared_ptr<TCacheEntry>& entry, s
+       DropWaiting();
+     else if (!s_waiting.empty())
+       *nothing_now = true;  // the same picture again, but its own time is still to come
++    // No pictures to go with it (fewer drawn for a while): the game doesn't wait for this one either.
++    if (GPUWait::g_own_pace && !*nothing_now && entry)
++    {
++      s_waiting.push_back({entry, false, now_ns});
++      *nothing_now = true;
++    }
+     return nullptr;
+   }
+   Ready ready = std::move(*found);
+@@ -1362,22 +1369,26 @@ void Poll(bool now)
+   }
+   Due due = std::move(s_waiting.front());
+   s_waiting.pop_front();
+-  if (g_presenter && due.entry->texture && !g_presenter->PresentPicture(due.entry))
++  // (With nothing new on the screen for this long, moving at all comes first.)
++  const bool wait = now_ns - s_last_shown_ns > 50'000'000;
++  if (g_presenter && due.entry->texture && !g_presenter->PresentPicture(due.entry, wait))
+   {
+     // The screen still has earlier ones to show, or the graphics chip to draw. Waiting here would
+     // hold up the game's next frame: it is tried again until the next one is due.
+     // (Android writes a line in the system's log for each no.)
+ #ifdef ANDROID
+-    s_try_again_ns = now_ns + 2'000'000;
++    constexpr s64 kRefused = 2'000'000;
+ #else
+-    s_try_again_ns = now_ns + 1'000'000;
++    constexpr s64 kRefused = 1'000'000;
+ #endif
++    s_try_again_ns = now_ns + (std::exchange(GPUWait::g_still_handing, false) ? 500'000 : kRefused);
+     due.refused = true;
+     s_waiting.push_front(std::move(due));
+     s_alarm.Set(s_try_again_ns);
+     return;
+   }
+   s_try_again_ns = 0;
++  s_last_shown_ns = now_ns;
+   if (!s_waiting.empty())
+     s_alarm.Set(s_waiting.front().due_ns);
+   if (due.ours)

@@ -300,3 +300,11 @@ crashes the first time, the new one came back each time, added a picked song and
 - The gamepad did nothing in the launcher: ImGui listens to the first one only, and on a phone
   anything with arrow keys counts as one (keys, a fingerprint reader). All of them now, in the PC's
   launcher and the netplay lobby too. Tried in the emulator with a made-up pad: arrows, A, B.
+- At 3x with 2x MSAA the first 16 seconds dipped to 75% (Drone Select, most likely), with the rate
+  back at 60: Android took a finished picture only after a long wait, 42% of the time in all. That
+  wait is another thread's, but the next picture waited for that thread, and the game with it.
+  Now that picture is tried again or left out (dolphin/0062), and so is the game's own when none
+  are drawn in between; after 50 ms with nothing new it does wait. On the PC with 80 ms put in for
+  every 30th picture: slowest second 67% before, 73% after, and the first 10 s 73% and 91%.
+  Not yet seen on the device. The log says how long the longest took.
+- The game's start asked the screen for 60 and then 120: it asks for 120 at once now.

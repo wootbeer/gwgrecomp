@@ -1,0 +1,31 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index 9caf568..bf78bca 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1575,6 +1575,9 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   else if (impl->config.window_system != WindowSystem::X11) impl->platform =
+       Platform::CreateWaylandPlatform();
+ #endif
++  // (A phone's screen is asked for its rate there: the right one at once, not 60 first.)
++  if (!impl->config.graphics.half_frame_rate)
++    SmoothMotion::SetRate(impl->config.graphics.smooth_rate);
+   if (!impl->platform || !impl->platform->Init()) {
+     if (impl->ui_initialized)
+       UICommon::Shutdown();
+@@ -2179,7 +2182,7 @@ RuntimeRunResult Runtime::Run() {
+         std::cout << fmt::format(
+                          "graphics card: {} busy; waited {:.0f}% of the time for it to finish "
+                          "pictures, {:.0f}% for a free one from the screen ({}, {} in its queue), "
+-                         "{:.0f}% handing them over{}",
++                         "{:.0f}% handing them over (longest {:.0f} ms){}",
+                          total[0] == 0 ? std::string("not known how") :
+                                          fmt::format("{:.0f}%", percent(0)),
+                          percent(1), percent(2),
+@@ -2188,6 +2191,7 @@ RuntimeRunResult Runtime::Run() {
+                          mode == 2 ? "vsync" :
+                                      "vsync not known",
+                          GPUWait::g_screen_pictures.load(), percent(3),
++                         GPUWait::g_longest_handing_ns.exchange(0) / 1e6,
+                          SmoothMotion::Rate() > 0 ?
+                              fmt::format("; {} in-between pictures left out ({} the screen had no room "
+                                          "for)",
