@@ -1,0 +1,36 @@
+diff --git a/tests/translate_test.py b/tests/translate_test.py
+index da5c084..e138ba5 100644
+--- a/tests/translate_test.py
++++ b/tests/translate_test.py
+@@ -136,7 +136,7 @@ def main():
+         nonlocal number
+         number += 1
+         pending = automation / "pending"
+-        pending.write_text(text)
++        pending.write_bytes(text.encode("utf-8"))
+         pending.rename(automation / "commands" / f"{number:06}.txt")
+ 
+     def read(name):
+@@ -148,6 +148,12 @@ def main():
+             time.sleep(0.1)
+         return None
+ 
++    def booted():
++        try:
++            return "booted=1" in (automation / "status.txt").read_text(encoding="utf-8")
++        except OSError:  # not there yet, or being replaced
++            return False
++
+     with open(log, "wb") as out:
+         game = subprocess.Popen([str(runner), "--game", str(folder / "disc"), "--user-dir", str(folder / "user"),
+                                  "--headless", "--graphics", "Null", "--automation-dir", str(automation)],
+@@ -155,8 +161,7 @@ def main():
+     failed = []
+     try:
+         for _ in range(300):
+-            status = automation / "status.txt"
+-            if game.poll() is not None or status.is_file() and "booted=1" in status.read_text():
++            if game.poll() is not None or booted():
+                 break
+             time.sleep(0.1)
+         time.sleep(1)
