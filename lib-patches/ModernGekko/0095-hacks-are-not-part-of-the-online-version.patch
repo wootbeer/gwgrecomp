@@ -1,0 +1,432 @@
+diff --git a/src/runtime/game.cpp b/src/runtime/game.cpp
+index 2046b0c..dba5894 100644
+--- a/src/runtime/game.cpp
++++ b/src/runtime/game.cpp
+@@ -18,6 +18,15 @@ namespace
+ using detail::ReadBE32;
+ }  // namespace
+ 
++// What Windows and macOS leave in a folder someone has looked at: not the game's.
++static bool SystemsOwn(const std::filesystem::path& path)
++{
++  std::string name = path.filename().string();
++  std::ranges::transform(name, name.begin(), [](unsigned char c) { return std::tolower(c); });
++  return name == "thumbs.db" || name == "desktop.ini" || name == ".ds_store" ||
++         name.starts_with("._");
++}
++
+ std::optional<std::string> HashFileSha256(const std::filesystem::path& path)
+ {
+   auto bytes = ReadFileBytes(path);
+@@ -37,7 +46,7 @@ std::optional<std::string> HashDirectorySha256(const std::filesystem::path& root
+   const std::filesystem::recursive_directory_iterator end;
+   while (!ec && iterator != end)
+   {
+-    if (iterator->is_regular_file(ec) && !ec)
++    if (iterator->is_regular_file(ec) && !ec && !SystemsOwn(iterator->path()))
+       files.push_back(iterator->path());
+     iterator.increment(ec);
+   }
+@@ -81,7 +90,7 @@ std::string DirectoryStamp(const std::filesystem::path& root)
+   const std::filesystem::recursive_directory_iterator end;
+   while (!ec && iterator != end)
+   {
+-    if (iterator->is_regular_file(ec) && !ec)
++    if (iterator->is_regular_file(ec) && !ec && !SystemsOwn(iterator->path()))
+     {
+       const auto size = iterator->file_size(ec);
+       if (ec)
+diff --git a/tests/netplay_protocol_test.cpp b/tests/netplay_protocol_test.cpp
+index 1c3688f..e068410 100644
+--- a/tests/netplay_protocol_test.cpp
++++ b/tests/netplay_protocol_test.cpp
+@@ -162,12 +162,12 @@ int main() {
+   changed_config.module =
+       moderngekko::ModuleSource::AttachedDescriptor(&changed_descriptor);
+   const std::string first_fingerprint =
+-      moderngekko::frontend::CompatibilityFingerprint(first_config, metadata);
++      moderngekko::frontend::CheckCompatibility(first_config, metadata).Text();
+   if (first_fingerprint !=
+-      moderngekko::frontend::CompatibilityFingerprint(second_config, metadata))
++      moderngekko::frontend::CheckCompatibility(second_config, metadata).Text())
+     return 11;
+   if (first_fingerprint ==
+-      moderngekko::frontend::CompatibilityFingerprint(changed_config, metadata))
++      moderngekko::frontend::CheckCompatibility(changed_config, metadata).Text())
+     return 12;
+ 
+   const auto directory =
+@@ -181,10 +181,10 @@ int main() {
+   moderngekko::RuntimeConfig modded_config = first_config;
+   modded_config.mod_directories.push_back(mods_directory);
+   const std::string modded_fingerprint =
+-      moderngekko::frontend::CompatibilityFingerprint(modded_config, metadata);
++      moderngekko::frontend::CheckCompatibility(modded_config, metadata).Text();
+   if (modded_fingerprint == first_fingerprint ||
+       modded_fingerprint !=
+-          moderngekko::frontend::CompatibilityFingerprint(modded_config, metadata))
++          moderngekko::frontend::CheckCompatibility(modded_config, metadata).Text())
+     return 13;
+   UICommon::SetUserDirectory(directory.string());
+   UICommon::Init();
+diff --git a/tools/netplay/session.cpp b/tools/netplay/session.cpp
+index 2b964ca..1fa0c88 100644
+--- a/tools/netplay/session.cpp
++++ b/tools/netplay/session.cpp
+@@ -171,7 +171,8 @@ namespace {
+     bool alone = false;        // the joiner: the host is gone, so everyone is (playing on alone)
+     std::atomic<bool> holding_screen{ false }; // waiting for another player's input
+     uint32_t game_version = 0; // a hash of the version string
+-    std::string version_label;  // "0.1.7 (1a2b3c4)", told to a player on another one
++    std::string version_label;  // "0.1.7 (online-11)", told to a player on another one
++    mgnet::VersionParts version_parts;
+     std::string version_note;   // the host: someone on another version tried to join
+     bool reported_version = false;
+     int local = 0;
+@@ -520,18 +521,42 @@ namespace {
+         return label.empty() ? "an unknown version" : label;
+     }
+ 
++    // After it: what the version is made of. (A build before these has zeros there.)
++    constexpr size_t kPartsAt = kLabelAt + kLabelSize;
++    static_assert(kPartsAt + sizeof(mgnet::VersionParts) <= sizeof(Packet::reads));
++
+     void put_label(Packet& packet) {
+         char* to = reinterpret_cast<char*>(packet.reads) + kLabelAt;
+         std::memset(to, 0, kLabelSize);
+         std::memcpy(to, version_label.data(), std::min(version_label.size(), kLabelSize - 1));
++        std::memcpy(reinterpret_cast<char*>(packet.reads) + kPartsAt, &version_parts, sizeof(version_parts));
+     }
+ 
+     std::string label_in(const Packet& packet) {
+         return clean_label(reinterpret_cast<const char*>(packet.reads) + kLabelAt, kLabelSize);
+     }
+ 
++    // The program is the same, but not what it plays: that, for the player ("" if it isn't that).
++    std::string other_files_text(const Packet& packet, const std::string& who) {
++        mgnet::VersionParts theirs;
++        std::memcpy(&theirs, reinterpret_cast<const char*>(packet.reads) + kPartsAt, sizeof(theirs));
++        if (theirs.build == 0 || theirs.build != version_parts.build) {
++            return "";
++        }
++        if (theirs.game != version_parts.game) {
++            return who + " has the same version, but other game files: another disc, or files that were changed or added. "
++                "Import the original disc again on both.";
++        }
++        return theirs.mods != version_parts.mods ? who + " has the same version, but other mods. Everyone needs the same ones." : "";
++    }
++
+     // What a joiner is told when the host is on another version.
+     std::string version_clash_text(const std::string& host_label) {
++        if (host_label == version_label) {
++            // (The join code service knows no more than the name.)
++            return "The host has version " + host_label + " too, but another build of it, other game files or other mods. "
++                "Join by address to see which, or get the same download and import the same disc on both.";
++        }
+         return "The host has version " + host_label + "; you have " + version_label + ". Everyone needs the same one: "
+             "whoever has the older one can get the latest at github.com/wootbeer/gwgrecomp/releases.";
+     }
+@@ -1552,12 +1577,18 @@ namespace {
+                 }
+                 if (local == 0 && packet.type == Hello) {
+                     send_control(Welcome, &from, from_len, 0); // so the joiner knows (with this version's label)
+-                    version_note = "A player with version " + label_in(packet) + " tried to join; you have " + version_label +
+-                        ". Everyone needs the same version.";
++                    version_note = other_files_text(packet, "A player who tried to join");
++                    if (version_note.empty()) {
++                        version_note = "A player with version " + label_in(packet) + " tried to join; you have " + version_label +
++                            ". Everyone needs the same version.";
++                    }
+                 }
+                 else if (local != 0 && packet.type == Welcome && lobby == mgnet::Lobby::Waiting) {
+                     lobby = mgnet::Lobby::Failed;
+-                    lobby_error = version_clash_text(label_in(packet));
++                    lobby_error = other_files_text(packet, "The host");
++                    if (lobby_error.empty()) {
++                        lobby_error = version_clash_text(label_in(packet));
++                    }
+                 }
+                 continue;
+             }
+@@ -1714,14 +1745,18 @@ mgnet::Status mgnet::status() {
+     return published;
+ }
+ 
++void mgnet::set_version_parts(const VersionParts& parts) {
++    version_parts = parts;
++}
++
+ void mgnet::start(const char* version) {
+     for (const char* c = version; *c != '\0'; c++) {
+         game_version = (game_version ^ (uint8_t)*c) * 16777619u;
+     }
+-    // "0.1.7 1a2b3c4d5e6f" -> "0.1.7 (1a2b3c4)"; just "0.1.7" with no commit.
++    // "0.1.7 online-11 1a2b3c4d5e6f" -> "0.1.7 (online-11)"; just "0.1.7" with no more.
+     std::string v = version;
+     size_t space = v.find(' ');
+-    std::string build = space == std::string::npos ? "" : v.substr(space + 1, 7);
++    std::string build = space == std::string::npos ? "" : v.substr(space + 1, v.find(' ', space + 1) - space - 1);
+     std::string label = space == std::string::npos ? v : v.substr(0, space);
+     if (!build.empty() && build != "unknown") {
+         label += " (" + build + ")";
+diff --git a/tools/netplay/session.h b/tools/netplay/session.h
+index 38b277a..ed3a940 100644
+--- a/tools/netplay/session.h
++++ b/tools/netplay/session.h
+@@ -19,6 +19,14 @@ namespace mgnet {
+     // and GWG_NETPLAY if it's set (testing: host:<udp port> or
+     // join:<address>:<udp port>; the joiner waits for the host's Start).
+     void start(const char* version);
++    // What the version is made of, as hashes, so a player on another one can be
++    // told what differs (before start). 0: not told.
++    struct VersionParts {
++        uint32_t build = 0; // the program
++        uint32_t game = 0;  // the game's files
++        uint32_t mods = 0;
++    };
++    void set_version_parts(const VersionParts& parts);
+     // The session has started: the game plays online.
+     bool active();
+     // This PC's player's controller port (0 hosting).
+diff --git a/tools/netplay_compatibility.cpp b/tools/netplay_compatibility.cpp
+index 832045f..ac3a6db 100644
+--- a/tools/netplay_compatibility.cpp
++++ b/tools/netplay_compatibility.cpp
+@@ -67,22 +67,6 @@ std::string ModsFingerprint(const RuntimeConfig &config) {
+   return Common::SHA1::DigestToString(context->Finish());
+ }
+ 
+-// Hacks change the game, so players must run the same ones.
+-std::string HacksFingerprint(const RuntimeConfig &config) {
+-  std::string text = "hacks";
+-  char word[10];
+-  for (const auto &code : config.gecko_codes) {
+-    text += ';';
+-    for (const auto &[first, second] : code) {
+-      std::snprintf(word, sizeof(word), "%08X", first);
+-      text += word;
+-      std::snprintf(word, sizeof(word), "%08X", second);
+-      text += word;
+-    }
+-  }
+-  return text;
+-}
+-
+ #if defined(_WIN32)
+ std::vector<std::unique_ptr<ModuleLibrary>> &PinnedModuleLibraries() {
+   static auto *libraries = new std::vector<std::unique_ptr<ModuleLibrary>>();
+@@ -91,8 +75,8 @@ std::vector<std::unique_ptr<ModuleLibrary>> &PinnedModuleLibraries() {
+ #endif
+ } // namespace
+ 
+-std::string CompatibilityFingerprint(const RuntimeConfig &config,
+-                                     const GameMetadata &game) {
++Compatibility CheckCompatibility(const RuntimeConfig &config,
++                                 const GameMetadata &game) {
+   // The same game (its code's hash is below), whether translated ahead (a
+   // module) or on the device while it runs: the two stay in step (PLAN.md).
+   std::string module = "game code";
+@@ -116,12 +100,12 @@ std::string CompatibilityFingerprint(const RuntimeConfig &config,
+       module = "rejected";
+     }
+   }
+-  return "moderngekko-netplay-10|" + Common::GetScmRevGitStr() + "|" +
+-         game.disc_id + "|" + game.dol_sha256 + "|" + game.rel_sha256 + "|" +
+-         game.assets_sha256 + "|" +
+-         std::to_string(MODERNGEKKO_MODULE_ABI_VERSION) + "|" +
+-         std::to_string(MODERNGEKKO_CPU_ABI_VERSION) + "|" +
+-         std::to_string(sizeof(CPUState)) + "|" + module + "|" +
+-         ModsFingerprint(config) + "|" + HacksFingerprint(config);
++  // (Not the hacks: they are off for everyone in a session.)
++  return {"moderngekko-netplay-" + std::to_string(kNetplayFormat) + "|" +
++              Common::GetScmRevGitStr() + "|" + std::to_string(MODERNGEKKO_MODULE_ABI_VERSION) +
++              "|" + std::to_string(MODERNGEKKO_CPU_ABI_VERSION) + "|" +
++              std::to_string(sizeof(CPUState)) + "|" + module,
++          game.disc_id + "|" + game.dol_sha256 + "|" + game.rel_sha256 + "|" + game.assets_sha256,
++          ModsFingerprint(config)};
+ }
+ } // namespace moderngekko::frontend
+diff --git a/tools/netplay_compatibility.hpp b/tools/netplay_compatibility.hpp
+index 4dcf61e..9185427 100644
+--- a/tools/netplay_compatibility.hpp
++++ b/tools/netplay_compatibility.hpp
+@@ -6,6 +6,21 @@
+ #include <string>
+ 
+ namespace moderngekko::frontend {
+-std::string CompatibilityFingerprint(const RuntimeConfig &config,
+-                                     const GameMetadata &game);
++// Part of the version players see ("0.1.0 (online-11)"). Up by one when an
++// older build can't play with this one.
++inline constexpr int kNetplayFormat = 11;
++
++// What every player in a session needs the same, apart so that a player can be
++// told which of them differs.
++struct Compatibility {
++  std::string build; // the program
++  std::string game;  // the game's files
++  std::string mods;
++
++  std::string Text() const { return build + "|" + game + "|" + mods; }
++  bool operator==(const Compatibility &) const = default;
++};
++
++Compatibility CheckCompatibility(const RuntimeConfig &config,
++                                 const GameMetadata &game);
+ }
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index b072dd5..c94d49d 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -26,6 +26,7 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cstdarg>
+ #include <cstdio>
+ #include <filesystem>
+ #include <fstream>
+@@ -46,6 +47,17 @@ namespace fs = std::filesystem;
+ 
+ namespace moderngekko::frontend {
+ namespace {
++// ImGui::TextColored, on as many lines as it needs.
++void TextColoredWrapped(const ImVec4 &color, const char *format, ...) IM_FMTARGS(2);
++void TextColoredWrapped(const ImVec4 &color, const char *format, ...) {
++  va_list args;
++  va_start(args, format);
++  ImGui::PushStyleColor(ImGuiCol_Text, color);
++  ImGui::TextWrappedV(format, args);
++  ImGui::PopStyleColor();
++  va_end(args);
++}
++
+ std::string NetplayTitle(const char *suffix) {
+ #ifdef MODERNGEKKO_DEFAULT_WINDOW_TITLE
+   std::string title = MODERNGEKKO_DEFAULT_WINDOW_TITLE;
+@@ -260,9 +272,9 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+       }
+       ImGui::Separator();
+       if (state == mgnet::ListState::Failed)
+-        ImGui::TextColored(red, "%s", "Couldn't get the list. Check your internet connection.");
++        TextColoredWrapped(red, "%s", "Couldn't get the list. Check your internet connection.");
+       else if (state == mgnet::ListState::Done && games.empty())
+-        ImGui::TextDisabled("None open right now. Host one with Public game on.");
++        ImGui::TextDisabled("None open right now for your version. Host one with Public game on.");
+       else if (games.empty())
+         ImGui::TextDisabled("Looking...");
+       constexpr std::size_t kPage = 6;
+@@ -328,7 +340,7 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+         }
+       }
+       if (!browse_problem.empty())
+-        ImGui::TextColored(red, "%s", browse_problem.c_str());
++        TextColoredWrapped(red, "%s", browse_problem.c_str());
+       if (!picked.empty()) {
+         std::string problem;
+         if (mgnet::join_by_code(picked, problem)) {
+@@ -383,7 +395,7 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+       }
+       const std::string version = mgnet::version_note_text();
+       if (!version.empty())
+-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", version.c_str());
++        TextColoredWrapped(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", version.c_str());
+     } else {
+       ImGui::TextUnformatted(joining_text.c_str());
+       if (lobby == mgnet::Lobby::Waiting) {
+@@ -398,9 +410,9 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+       }
+     }
+     if (lobby == mgnet::Lobby::Failed)
+-      ImGui::TextColored(red, "%s", mgnet::lobby_error_text().c_str());
++      TextColoredWrapped(red, "%s", mgnet::lobby_error_text().c_str());
+     if (const std::string newer = mgnet::update::newer(); !newer.empty())
+-      ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
++      TextColoredWrapped(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                          "Version %s is out (you have %s). Everyone in a game needs the same: %s",
+                          newer.c_str(), mgnet::update::current().c_str(),
+                          mgnet::update::releases_url().c_str());
+@@ -497,7 +509,7 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+       chat_draft.fill('\0');
+     }
+     if (!chat_problem.empty())
+-      ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.4f, 1.0f), "%s", chat_problem.c_str());
++      TextColoredWrapped(ImVec4(1.0f, 0.6f, 0.4f, 1.0f), "%s", chat_problem.c_str());
+ #ifdef __ANDROID__
+     ui::TouchScroll();
+ #endif
+@@ -546,18 +558,28 @@ bool PrepareSessionWiiRoot(const fs::path &own, const fs::path &session,
+   return true;
+ }
+ 
+-std::string VersionText(const RuntimeConfig &runtime_config, const GameMetadata &metadata) {
+-  // "<commit> <compatibility hash>": every player needs the same build, game
+-  // and module.
+-  const std::string fingerprint = CompatibilityFingerprint(runtime_config, metadata);
++std::uint64_t HashText(const std::string &text) {
+   std::uint64_t hash = 0xCBF29CE484222325ull;
+-  for (const char c : fingerprint)
++  for (const char c : text)
+     hash = (hash ^ static_cast<std::uint8_t>(c)) * 0x100000001B3ull;
++  return hash;
++}
++
++std::string VersionText(const Compatibility &mine) {
++  // "<version> online-<format> <hash>": every player needs the same build,
++  // game files and mods.
+   char text[80];
+-  std::snprintf(text, sizeof(text), "%.16s %.7s %016llx", mgnet::update::current().c_str(),
+-                Common::GetScmRevGitStr().c_str(), static_cast<unsigned long long>(hash));
++  std::snprintf(text, sizeof(text), "%.16s online-%d %016llx", mgnet::update::current().c_str(),
++                kNetplayFormat, static_cast<unsigned long long>(HashText(mine.Text())));
+   return text;
+ }
++
++mgnet::VersionParts PartsOf(const Compatibility &mine) {
++  const auto part = [](const std::string &text) {
++    return static_cast<std::uint32_t>(HashText(text)) | 1u; // (0: not told)
++  };
++  return {part(mine.build), part(mine.game), part(mine.mods)};
++}
+ } // namespace
+ 
+ std::string FirstGamepadDevice(const std::string &preferred) {
+@@ -612,7 +634,13 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+     return result;
+   };
+ 
+-  const std::string version = VersionText(runtime_config, *inspected.metadata);
++  const Compatibility mine = CheckCompatibility(runtime_config, *inspected.metadata);
++  const std::string version = VersionText(mine);
++  const mgnet::VersionParts parts = PartsOf(mine);
++  // (Two players' logs side by side show what differs.)
++  std::cerr << fmt::format("netplay: version {}, program {:08x}, game files {:08x}, mods {:08x}\n",
++                           version, parts.build, parts.game, parts.mods);
++  mgnet::set_version_parts(parts);
+   mgnet::start(version.c_str());
+   mgnet::set_nickname(options.nickname);
+   const fs::path own_wii = File::GetUserPath(D_WIIROOT_IDX);
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 59201ac..2f4c469 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -1130,7 +1130,7 @@ NetplayAction DrawNetplay(SettingsState &state, ConfigResult &config, const fs::
+   }
+   if (changed)
+     Save(state, user_directory, config);
+-  RowHelp("Every player needs the same disc, release and hacks.");
++  RowHelp("Every player needs the same version and disc. Hacks are off for everyone while online.");
+   DrawVersionLine();
+   ImGui::Spacing();
+   NetplayAction action = NetplayAction::None;
+@@ -1220,8 +1220,8 @@ void DrawHacks(SettingsState &state, ConfigResult &config, const fs::path &user_
+   };
+   bool changed = false;
+ 
+-  ImGui::TextWrapped("Gecko codes, applied when the game starts. For netplay, every "
+-                     "player needs the same hacks.");
++  ImGui::TextWrapped("Gecko codes, applied when the game starts. Online they are off "
++                     "for everyone.");
+   ImGui::Spacing();
+   if (!state.hacks_error.empty() || state.hacks.empty()) {
+     ImGui::TextWrapped("No codes found. Put a code list (the .txt from GameHacking.org) "

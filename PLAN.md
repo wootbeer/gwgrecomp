@@ -212,8 +212,13 @@ To do (Android unless noted):
   write MEM2 (ba = 0x92000000): bombs 0x92249D9C, lives 0x92249DBC,
   weapon 0x92249DC0; checked by reading them back in game.
 - Selection: `hacks=` in config.ini, `--hack`, `--no-hacks`, and the
-  launcher's Hacks page. The netplay compatibility fingerprint includes the
-  codes, so players with different hacks can't join each other.
+  launcher's Hacks page. Online they are off for everyone. (Until 2026-12-29
+  the netplay version check counted the ticked ones all the same: a PC with two
+  on and a phone with none got "different version", and the public list, which
+  shows only one's own version, hid the game. ModernGekko/0095: not counted any
+  more; the program, the game's files and the mods are checked apart, so the
+  message says which differs, as does the log; a version is "0.1.0 (online-11)",
+  up by one when older builds can't play along: `kNetplayFormat`.)
 - The launcher now uses portable mode, and Play works without a gamepad in
   this build (keyboard and mouse profiles). To do: an in-game page for
   turning codes on and off while playing (they're applied every frame, so
