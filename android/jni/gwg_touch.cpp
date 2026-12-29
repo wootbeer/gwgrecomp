@@ -1,19 +1,12 @@
-// On-screen touch controls for Geometry Wars: Galaxies (Android), on top of
-// descore's touch module (descore/touch, the owner's shared Android code), as
-// in ortarecomp's touch_controls.c.
+// On-screen touch controls, on top of descore's touch module, as in ortarecomp.
+// TouchControlsView (Java) calls the JNI functions here on the UI thread.
 //
-// TouchControlsView (Java) calls the JNI functions here on the UI thread: it
-// forwards touches, the screen size and whether a gamepad is connected, and
-// draws the controls from descore_touch_get_shapes(). What they hold goes to
-// player 1's Classic Controller through Dolphin's touch input overrider
-// (InputCommon/ControllerInterface/Touch), the same emulated controller a
-// gamepad drives: the left stick moves, the right stick aims and fires, BOMB is
-// L (the game bombs with it), START is + (it pauses), OK and BACK are A and B
-// for the game's menus. Those listen to the D-pad only, and the D-pad does
-// nothing in play, so the left stick presses it too. MENU opens the in-game
-// menu (settings, quit). A control is locked while a finger holds it: a plain override ends as
-// soon as the gamepad's own input changes, and a handheld's built-in sticks
-// report tiny changes at rest, which let go of the touch sticks.
+// They drive player 1's Classic Controller through Dolphin's touch input
+// overrider. BOMB is L, START is +, OK and BACK are A and B. The game's menus only
+// listen to the D-pad, so the left stick presses that too.
+//
+// A control is locked while a finger holds it: otherwise a handheld's own sticks,
+// which report tiny changes at rest, let go of the touch ones.
 
 extern "C" {
 #include "descore/touch/descore_touch.h" // C, without guards of its own

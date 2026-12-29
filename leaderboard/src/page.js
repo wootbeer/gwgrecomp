@@ -1,5 +1,5 @@
 // The public page at /: every board's top ten, read from the API in the
-// browser. Plain HTML and script, no build step.
+// browser with one request. Plain HTML and script, no build step.
 import { MODES, PLANETS, SYSTEMS } from "./boards.js";
 
 export function page() {
@@ -45,10 +45,9 @@ const fmt = new Intl.NumberFormat();
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 async function load() {
   const main = document.getElementById("boards");
-  const list = await (await fetch("/v1/boards")).json();
+  const tops = (await (await fetch("/v1/tops")).json()).boards;
   main.textContent = "";
-  if (!list.boards || list.boards.length === 0) { main.append(el("p", "empty", "No scores yet.")); return; }
-  const tops = await Promise.all(list.boards.map(async (b) => (await fetch("/v1/boards/" + b.board + "?limit=10")).json()));
+  if (tops.length === 0) { main.append(el("p", "empty", "No scores yet.")); return; }
   for (const system of [...systems, "Other"]) {
     const boards = tops.filter((t) => systemOf(t.board) === system);
     if (boards.length === 0) continue;

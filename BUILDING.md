@@ -585,6 +585,20 @@ The standard Android app works the same way: see [android/README.md](android/REA
 `VERSION` names the release; the launcher's update check expects the GitHub
 release's tag to be `v<VERSION>`.
 
+### Making a release
+
+1. Once: `.\tools\make-keystore.ps1` makes the Android signing key and gives
+   GitHub the secrets.
+2. Set `VERSION` and add that version to `CHANGELOG.md`.
+3. Run **Release** in the repository's Actions tab. It builds the Windows, Linux
+   and Android downloads and puts them in a draft release with the changelog.
+4. Look the draft over and publish it.
+
+### Reading a Windows crash report
+
+If it shows only offsets (`gwgrecomp-game.exe+0x...`), `tools\resolve-crash.ps1`
+names them from the build's .pdb (run it before rebuilding).
+
 ## Lambda without a DS
 
 Lambda opens when you sync with the DS game. The first start (the launcher's

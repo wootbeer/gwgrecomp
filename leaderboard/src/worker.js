@@ -6,6 +6,7 @@
 //   POST /v1/scores        submit bests  {key, name, scores: [{board, score}]}
 //   GET  /v1/boards        boards that have scores, with each one's top score
 //   GET  /v1/boards/:board top scores     ?limit=1..100 &offset &me=<player id>
+//   GET  /v1/tops          every board's top ten, for the web page
 //   GET  /v1/players/:id   one player's bests and ranks
 //   GET  /v1/health        {"ok": true}
 //   GET  /                 a web page with every board's top ten
@@ -23,6 +24,7 @@ const SCORE_UNITS = 2 ** 30; // the save keeps score / 25 in 30 bits
 const MAX_SCORE = (SCORE_UNITS - 1) * 25;
 const MAX_WITH_PROFILE = 4294967295 * 25;
 const MAX_SCORES_PER_POST = 128;
+const MAX_BODY = 16 * 1024;
 const MAX_NAME = 16;
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 100;
@@ -54,13 +56,15 @@ export async function playerIdForKey(key) {
 }
 
 // Names: printable characters, no control or formatting characters,
-// whitespace collapsed, at most MAX_NAME characters.
+// whitespace collapsed, at most MAX_NAME characters. Letters that show as
+// nothing, and marks piled onto one letter, go too.
 export function cleanName(name) {
   if (typeof name !== "string") return null;
   const cleaned = name
     .normalize("NFC")
     .replace(/\s+/gu, " ")
-    .replace(/[\p{C}]/gu, "")
+    .replace(/[\p{C}\u115F\u1160\u2800\u3164\uFFA0]/gu, "")
+    .replace(/(\p{M}{2})\p{M}+/gu, "$1")
     .trim();
   const chars = [...cleaned];
   if (chars.length === 0) return null;
@@ -121,7 +125,9 @@ async function rateLimited(request, env, kind) {
 async function submit(request, env) {
   let body;
   try {
-    body = await request.json();
+    const text = await request.text();
+    if (text.length > MAX_BODY) return fail(413, "too much at once");
+    body = JSON.parse(text);
   } catch {
     return fail(400, "body is not JSON");
   }
@@ -133,8 +139,9 @@ async function submit(request, env) {
   if (!Array.isArray(scores) || scores.length === 0) return fail(400, "scores must be a non-empty list");
   if (scores.length > MAX_SCORES_PER_POST) return fail(400, `at most ${MAX_SCORES_PER_POST} scores per request`);
   for (const entry of scores) {
-    if (entry) entry.score = withoutProfile(entry.score);
-    if (!entry || !validBoard(entry.board)) return fail(400, `board must be 0-${MAX_BOARD}`);
+    if (!entry || typeof entry !== "object") return fail(400, "a score is {board, score}");
+    entry.score = withoutProfile(entry.score);
+    if (!validBoard(entry.board)) return fail(400, `board must be 0-${MAX_BOARD}`);
     if (!validScore(entry.score)) return fail(400, "score must be a positive whole number the game can hold");
   }
 
@@ -147,31 +154,31 @@ async function submit(request, env) {
   const best = new Map();
   for (const { board, score } of scores) best.set(board, Math.max(best.get(board) ?? 0, score));
 
-  const statements = [
+  // The scores as one JSON value: a query takes 100 values at most, and a
+  // request 50 queries (D1's free plan), fewer than the game has boards.
+  const list = JSON.stringify([...best].map(([board, score]) => ({ board, score })));
+  await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO players (id, name, created, updated) VALUES (?1, ?2, ?3, ?3)
        ON CONFLICT (id) DO UPDATE SET name = excluded.name, updated = excluded.updated`
     ).bind(id, name, now),
-  ];
-  for (const [board, score] of best) {
-    statements.push(
-      env.DB.prepare(
-        `INSERT INTO scores (board, player, score, updated) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (board, player) DO UPDATE SET score = excluded.score, updated = excluded.updated
-         WHERE excluded.score > scores.score`
-      ).bind(board, id, score, now)
-    );
-  }
-  await env.DB.batch(statements);
+    env.DB.prepare(
+      `INSERT INTO scores (board, player, score, updated)
+       SELECT value ->> 'board', ?1, value ->> 'score', ?2 FROM json_each(?3) WHERE true
+       ON CONFLICT (board, player) DO UPDATE SET score = excluded.score, updated = excluded.updated
+       WHERE excluded.score > scores.score`
+    ).bind(id, now, list),
+  ]);
 
-  const ranks = await playerRanks(env, id, [...best.keys()]);
-  return json({ player: id, name, ranks });
+  // Ranks count every player on each board, so only for those who ask.
+  if (body.ranks !== true) return json({ player: id, name });
+  return json({ player: id, name, ranks: await playerRanks(env, id, [...best.keys()]) });
 }
 
 // For each board: the player's best and rank (1 = top). Ties go to whoever
 // got the score first.
 async function playerRanks(env, id, boards) {
-  const where = boards ? `AND s.board IN (${boards.map(() => "?").join(",")})` : "";
+  const where = boards ? "AND s.board IN (SELECT value FROM json_each(?2))" : "";
   const { results } = await env.DB.prepare(
     `SELECT s.board, s.score, s.updated,
        (SELECT COUNT(*) FROM scores o JOIN players p ON p.id = o.player
@@ -179,9 +186,9 @@ async function playerRanks(env, id, boards) {
            AND (o.score > s.score OR (o.score = s.score AND o.updated < s.updated))) + 1 AS rank,
        (SELECT COUNT(*) FROM scores o JOIN players p ON p.id = o.player
          WHERE o.board = s.board AND p.banned = 0) AS total
-     FROM scores s WHERE s.player = ? ${where} ORDER BY s.board`
+     FROM scores s WHERE s.player = ?1 ${where} ORDER BY s.board`
   )
-    .bind(id, ...(boards ?? []))
+    .bind(id, ...(boards ? [JSON.stringify(boards)] : []))
     .all();
   return results.map((r) => ({ board: r.board, score: r.score, rank: r.rank, of: r.total, updated: r.updated }));
 }
@@ -224,6 +231,22 @@ async function boardList(env) {
     count: BOARD_COUNT,
     boards: results.map((r) => ({ board: r.board, name: boardName(r.board), players: r.players, top: r.top })),
   });
+}
+
+async function boardTops(env) {
+  const { results } = await env.DB.prepare(
+    `SELECT board, name, score, rank FROM (
+       SELECT s.board, p.name, s.score,
+         ROW_NUMBER() OVER (PARTITION BY s.board ORDER BY s.score DESC, s.updated ASC) AS rank
+       FROM scores s JOIN players p ON p.id = s.player WHERE p.banned = 0)
+     WHERE rank <= 10 ORDER BY board, rank`
+  ).all();
+  const boards = new Map();
+  for (const { board, name, score, rank } of results) {
+    if (!boards.has(board)) boards.set(board, { board, name: boardName(board), entries: [] });
+    boards.get(board).entries.push({ rank, name, score });
+  }
+  return json({ boards: [...boards.values()] });
 }
 
 async function playerInfo(env, id) {
@@ -275,6 +298,7 @@ export default {
 
       if (path === "/v1/scores" && request.method === "POST") return await submit(request, env);
       if (path === "/v1/boards" && request.method === "GET") return await boardList(env);
+      if (path === "/v1/tops" && request.method === "GET") return await boardTops(env);
       let m = path.match(/^\/v1\/boards\/(\d{1,3})$/);
       if (m && request.method === "GET") {
         const board = Number(m[1]);

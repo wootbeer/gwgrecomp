@@ -1,11 +1,9 @@
 #!/bin/sh
 # apply-patches.sh <patch folder> <repo>
 #
-# Applies every lib-patches/<name>/*.patch to <repo> (a submodule), in order.
-# The applied set is recorded in the repo's git folder; when lib-patches
-# changes, the files the old and new sets touch are put back to the
-# submodule's committed state (files the patches add are removed) and the new set is applied from scratch.
-# (So don't keep your own edits in those files: they're reset then.)
+# Applies lib-patches/<name>/*.patch to a submodule, in order. When lib-patches
+# has changed, the files the patches touch are put back first and all are applied
+# again, so don't keep your own edits in those files.
 set -e
 patches=$1
 repo=$2

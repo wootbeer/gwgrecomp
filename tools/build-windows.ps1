@@ -102,12 +102,8 @@ function Invoke-Checked([string]$exe, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$exe failed ($LASTEXITCODE)" }
 }
 
-# Our changes to the submodules: lib-patches/ModernGekko for ModernGekko,
-# lib-patches/dolphin for its Dolphin, lib-patches/DolRecomp for the DolRecomp
-# inside that, applied in order (like
-# tools/apply-patches.sh). The applied set is recorded in the submodule's git
-# folder; when lib-patches changes, the files the old and new sets touch are
-# put back to the submodule's committed state and the new set is applied.
+# Our changes to the submodules, applied in order. As tools/apply-patches.sh:
+# when lib-patches has changed, the files the patches touch are put back first.
 function Install-Patches {
     # git's "did not match" and "patch does not apply" on stderr are answers
     # here, not failures: under 'Stop', Windows PowerShell 5 makes any

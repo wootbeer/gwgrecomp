@@ -112,9 +112,10 @@ Then play with `--leaderboard --leaderboard-url http://127.0.0.1:8787`.
 
 | Request | Does |
 |-|-|
-| `POST /v1/scores` | `{"key": "...", "name": "...", "scores": [{"board": 4, "score": 125000}]}`: keeps each score that beats the player's best; answers with the player id and their rank on each board |
+| `POST /v1/scores` | `{"key": "...", "name": "...", "scores": [{"board": 4, "score": 125000}]}`: keeps each score that beats the player's best; answers with the player id, and with `"ranks": true` their rank on each board |
 | `GET /v1/boards` | the boards that have scores, with player counts and top scores |
 | `GET /v1/boards/<n>?limit=10&offset=0&me=<player id>` | a board's top scores (up to 100 a page), and the player's own rank with `me` |
+| `GET /v1/tops` | every board's top ten, as the web page shows them |
 | `GET /v1/players/<player id>` | a player's bests and ranks |
 | `GET /` | the web page |
 

@@ -11,20 +11,21 @@
 // ADDR is what the game's STUN request found (or "-"), LOCAL its address on
 // its own network, SEEN the address this Worker saw the request from with
 // the game's UDP port (for a forwarded port when STUN fails). Each game is
-// one Durable Object, gone 15 minutes after hosting. A public game is also
+// one Durable Object, gone 15 minutes after the host's last poll. A public game is also
 // listed in one Directory object: refreshed by the host's polls (every 10 s
 // at most), dropped when the host closes its code (its game started, or it
 // stopped hosting) or after 30 s without a poll.
 
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I/L
 const CODE_LENGTH = 6;
-const LIFETIME_MS = 15 * 60 * 1000;
+const LIFETIME_MS = 15 * 60 * 1000; // since the host's last poll, noted once a minute
 const LIST_REFRESH_MS = 10 * 1000;
 const LIST_STALE_MS = 30 * 1000;
 const LIST_MAX = 20;
 const MAX_PLAYERS = 4;
+const JOIN_MS = 60 * 1000;         // a joiner has reached the host by then, or has given up
 const LIST_CAP = 200;              // public games at most
-const LISTINGS_PER_IP = 3;         // new public games from one address per LISTING_WINDOW_MS
+const LISTINGS_PER_IP = 8;         // new public games from one address per LISTING_WINDOW_MS
 const LISTING_WINDOW_MS = 10 * 60 * 1000;
 
 function text(body, status = 200) {
@@ -120,17 +121,17 @@ export class Game {
     const p = url.searchParams;
     const storage = this.state.storage;
     const game = await storage.get("game");
-    const live = game && Date.now() - game.created < LIFETIME_MS;
+    const live = game && Date.now() - game.alive < LIFETIME_MS;
 
     if (url.pathname === "/host") {
       if (live) return text("taken", 409);
       const entry = {
-        created: Date.now(),
+        alive: Date.now(),
         token: randomText(16),
         version: p.get("v") || "",
         versionName: p.get("vn") || "",
         host: [p.get("addr"), p.get("local"), p.get("seen")],
-        joiners: [], // up to three, the latest kept
+        joiners: [], // up to three, each {is, at}
         public: p.get("public") === "1",
         ip: p.get("ip") || "",
         name: p.get("name") || "",
@@ -150,25 +151,36 @@ export class Game {
       // The host's version by name, for the joiner to be told who's behind.
       if (game.version && p.get("v") && game.version !== p.get("v")) return text("version " + (game.versionName || ""), 409);
       const joiner = [p.get("addr"), p.get("local"), p.get("seen")];
-      const joiners = game.joiners || [];
-      if (!joiners.some((j) => j.join(" ") === joiner.join(" "))) {
-        if (joiners.length >= MAX_PLAYERS - 1) return text("full", 409); // nobody already in is pushed out
-        joiners.push(joiner);
+      if (game.players >= MAX_PLAYERS) return text("full", 409);
+      // Someone who left and comes back has a new port: they replace themselves.
+      // (Without a home address they may be two people behind one router.)
+      const who = (is) => is.map((a) => is[1] === "-" ? a : a.split(":")[0]).join(" ");
+      const now = Date.now();
+      const joiners = game.joiners.filter((j) => who(j.is) !== who(joiner));
+      if (joiners.length >= MAX_PLAYERS - 1) {
+        const done = joiners.findIndex((j) => now - j.at > JOIN_MS);
+        if (done < 0) return text("full", 409); // nobody on their way in is pushed out
+        joiners.splice(done, 1);
       }
+      joiners.push({ is: joiner, at: now });
       game.joiners = joiners;
       await storage.put("game", game);
       return text(game.host.join(" "));
     }
     if (p.get("token") !== game.token) return text("no game", 404);
     if (url.pathname === "/poll") {
+      if (Date.now() - game.alive >= 60 * 1000) {
+        game.alive = Date.now();
+        await storage.put("game", game);
+        await storage.setAlarm(game.alive + LIFETIME_MS);
+      }
       const players = Number(p.get("players"));
       if (game.public && players >= 1 && players <= MAX_PLAYERS &&
           (players !== game.players || Date.now() - game.listed >= LIST_REFRESH_MS)) {
         await this.list(game, game.code, players);
         await storage.put("game", game);
       }
-      const joiners = game.joiners || [];
-      return text(joiners.length ? joiners.map((j) => j.join(" ")).join("\n") : "waiting");
+      return text(game.joiners.length ? game.joiners.map((j) => j.is.join(" ")).join("\n") : "waiting");
     }
     if (url.pathname === "/close") {
       if (game.public) {

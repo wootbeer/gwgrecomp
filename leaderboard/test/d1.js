@@ -11,6 +11,7 @@ class Statement {
     this.params = params;
   }
   bind(...params) {
+    if (params.length > 100) throw new Error("D1: too many bound values");
     return new Statement(this.db, this.sql, params);
   }
   // D1 numbers ?1 ?2... and also takes plain ?; node:sqlite wants an array
@@ -42,6 +43,7 @@ export class D1 {
     return new Statement(this.db, sql);
   }
   async batch(statements) {
+    if (statements.length > 50) throw new Error("D1: too many queries");
     this.db.exec("BEGIN");
     try {
       const out = statements.map((s) => s.runSync());

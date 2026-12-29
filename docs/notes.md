@@ -1,6 +1,8 @@
-# Geometry Wars: Galaxies (Wii) recomp: plan
+# Working notes
 
-Written 2026-12-14 so any session can pick up without re-deciding anything.
+Notes kept while making the port: how the game works inside, what was tried
+and measured. You don't need them to play or build it. What it can do now is
+in the [README](../README.md) and [BUILDING.md](../BUILDING.md).
 
 ## Decisions (agreed with the project owner)
 
@@ -16,11 +18,6 @@ Written 2026-12-14 so any session can pick up without re-deciding anything.
 - **No game data in the repo or the release.** The user supplies their own
   disc image (ISO, RVZ, WBFS); we check it is RGLE7D and that `main.dol`
   matches the hash below.
-- **darkuni/geometry-wars-wii-recomp is not credited and no code is taken
-  from it.** Its notes may be read only to learn where things are in the
-  game; we verify every address ourselves. Its build is known (by the
-  owner) to have broken bloom and off anti-aliasing: our GX is Dolphin's,
-  so the EFB-copy glow passes and AA should be correct by construction.
 - **Platforms**: Windows, Linux, Steam Deck first; Android later.
 - **Netplay**: lifted from btgarecomp `src/netplay/` (lockstep UDP through
   the host, join codes and public games via the Cloudflare matchmaker
@@ -30,7 +27,7 @@ Written 2026-12-14 so any session can pick up without re-deciding anything.
 - **Android**: DesCore launcher and asset picker (ROM picker) and touch
   controls from the owner's Android projects (DesCore is in several of
   them; take it from wootbeer/gsrandroid), as in btgarecomp
-  `android/PLAN.md`.
+  `docs/notes-android.md`.
 - **Online leaderboards**: the Nintendo WFC servers are gone. Replaced by
   our own Cloudflare Worker + D1 (free tier) in `leaderboard/`. **Done
   2026-12-15** (code; the server is not deployed yet): rather than hook the

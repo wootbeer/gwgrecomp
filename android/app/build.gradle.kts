@@ -28,13 +28,20 @@ val generatedDir: File? = desktopDir?.let { dir ->
         ?.maxByOrNull { File(it, "generated.h").lastModified() }
 }
 
-// Release signing as in the owner's other ports: android/keystore.properties (never committed,
-// see keystore.properties.example). Without it, assembleRelease makes an unsigned APK.
+// Release signing: GitHub's release build sets GWG_KEYSTORE and the rest, a PC has
+// android/keystore.properties (see keystore.properties.example). With neither, assembleRelease
+// makes an unsigned APK.
 val keystoreProperties = Properties().apply {
     val file = rootProject.file("keystore.properties")
     if (file.exists()) file.inputStream().use { load(it) }
 }
-val hasReleaseKeystore = keystoreProperties.getProperty("storeFile") != null
+fun signing(variable: String, property: String): String? =
+    System.getenv(variable)?.takeIf { it.isNotEmpty() } ?: keystoreProperties.getProperty(property)
+val keystore: String? = signing("GWG_KEYSTORE", "storeFile")
+
+// The port's version (VERSION, a.b.c). Android wants a number that goes up too.
+val portVersion = rootProject.file("../VERSION").readText().trim()
+val portVersionCode = portVersion.split(".").map { it.toInt() }.let { (a, b, c) -> a * 10000 + b * 100 + c }
 
 val gwgAbi: String = (findProperty("gwgAbi") as String?) ?: "arm64-v8a"
 
@@ -49,9 +56,8 @@ android {
         applicationId = "io.github.wootbeer.gwgrecomp"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        // The port's version: the repository's VERSION file (as the desktop builds).
-        versionName = rootProject.file("../VERSION").readText().trim()
+        versionCode = portVersionCode
+        versionName = portVersion
 
         ndk {
             // -PgwgAbi=x86_64: for the Android emulator on a PC. (Phones are arm64.)
@@ -69,7 +75,7 @@ android {
                 ((project.findProperty("matchmakerUrl") as String?) ?: "https://gwg-match.wootbeer.workers.dev").let {
                     arguments += "-DMODERNGEKKO_MATCHMAKER_URL=$it"
                 }
-                arguments += "-DMODERNGEKKO_APP_VERSION=${rootProject.file("../VERSION").readText().trim()}"
+                arguments += "-DMODERNGEKKO_APP_VERSION=$portVersion"
                 arguments += "-DMODERNGEKKO_RELEASES_REPO=wootbeer/gwgrecomp"
                 if (generatedDir != null) {
                     arguments += "-DGWG_GENERATED_DIR=${generatedDir.absolutePath.replace('\\', '/')}"
@@ -90,12 +96,12 @@ android {
     }
 
     signingConfigs {
-        if (hasReleaseKeystore) {
+        if (keystore != null) {
             create("release") {
-                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
-                storePassword = keystoreProperties.getProperty("storePassword")
-                keyAlias = keystoreProperties.getProperty("keyAlias")
-                keyPassword = keystoreProperties.getProperty("keyPassword")
+                storeFile = rootProject.file(keystore)
+                storePassword = signing("GWG_KEYSTORE_PASSWORD", "storePassword")
+                keyAlias = signing("GWG_KEY_ALIAS", "keyAlias")
+                keyPassword = signing("GWG_KEY_PASSWORD", "keyPassword") ?: storePassword
             }
         }
     }
@@ -112,7 +118,7 @@ android {
         }
         release {
             isMinifyEnabled = false
-            if (hasReleaseKeystore) {
+            if (keystore != null) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
@@ -170,6 +176,9 @@ abstract class CollectAssets : DefaultTask() {
     @get:InputFiles
     abstract val noticeFiles: ConfigurableFileCollection
 
+    @get:InputDirectory
+    abstract val dolphinLicenses: DirectoryProperty
+
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
 
@@ -192,17 +201,21 @@ abstract class CollectAssets : DefaultTask() {
         }
         val licenses = out.resolve("licenses")
         licenses.mkdirs()
-        noticeFiles.forEach { file ->
-            val name = if (file.name == "COPYING") "GWGRecomp-GPL-3.0.txt" else file.name
-            file.copyTo(licenses.resolve(name), overwrite = true)
-        }
+        // Each named by its folder: gwgrecomp, ModernGekko, dolphin...
+        noticeFiles.forEach { it.copyTo(licenses.resolve(it.parentFile.name + ".txt"), overwrite = true) }
+        dolphinLicenses.get().asFile.copyRecursively(licenses.resolve("Dolphin"), overwrite = true)
     }
 }
 
 val collectAssets = tasks.register<CollectAssets>("collectAssets") {
     sysDir.set(repoDir.dir("lib/ModernGekko/vendor/dolphin/Data/Sys"))
     configDir.set(repoDir.dir("config"))
-    noticeFiles.from(repoDir.file("COPYING"))
+    val dolphin = "lib/ModernGekko/vendor/dolphin"
+    noticeFiles.from(
+        repoDir.file("COPYING"), repoDir.file("lib/ModernGekko/LICENSE"), repoDir.file("$dolphin/COPYING"),
+        repoDir.file("$dolphin/Externals/SDL/SDL/LICENSE.txt"),
+        repoDir.file("$dolphin/Externals/libadrenotools/LICENSE"))
+    dolphinLicenses.set(repoDir.dir("$dolphin/LICENSES"))
     outputDir.set(layout.buildDirectory.dir("generated/gwgassets"))
 }
 

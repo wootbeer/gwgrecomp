@@ -16,19 +16,13 @@ import android.view.SurfaceView;
 import java.util.function.IntConsumer;
 
 /**
- * The on-screen touch controls, laid over the game's surface. They live in native code
- * (android/jni/gwg_touch.cpp, on top of descore's touch module; their settings in the
- * in-game menu and the launcher); this view forwards touches to it and draws the controls it reports, a
- * flat translucent gray. From ortarecomp's Android build (and Sin and Punishment's before it), by
- * the same author.
+ * Draws the on-screen touch controls and forwards touches to them; they live in
+ * android/jni/gwg_touch.cpp. From ortarecomp's Android build.
  *
- * While the game runs, every touch comes here, finger by finger, so the game window beneath never
- * sees it (SDL would turn it into mouse clicks). The controls hide while a gamepad is connected,
- * as the Touch controls setting says, and while the in-game menu is open, which takes the taps.
+ * While the game runs every touch comes here, so SDL doesn't turn them into mouse clicks.
  *
- * A SurfaceView of its own, layered just above the game's (setZOrderMediaOverlay), rather than a
- * plain view: in BattleTanx a drawing view over SDL's SurfaceView made the window composite over
- * the whole game, and its navigation bar backdrop then showed as a black strip across the bottom.
+ * It's a SurfaceView just above the game's (setZOrderMediaOverlay): a plain view over SDL's
+ * SurfaceView left a black strip along the bottom in BattleTanx.
  */
 public class TouchControlsView extends SurfaceView implements SurfaceHolder.Callback {
     private static final int FLOATS_PER_SHAPE = 7;

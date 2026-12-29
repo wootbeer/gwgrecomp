@@ -32,7 +32,7 @@ const KEY_C = "cccccccccccccccccccccccccccccccc";
 
 test("a submitted best shows on its board", async () => {
   const e = env();
-  const r = await call(e, "POST", "/v1/scores", { key: KEY_A, name: "Ana", scores: [{ board: 4, score: 125000 }] });
+  const r = await call(e, "POST", "/v1/scores", { key: KEY_A, name: "Ana", scores: [{ board: 4, score: 125000 }], ranks: true });
   assert.equal(r.status, 200);
   assert.equal(r.json.player, await playerIdForKey(KEY_A));
   assert.deepEqual(r.json.ranks.map((x) => [x.board, x.score, x.rank, x.of]), [[4, 125000, 1, 1]]);
@@ -82,6 +82,7 @@ test("many boards at once, the best of repeats kept", async () => {
       { board: 7, score: 70 },
       { board: 101, score: 30 },
     ],
+    ranks: true,
   });
   assert.equal(r.status, 200);
   assert.deepEqual(r.json.ranks.map((x) => [x.board, x.score]), [[0, 10], [7, 70], [101, 30]]);
@@ -90,6 +91,23 @@ test("many boards at once, the best of repeats kept", async () => {
   const me = await call(e, "GET", "/v1/players/" + r.json.player);
   assert.equal(me.json.name, "Ana");
   assert.equal(me.json.scores.length, 3);
+});
+
+test("every board at once, and all their tops in one request", async () => {
+  const e = env({ READS_PER_MINUTE: "3" });
+  const scores = Array.from({ length: 102 }, (_, board) => ({ board, score: 100 + board }));
+  for (const key of [KEY_A, KEY_B]) {
+    const r = await call(e, "POST", "/v1/scores", { key, name: key.slice(0, 3), scores, ranks: true });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.ranks.length, 102);
+  }
+  const { json } = await call(e, "GET", "/v1/tops");
+  assert.equal(json.boards.length, 102);
+  assert.deepEqual(json.boards[4], {
+    board: 4, name: "TRAINER EIS (Alpha)",
+    entries: [{ rank: 1, name: "aaa", score: 104 }, { rank: 2, name: "bbb", score: 104 }],
+  });
+  assert.equal((await call(e, "POST", "/v1/scores", { key: KEY_A, name: "x".repeat(20000), scores })).status, 413);
 });
 
 test("a new name replaces the old one", async () => {
@@ -104,6 +122,9 @@ test("bad submissions are refused", async () => {
   const e = env();
   const bad = [
     "not json",
+    { key: KEY_A, name: "Ana", scores: ["x"] },
+    { key: KEY_A, name: "Ana", scores: [null] },
+    { key: KEY_A, name: "\u3164\u2800", scores: [{ board: 1, score: 1 }] },
     { name: "Ana", scores: [{ board: 1, score: 1 }] },
     { key: "short", name: "Ana", scores: [{ board: 1, score: 1 }] },
     { key: KEY_A, name: "   ", scores: [{ board: 1, score: 1 }] },
@@ -125,6 +146,7 @@ test("bad submissions are refused", async () => {
 test("names are cleaned and cut to 16 characters", () => {
   assert.equal(cleanName("Zoë​ the\tgreat and mighty"), "Zoë the great an");
   assert.equal(cleanName(""), null);
+  assert.equal([...cleanName("a" + "\u0316".repeat(12) + "b")].length, 4);
   assert.equal(cleanName(42), null);
 });
 

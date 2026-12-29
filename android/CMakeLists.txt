@@ -1,11 +1,8 @@
 # Native side of the Android app (Gradle's externalNativeBuild points here).
 #
-# libmain.so: ModernGekko's runner (tools/moderngekko_run.cpp) with Dolphin's
-# core and SDL3; SDLActivity loads it and calls its main. With GWG_GENERATED_DIR
-# (a build of your own, see android/README.md) also libgRGLE7D_recomp.so: the
-# game's code, compiled from the module the desktop build generated from your own
-# disc. Without it nothing of the game is built in: its code is translated on the
-# device, from the player's disc.
+# libmain.so is ModernGekko's runner with Dolphin's core and SDL3. With
+# GWG_GENERATED_DIR (a build of your own, android/README.md) it also builds
+# libgRGLE7D_recomp.so, the game's code recompiled from your own disc.
 cmake_minimum_required(VERSION 3.25)
 project(gwgrecomp_android C CXX)
 

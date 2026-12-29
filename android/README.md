@@ -46,6 +46,14 @@ With `-PownGame` the build stops with a message if `gwg.desktopDir` has no recom
 fails if one of the game's files (disc images, `main.dol`, the game's sound and texture files), or its
 code in the standard app, would end up in the APK.
 
+## Release signing
+
+`./gradlew assembleRelease` signs the APK with the key in `android/keystore.properties`
+(`tools\make-keystore.ps1` makes both; [the example](keystore.properties.example) shows what's in
+it). GitHub's release build takes the same from the repository's secrets: `ANDROID_KEYSTORE` (the
+key file as base64), `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS`. Without a key the APK is
+unsigned.
+
 ## First start
 
 Choose your Geometry Wars: Galaxies (USA) disc image (ISO, RVZ, WBFS...) in the system's file
@@ -95,10 +103,9 @@ and chat are plain ASCII: accents and Cyrillic are spelled out, emoji are droppe
 
 A phone and a PC can be in one game, with either build: both need the same version and the same game
 files. Recompiled game code and code translated on the device both give the same results on ARM as on a
-PC (tested with an ARM emulator); on a real phone neither has been tried online. If two
-games ever differ, both say so. The
+PC. If two games ever differ, both say so. The
 game runs in step, so a phone below full speed slows everyone down. In netplay every player skips the safety
-and logo screens, the same way on every device. See PLAN.md, "Netplay".
+and logo screens, the same way on every device.
 
 ## GPU drivers
 
@@ -125,11 +132,7 @@ frame rate, the longest frame, how many took over 50 ms and the busiest threads,
 without the game's code a "game code:" line: how much was translated, how much of it before it was
 needed, and the most time it took in one frame. That is what to share if a phone runs the game slowly.
 
-## Status
-
-See [PLAN.md](PLAN.md): the import, the launcher and the start of the game run in the Android 13
-emulator (2026-12-27, software rendering, so far too slow to play). On a real device the launcher
-and the import screen have run.
+## Emulator
 
 To run it in the emulator, build with `./gradlew assembleDebug -PgwgAbi=x86_64`. Without hardware
 virtualization the emulator needs `ANDROID_I_WANT_MY_TCG=yes` and `-accel off`, and takes about

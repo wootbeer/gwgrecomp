@@ -44,9 +44,9 @@ Android), or `GWG_MATCHMAKER=...` for one launch.
 `ADDR` is what the game's STUN request found (`-` if none), `LOCAL` its
 address on its own network, `SEEN` the address the request came from with
 the game's UDP port (which works when the host forwarded the port). Each
-game is a Durable Object that deletes itself after 15 minutes, or when the
-host's game starts or stops hosting. A game uses about one request a second
-while the host waits, well inside the free plan's 100,000 a day.
+game is a Durable Object that deletes itself 15 minutes after the host's
+last poll, or when the host's game starts or stops hosting. A game uses about
+one request every two seconds while the host waits, well inside the free plan's 100,000 a day.
 
 ## Trying it locally
 
@@ -81,5 +81,5 @@ spaces and a little punctuation, 24 characters at most, cleaned here and in
 the game) in one more Durable Object, `Directory`. The host's polls refresh
 its entry and player count (every 10 seconds at most); it goes when the
 host's game starts or it stops hosting, or 30 seconds after the last poll.
-One address can list three new games every 10 minutes (over IPv6, one /64
+One address can list eight new games every 10 minutes (over IPv6, one /64
 network counts as one address). The game's Join panel asks for the list every 15 seconds while it's open.

@@ -21,12 +21,8 @@ import java.util.ArrayList;
 import org.libsdl.app.SDLActivity;
 
 /**
- * The game: ModernGekko's runner (libmain.so, with Dolphin's core and SDL linked in) through
- * SDL's SDLActivity, with the touch controls (TouchControlsView) over it. SetupActivity has put
- * the game, Dolphin's Sys data and our default settings in the app's storage before this starts.
- * The runner shows the launcher first (--launcher: Play and the settings pages, the same as the
- * desktop launcher's), then the game. Back, the system bars and the overlay work as in
- * ortarecomp's activity.
+ * The launcher and the game: ModernGekko's runner (libmain.so) in SDL's SDLActivity, with the
+ * touch controls over it. SetupActivity has put the game's files in place before this starts.
  */
 public class GameActivity extends SDLActivity implements InputManager.InputDeviceListener {
     private TouchControlsView touchControls;

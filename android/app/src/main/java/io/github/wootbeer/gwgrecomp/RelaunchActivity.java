@@ -9,10 +9,8 @@ import android.util.Log;
 import java.io.File;
 
 /**
- * "Restart the game" in the in-game menu: starts it again in a new process, as the emulated
- * console runs once per process. The game's process ends and this activity, in a process of its
- * own (":relaunch"), waits for it to be gone and then starts GameActivity, which goes straight
- * to the game (EXTRA_PLAY). From ortarecomp's.
+ * "Restart the game": the core runs once per process, so this activity, in a process of its own,
+ * waits for the game's to end and starts GameActivity again. From ortarecomp.
  */
 public class RelaunchActivity extends Activity {
     private static final String TAG = "gwgrecomp";

@@ -5,10 +5,9 @@
 #   make run                      run the game
 #   make launch                   open the launcher (settings, Hacks page, netplay)
 #
-# RUN_ARGS="--graphics Vulkan". The game's code is translated from your disc as
-# it runs. `make recompile` still compiles it ahead into a module, which is
-# slower to play (BUILDING.md, "A module compiled ahead"); USE_MODULE=1 plays with it.
-# For recompile: BACKEND=c|llvm (default c), TOOLCHAIN=auto|gcc|clang.
+# RUN_ARGS="--graphics Vulkan" passes options on. `make recompile` and
+# USE_MODULE=1 are optional (BUILDING.md, "A module compiled ahead"); for them
+# BACKEND=c|llvm (default c), TOOLCHAIN=auto|gcc|clang.
 
 GAME_ID      := RGLE7D
 # main.dol of the only version the recompiled code is made from.
@@ -47,7 +46,7 @@ USER_DIR     ?= user
 .PHONY: help submodules android-submodules patches tools extract verify recompile user-settings run launch package clean-modules clean
 
 help:
-	@sed -n '2,13p' Makefile | sed 's/^# \{0,1\}//'
+	@sed -n '2,10p' Makefile | sed 's/^# \{0,1\}//'
 
 submodules:
 	git submodule update --init --depth 1 $(MG_DIR) external/SPIRV-Headers

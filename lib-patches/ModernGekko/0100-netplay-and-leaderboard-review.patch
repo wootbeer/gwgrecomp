@@ -1,0 +1,1568 @@
+diff --git a/src/runtime/android_perf.cpp b/src/runtime/android_perf.cpp
+index ae120e8..10f3846 100644
+--- a/src/runtime/android_perf.cpp
++++ b/src/runtime/android_perf.cpp
+@@ -1,23 +1,13 @@
+-// Android frame pacing, and the frame rate in the log: from warecomp's
+-// src/game/perf.cpp (the owner's Worms Armageddon port), where it was measured on
+-// phones. Called once per game frame from the runtime's frame hook (Dolphin's
+-// CPU thread).
++// Android frame pacing, from warecomp's src/game/perf.cpp. Called once per game
++// frame, on Dolphin's CPU thread.
+ //
+-// Geometry Wars: Galaxies runs at 60 frames a second and its logic advances once
+-// a frame, so below 60 it plays in slow motion. A frame is a chain of steps on
+-// different threads (the recompiled game on Dolphin's CPU thread, Dolphin's GPU
+-// thread, the audio), each idle part of the time. Android's scheduler keeps such
+-// lightly loaded threads on its slow cores at low clocks, which in warecomp cost
+-// a mid-range phone (Adreno 619 Motorola) a third of its frames with no thread
+-// busy. So the game tells Android which threads it relies on and how long its
+-// frames take, through the Performance Hint API (ADPF, Android 13+); Android
+-// then gives them faster cores or clocks when frames run late. Where a phone
+-// takes no hint sessions, those threads are kept on its fastest cores instead.
++// Android keeps lightly loaded threads on slow cores, and this game plays in slow
++// motion below 60 fps. So the game tells Android which threads it relies on and
++// how long its frames take (Performance Hint API, Android 13+). Phones without
++// that get those threads kept on their fastest cores instead.
+ //
+-// Also, every 10 seconds of play, one log line with the frames per second, the
+-// longest gap between two frames and how many took over 50 ms, and one with the
+-// busiest threads (logcat, tag moderngekko), so a shared log shows how fast a
+-// phone runs the game and what limits it.
++// Every 10 seconds the log gets the frame rate, the longest frame and the busiest
++// threads.
+ #if defined(__ANDROID__)
+ #include "android_perf.hpp"
+ 
+diff --git a/src/runtime/auto_resolution.cpp b/src/runtime/auto_resolution.cpp
+index 8e71ad9..09ab31a 100644
+--- a/src/runtime/auto_resolution.cpp
++++ b/src/runtime/auto_resolution.cpp
+@@ -1,12 +1,9 @@
+-// Lowers the internal resolution a step at a time while the graphics chip
+-// can't keep up. The game's logic runs once a frame, so a picture too heavy for
+-// a phone's GPU is slow motion, not just fewer frames.
++// Lowers the internal resolution a step at a time while the GPU can't keep up
++// (this game slows down instead of dropping frames).
+ //
+-// Only when the GPU is what is slow: the renderer spends much of the time
+-// waiting for it (VideoCommon/GPUWait.h). A slow processor leaves the GPU
+-// waiting instead, and a lower resolution would only look worse. A step that
+-// doesn't make the game faster is taken back, and that is the end of it until
+-// the settings change or the next start. The setting itself isn't touched.
++// Only when the CPU spends much of the time waiting for the GPU
++// (VideoCommon/GPUWait.h). A step that doesn't help is taken back, and that's the
++// end of it until the settings change. The setting itself isn't touched.
+ #include "auto_resolution.hpp"
+ 
+ #include "ingame_menu.hpp"
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index dc8b16a..c05748d 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1709,7 +1709,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   // is single core off Android). Single core, every shader compile or heavy
+   // frame stopped the game too: it slowed and the sound ran out (the drone
+   // select screen). The game's state only depends on the controller reads
+-  // (PLAN.md: a game recorded dual core replays the same), so netplay too.
++  // (docs/notes.md: a game recorded dual core replays the same), so netplay too.
+   Config::SetBase(Config::MAIN_CPU_THREAD, true);
+   // Geometry Wars: Galaxies (USA): the Wii SDK's idle loop (SelectThread, interrupts on,
+   // spinning until a thread is ready). Dolphin's JIT skips such loops by itself; recompiled,
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index b354c81..a774f26 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -1,12 +1,10 @@
+-// The in-game menu: opened over the game with the controller's Guide (Home)
+-// button or F10 (+ closes it too). It is drawn with Dolphin's on-screen Dear ImGui
+-// (OSD::SetMenuOverlay, on the video thread) and driven by the player's own
+-// mapped controls, read here (a thread of its own, 60 times a second): the
+-// D-pad or left stick moves, A chooses, B goes back, so whatever the player
+-// mapped (gamepad, keyboard) works. Alone, the game pauses while it is open
+-// (Dolphin redraws the last picture with the menu over it); online it plays
+-// on and this player's input is held back. The game never sees the Home
+-// button: it would open the Wii's HOME Menu on one PC only.
++// The in-game menu, drawn with Dolphin's on-screen Dear ImGui (on the video
++// thread) and driven by the player's own mapped controls (a thread here reads
++// them 60 times a second).
++//
++// Alone, the game pauses while it's open. Online it plays on, with this player's
++// input held back. The game never sees the Home button: it would open the Wii's
++// HOME Menu on one PC only.
+ #include "ingame_menu.hpp"
+ 
+ #include "button_map.hpp"
+diff --git a/src/runtime/leaderboard.cpp b/src/runtime/leaderboard.cpp
+index f56ac19..e7bce9e 100644
+--- a/src/runtime/leaderboard.cpp
++++ b/src/runtime/leaderboard.cpp
+@@ -10,6 +10,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <cctype>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdio>
+@@ -38,6 +39,8 @@ constexpr unsigned kSaveInRam = 0x8027AB70;
+ constexpr unsigned kTables = kSaveInRam + 0x70;
+ constexpr unsigned kTableStride = 0x30;
+ constexpr int kTableCount = 102;
++constexpr int kTotal = 0;  // the bests on every planet, added up
++constexpr int kFirstPlanet = 2, kLastPlanet = 75;
+ constexpr unsigned kScoreUnit = 25;
+ constexpr unsigned kScoreMask = 0x3FFFFFFF;
+ 
+@@ -78,6 +81,15 @@ unsigned long long WithoutProfile(unsigned long long score) {
+   return (score / kScoreUnit & kScoreMask) * kScoreUnit;
+ }
+ 
++// What the server takes: 16-128 letters, digits, - or _.
++bool ValidKey(const std::string& key) {
++  return key.size() >= 16 && key.size() <= 128 &&
++         std::all_of(key.begin(), key.end(), [](unsigned char c) {
++           return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++                  c == '-' || c == '_';
++         });
++}
++
+ std::string NewKey() {
+   static constexpr char kAlphabet[] =
+       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+@@ -137,7 +149,8 @@ void LoadState(State& state) {
+ void SaveState(const State& state) {
+   std::error_code ec;
+   std::filesystem::create_directories(state.settings.state_file.parent_path(), ec);
+-  const auto temp = state.settings.state_file.string() + ".tmp";
++  auto temp = state.settings.state_file;
++  temp += ".tmp";
+   {
+     std::ofstream file(temp, std::ios::trunc);
+     if (!file)
+@@ -326,7 +339,7 @@ bool Install(const std::string& disc_id, const Settings& settings) {
+   if (settings.hacks || settings.url.empty() || settings.name.empty())
+     return true;  // only watches
+   curl_global_init(CURL_GLOBAL_DEFAULT);
+-  if (state->key.size() < 16) {
++  if (!ValidKey(state->key)) {
+     state->key = NewKey();
+     SaveState(*state);
+   }
+@@ -364,8 +377,19 @@ void Frame(const Core::CPUThreadGuard& guard) {
+   }
+   if (!state->thread.joinable())
+     return;
++  // The total counts a planet's best however it was made: not sent while one of
++  // them is from hacks or a save state.
++  const auto total_earned = [&] {
++    for (const auto& [board, noted] : state->not_earned)
++      if (board >= kFirstPlanet && board <= kLastPlanet && noted > 0 &&
++          noted >= BestAt(tables + board * kTableStride))
++        return false;
++    return true;
++  };
+   bool queued = false;
+   for (const auto& [board, best] : better) {
++    if (board == kTotal && !total_earned())
++      continue;
+     const auto noted = state->not_earned.find(board);
+     if (noted != state->not_earned.end() && noted->second >= best)
+       continue;
+diff --git a/src/runtime/leaderboard.hpp b/src/runtime/leaderboard.hpp
+index 3aa5e11..03b8567 100644
+--- a/src/runtime/leaderboard.hpp
++++ b/src/runtime/leaderboard.hpp
+@@ -1,12 +1,9 @@
+ #pragma once
+ 
+-// Online leaderboards for Geometry Wars: Galaxies (RGLE7D). The game keeps a
+-// table of ten high scores per board (each planet, and its other modes) in
+-// its save data in RAM. Once a second Frame() looks for a best of the
+-// player's that is higher than the one last sent; a background thread posts
+-// those to the leaderboard server (gwgrecomp's leaderboard/ Worker) as JSON
+-// over HTTPS. Bests made with hacks on or after loading a save state are
+-// noted in leaderboard.ini and never sent, then or later.
++// Online leaderboards. Once a second Frame() looks for new bests in the game's
++// high score tables, and a thread posts them to the server (gwgrecomp's
++// leaderboard/). Bests made with hacks or after loading a save state are noted in
++// leaderboard.ini and never sent.
+ 
+ #include <filesystem>
+ #include <string>
+diff --git a/src/runtime/lockstep.hpp b/src/runtime/lockstep.hpp
+index 144a433..440e44d 100644
+--- a/src/runtime/lockstep.hpp
++++ b/src/runtime/lockstep.hpp
+@@ -1,18 +1,14 @@
+ #pragma once
+ 
+-// Lockstep netplay's hooks into Geometry Wars: Galaxies (RGLE7D).
++// Lockstep netplay's hooks into the game (RGLE7D).
+ //
+ // The game updates its four controllers once a frame (0x80052D30, which calls
+-// 0x80052A64 for each: WPADProbe, WPADRead, and the read kept in a 220-byte
+-// object, the previous one beside it). Netplay hands over this PC's
+-// controller there and writes every player's into the objects, so every PC's
+-// game sees the same reads at the same frames whatever its timing (dual core
+-// included). srand is seeded from the clock (OSGetTime) when a game starts;
+-// online every PC gets the same seed.
++// 0x80052A64 for each). Netplay takes this PC's controller there and writes every
++// player's in, so every game sees the same input on the same frame. The random
++// seed, normally from the clock, is the same for everyone too.
+ //
+-// The sync test (GWG_SYNCTEST=record:<file> or replay:<file>) is how this was
+-// checked: record keeps every frame's controller objects and a hash of the
+-// game's memory; replay plays the reads back and compares.
++// GWG_SYNCTEST=record:<file> or replay:<file> tests it: record keeps the input
++// and a hash of memory for every frame, replay plays it back and compares.
+ 
+ #include "moderngekko/mod_abi.h"
+ 
+diff --git a/src/runtime/platform_android.cpp b/src/runtime/platform_android.cpp
+index 0285844..6e40a1b 100644
+--- a/src/runtime/platform_android.cpp
++++ b/src/runtime/platform_android.cpp
+@@ -1,10 +1,7 @@
+-// Android host platform: Dolphin's core draws into an SDL window's surface.
++// Android: Dolphin's core draws into the SDL window's surface.
+ //
+-// Dolphin's own Android app gets its surface from Java; ours is an SDL app
+-// (SDLActivity), so the window and its ANativeWindow come from SDL. Dolphin's
+-// SDL controller backend already pumps SDL's events on its own thread, so this
+-// platform only watches them (SDL_AddEventWatch) instead of polling, which
+-// would take events away from the controller backend.
++// Dolphin's SDL controller backend already pumps SDL's events, so this only
++// watches them (SDL_AddEventWatch); polling would take them away from it.
+ 
+ #ifdef __ANDROID__
+ 
+diff --git a/tools/crash_report.hpp b/tools/crash_report.hpp
+index c9094c4..28a0721 100644
+--- a/tools/crash_report.hpp
++++ b/tools/crash_report.hpp
+@@ -1,18 +1,10 @@
+-// Crash reports for the runner, written to files in the user folder.
++// Crash reports, written to the user folder.
+ //
+-// When the game crashes (a CPU exception, an uncaught C++ exception, abort),
+-// it writes crash-logs/crash-<date>-<time>.txt in the user folder, and on
+-// Windows a minidump (.dmp) beside it, then copies the text to
+-// crash_log.txt there (the latest one). The text holds the build's version,
+-// the exception and its offset in the exe (as Windows' Event Viewer reports
+-// it), the faulting thread's name and host call stack as module+offset (and
+-// function names when the exe's .pdb is beside it), the game's PowerPC
+-// state (pc, lr, registers), the game address of a faulting memory access, and
+-// the last lines the game printed.
++// A crash writes crash-logs/crash-<date>-<time>.txt (and a .dmp on Windows) and
++// copies the text to crash_log.txt: the version, where it crashed, the call
++// stack, the game's own CPU state and the last lines printed.
+ //
+-// Everything the runner prints also goes to log.txt in the user folder (the
+-// previous run's to log-previous.txt), so a crash after hours unattended
+-// still leaves its log behind.
++// Everything printed also goes to log.txt (the run before: log-previous.txt).
+ #pragma once
+ 
+ #include <cstddef>
+diff --git a/tools/menu_renderer.hpp b/tools/menu_renderer.hpp
+index 5078041..72eac4e 100644
+--- a/tools/menu_renderer.hpp
++++ b/tools/menu_renderer.hpp
+@@ -9,12 +9,9 @@
+ 
+ namespace moderngekko::frontend {
+ 
+-// Android takes the window away while the app is in the background (a file
+-// picker is enough). SDL tells only event watches of that, never the queue, and
+-// waits inside its event loop until the app is back. Its Vulkan renderer then
+-// rebuilds itself, which crashed: on the window that was gone, or by leaving
+-// ImGui's textures without their insides. So the renderer goes at once, in the
+-// watch, and Ready makes it again when the events come back.
++// Android takes the window away while the app is in the background, and SDL only
++// tells event watches. Its Vulkan renderer crashed rebuilding itself then, so the
++// renderer goes at once, in the watch, and Ready makes it again.
+ class MenuRenderer {
+ public:
+   MenuRenderer() = default;
+diff --git a/tools/netplay/http_get.cpp b/tools/netplay/http_get.cpp
+index ec5a896..be588e0 100644
+--- a/tools/netplay/http_get.cpp
++++ b/tools/netplay/http_get.cpp
+@@ -80,9 +80,8 @@ bool mgnet::http::get(const std::string& url, std::string& body, int timeout_sec
+     const bool sent = curl_easy_perform(curl) == CURLE_OK;
+     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+     curl_easy_cleanup(curl);
+-    if (!sent || status != 200) {
++    if (!sent) {
+         body.clear();
+-        return false;
+     }
+-    return true;
++    return sent && status == 200;
+ }
+diff --git a/tools/netplay/messages.cpp b/tools/netplay/messages.cpp
+index 2223f90..51d149c 100644
+--- a/tools/netplay/messages.cpp
++++ b/tools/netplay/messages.cpp
+@@ -45,11 +45,6 @@ std::vector<std::string> mgnet::messages_now() {
+     return out;
+ }
+ 
+-void mgnet::message_tick() {}
+-void mgnet::chat_tick() {
+-    mgnet::overlay_tick();
+-}
+-
+ namespace {
+     std::deque<mgnet::ChatLine> chat_store;
+     std::atomic<bool> muted_ports[4] = {};
+diff --git a/tools/netplay/messages.h b/tools/netplay/messages.h
+index eab82cd..96208fe 100644
+--- a/tools/netplay/messages.h
++++ b/tools/netplay/messages.h
+@@ -16,8 +16,6 @@ namespace mgnet {
+     // Those still to be shown, oldest first, three at most (any thread).
+     std::vector<std::string> messages_now();
+     // Each frame (the session calls them; nothing to do here).
+-    void message_tick();
+-    void chat_tick();
+ 
+     constexpr size_t kChatMaxLength = 255;
+     // A player's message (any thread). `port` 0 is player 1.
+diff --git a/tools/netplay/session.cpp b/tools/netplay/session.cpp
+index 42eb1fd..b47f71f 100644
+--- a/tools/netplay/session.cpp
++++ b/tools/netplay/session.cpp
+@@ -1,47 +1,25 @@
+-// Netplay's session: two to four players in lockstep over UDP, through the
+-// host (session.h). Ported from the Rage Wars port (wootbeer/trwrecomp,
+-// src/main/netplay.cpp) without its Controller Pak sharing: online nobody has
+-// a pak, so nothing is read from or written to anyone's saves.
++// Netplay's session: two to four players in lockstep over UDP, through the host
++// (session.h). From the Rage Wars port (wootbeer/trwrecomp).
+ //
+-// Each PC runs the whole game in the runtime's deterministic mode; at each
+-// sweep of the game's controller reads, each sends its own player's read
+-// (buttons and stick, after its own controls and mouse) for the read kDelay
+-// sweeps on, and waits for the others' for this one, so every game gets the
+-// same input at the same point and does the same thing.
++// Every PC runs the whole game. Each frame a PC sends its player's input for the
++// frame `delay` ahead and waits for the others' for this one, so every game gets
++// the same input. Every kHashEvery frames they compare a hash of the game's
++// memory and say so if it differs (a desync).
+ //
+-// Started from the launcher's Netplay (later): the host waits on a UDP port;
+-// the joiner says Hello, gets the host's settings back (Welcome), and once
+-// they've read them and accepted says Ready, and the games start. Or, for
+-// testing, GWG_NETPLAY=host:<udp port> (player 1) or
+-// join:<address>:<udp port>, at launch (GWG_NETPLAYERS: how many the host
+-// waits for, 2 by default). GWG_NETDELAY=<sweeps> sets the input delay.
++// Joining: Hello from the joiner, Welcome with the host's settings, Ready once
++// the player accepts them, then Start. With the input delay on Auto the host picks
++// the smallest that covers the players' pings.
+ //
+-// The input delay: the host picks a number of sweeps, or Auto. With Auto the
+-// joiner times Ping and Pong packets while it reads the host's settings and
+-// picks the smallest delay that covers half the round trip and its jitter.
++// Join codes (tools/matchmaker): both sides ask a STUN server for their outside
++// address and swap addresses through the service, then send to all of each
++// other's until one gets through. No game traffic goes through it.
+ //
+-// Join codes (tools/matchmaker): the host asks a STUN server what its UDP
+-// socket looks like from the internet, and gives that and its address on its
+-// own network to the join code service for a code. The joiner, with the
+-// code, gives its own and gets the host's; the host learns the joiner's by
+-// asking every so often. Then both send to all of the other's addresses
+-// (Punch from the host, Hello from the joiner) until one gets through. No
+-// game traffic goes through the service.
++// Everything a peer sends is checked before use: who it's from, its sizes and
++// frame numbers, the input's ranges. Names and chat are plain ASCII, short and
++// rate limited.
+ //
+-// Every kHashEvery sweeps both send a hash of the game's memory
+-// (sync_test.cpp) and a difference is reported once (a desync).
+-//
+-// Chat: a joiner's message goes to the host, which shows it and passes it on
+-// to the other joiners; the host's goes to each joiner. Each is sent again
+-// every kChatResend until its ChatAck comes, and known by its sender's port
+-// and number so a second copy isn't shown.
+-//
+-// What a peer can send is checked before use: a joiner is known by an id
+-// only it and the host have (never passed on); a port's reads only from its
+-// own player; reads only for sweeps not yet played and not far ahead; every
+-// value made sane (the stick finite and in range, the host's settings ones
+-// the menus offer); names, version labels and chat text printable ASCII and
+-// short; chat rate-limited per player on every PC.
++// For testing without the lobby: GWG_NETPLAY=host:<port> or
++// join:<address>:<port>, GWG_NETPLAYERS and GWG_NETDELAY.
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+@@ -82,6 +60,7 @@ static constexpr socket_t kNoSocket = -1;
+ #endif
+ 
+ #include "http.h"
++#include "chat_overlay.h"
+ #include "messages.h"
+ #include "session.h"
+ #include "settings.h"
+@@ -97,7 +76,10 @@ namespace {
+     constexpr auto kTimeout = std::chrono::seconds(20);
+     constexpr double kSweepMs = 1000.0 / 60.0; // the game updates its controllers once a frame, 60 a second
+     constexpr double kMarginMs = 8.0;
+-    constexpr uint32_t kMaxDelay = 8;
++    // A player can be behind by the sweeps of two delays and two more: kResend
++    // has to cover them, or a read lost in a dropout is never sent again.
++    constexpr uint32_t kMaxDelay = 7;
++    static_assert(2 * kMaxDelay + 2 <= kResend);
+     constexpr int kMaxPlayers = 4;
+ 
+     enum PacketType : uint32_t {
+@@ -169,7 +151,6 @@ namespace {
+     uint64_t joiner_id = 0;     // the joiner's, made up when it joins
+     uint64_t host_token = 0;    // the joiner: the host's token for it (its Welcome's)
+     bool alone = false;        // the joiner: the host is gone, so everyone is (playing on alone)
+-    std::atomic<bool> holding_screen{ false }; // waiting for another player's input
+     uint32_t game_version = 0; // a hash of the version string
+     std::string version_label;  // "0.1.7 (online-11)", told to a player on another one
+     mgnet::VersionParts version_parts;
+@@ -180,10 +161,8 @@ namespace {
+     int env_players = 0;       // GWG_NETPLAYERS's host: start once this many are in
+     uint32_t delay = 3;
+     uint32_t delay_choice = 0;  // the host's: sweeps, 0 Auto
+-    uint32_t welcome_delay = 0; // the joiner: the host's choice
+     Peer peers[kMaxPlayers];
+     uint32_t dropped[kMaxPlayers] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+-    uint32_t newest_read[kMaxPlayers] = {}; // the host: the latest sweep each port's reads came for, + 1
+ 
+     // The lobby's players as the host sends them (Roster), for a joiner's
+     // window and its chat's names.
+@@ -225,7 +204,7 @@ namespace {
+     };
+     std::mutex chat_mutex;
+     std::vector<ChatOut> chat_out;
+-    uint32_t next_chat_id = 1;
++    uint32_t next_chat_id = std::random_device{}(); // so another player on this port repeats none
+     std::set<std::pair<int, uint32_t>> chat_seen; // (port, id) shown already
+     std::vector<std::chrono::steady_clock::time_point> chat_times[kMaxPlayers]; // taken, by whose
+     struct ChatPending {
+@@ -254,8 +233,14 @@ namespace {
+     std::string code;              // the host's, once got
+     std::string code_token;        // the host's, to ask who joined and to close it
+     std::string code_note;         // the host: how getting a code went
+-    std::vector<sockaddr_in> candidates; // addresses to try: the host's (joiner), the joiners' (host)
+-    std::chrono::steady_clock::time_point last_punch, last_code_poll;
++    std::vector<sockaddr_in> candidates; // the joiner: the host's addresses to try
++    // The host: the joiners' addresses, and until when it sends to them.
++    struct Punching {
++        sockaddr_in to;
++        std::chrono::steady_clock::time_point until;
++    };
++    std::vector<Punching> punching;
++    std::chrono::steady_clock::time_point last_punch, last_code_poll, next_code_try;
+     std::shared_ptr<Asking> asking; // the host's "has anyone joined?"
+     socket_t sock = kNoSocket;
+ 
+@@ -733,7 +718,7 @@ namespace {
+             own_nickname = clean_nickname(ascii.c_str(), ascii.size());
+         }
+         if (const char* d = std::getenv("GWG_NETDELAY"); d != nullptr && d[0] != '\0') {
+-            delay = (uint32_t)std::max(1, std::atoi(d));
++            delay = (uint32_t)std::clamp(std::atoi(d), 1, (int)kMaxDelay);
+         }
+         delay_choice = delay; // the host's, fixed
+         if (!open_socket(mode, address, port)) {
+@@ -776,6 +761,31 @@ namespace {
+         return packet;
+     }
+ 
++    // The first sweep, from this one on, that the host has no read of `port`'s for.
++    uint32_t first_missing(int port) {
++        uint32_t at = sweep;
++        while (remote_reads[port].count(at) != 0) {
++            at++;
++        }
++        return at;
++    }
++
++    // The host: a joiner's latest reads, to another. Rebuilt from the host's own
++    // list, so everyone plays with the same ones and a lost one is sent again.
++    void pass_on(int from, Peer& to) {
++        Packet packet = peers[from].last_input;
++        packet.sender = 0;
++        const uint32_t end = dropped[from] != UINT32_MAX ? dropped[from] : first_missing(from);
++        packet.first = end >= kResend ? end - kResend : 0;
++        packet.count = end - packet.first;
++        for (uint32_t i = 0; i < (uint32_t)kResend; i++) {
++            auto found = remote_reads[from].find(packet.first + i);
++            packet.reads[i] = i < packet.count && found != remote_reads[from].end() ? found->second : PortRead{};
++        }
++        std::copy(std::begin(dropped), std::end(dropped), std::begin(packet.dropped));
++        send_to(packet, to);
++    }
++
+     // Each sweep (and while waiting): the joiner's reads to the host; the
+     // host's to each joiner, with every other joiner's latest passed on.
+     void send_inputs() {
+@@ -794,11 +804,7 @@ namespace {
+             send_to(mine, peer);
+             for (int from = 1; from < player_count; from++) {
+                 if (from != to && peers[from].has_input) {
+-                    Packet passed = peers[from].last_input;
+-                    for (int port = 0; port < kMaxPlayers; port++) {
+-                        passed.dropped[port] = dropped[port];
+-                    }
+-                    send_to(passed, peer);
++                    pass_on(from, peer);
+                 }
+             }
+         }
+@@ -865,12 +871,9 @@ namespace {
+         return sorted;
+     }
+ 
+-    // Auto (the host, at Start): the sweeps a read needs to reach every
+-    // other player in time, at the game's pace (a sweep each kSweepMs). A
+-    // joiner's reads reach another joiner through the host: half of each
+-    // one's usual round trip, plus how much the round trips vary, plus a
+-    // margin (and half a sweep for the host passing them on). 3 if no Pong
+-    // came back.
++    // Auto: the frames an input needs to reach every other player in time. Half of
++    // both players' round trips (joiners reach each other through the host), how
++    // much those vary, and a margin. 3 if no Pong came back.
+     uint32_t auto_delay() {
+         std::vector<double> halves;
+         double jitter = 0.0;
+@@ -962,38 +965,48 @@ namespace {
+         });
+     }
+ 
+-    // What `s` looks like from the internet, from a STUN server ("-" if no
+-    // answer in about a second and a half). Other packets that come in
+-    // meanwhile are dropped (Hellos are sent again).
+-    std::string stun_address(socket_t s) {
++    // STUN servers' addresses: they tell a socket how it looks from the internet.
++    std::vector<sockaddr_storage> stun_servers() {
+         std::vector<std::pair<std::string, std::string>> servers = { { "stun.l.google.com", "19302" }, { "stun.cloudflare.com", "3478" } };
+         // GWG_STUN=<address>:<port>, for testing, instead.
+         if (const char* test = std::getenv("GWG_STUN"); test != nullptr && std::strchr(test, ':') != nullptr) {
+             std::string t = test;
+             servers = { { t.substr(0, t.rfind(':')), t.substr(t.rfind(':') + 1) } };
+         }
+-        uint8_t request[20] = {};
+-        request[1] = 0x01; // Binding Request, no attributes
+-        uint32_t cookie = htonl(kStunCookie);
+-        std::memcpy(request + 4, &cookie, 4);
+-        std::random_device random;
+-        for (int i = 8; i < 20; i++) {
+-            request[i] = (uint8_t)(random() & 0xFF);
+-        }
+-        std::vector<sockaddr_storage> asked; // an answer counts only from these
++        std::vector<sockaddr_storage> addresses;
+         for (auto& server : servers) {
+             addrinfo hints{};
+             hints.ai_family = AF_INET;
+             hints.ai_socktype = SOCK_DGRAM;
+             addrinfo* found = nullptr;
+             if (getaddrinfo(server.first.c_str(), server.second.c_str(), &hints, &found) == 0 && found != nullptr) {
+-                sendto(s, reinterpret_cast<const char*>(request), sizeof(request), 0, found->ai_addr, (int)found->ai_addrlen);
+                 sockaddr_storage a{};
+                 std::memcpy(&a, found->ai_addr, std::min(sizeof(a), (size_t)found->ai_addrlen));
+-                asked.push_back(a);
++                addresses.push_back(a);
+                 freeaddrinfo(found);
+             }
+         }
++        return addresses;
++    }
++
++    // What `s` looks like from the internet ("-" if none of the servers answers
++    // in a second and a half). Other packets that come in meanwhile are dropped
++    // (Hellos are sent again).
++    std::string stun_address(socket_t s, const std::vector<sockaddr_storage>& asked) {
++        uint8_t request[20] = {};
++        request[1] = 0x01; // Binding Request, no attributes
++        uint32_t cookie = htonl(kStunCookie);
++        std::memcpy(request + 4, &cookie, 4);
++        std::random_device random;
++        for (int i = 8; i < 20; i++) {
++            request[i] = (uint8_t)(random() & 0xFF);
++        }
++        if (asked.empty()) {
++            return "-";
++        }
++        for (const sockaddr_storage& to : asked) {
++            sendto(s, reinterpret_cast<const char*>(request), sizeof(request), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(sockaddr_in));
++        }
+         auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+         while (std::chrono::steady_clock::now() < until) {
+             uint8_t reply[600];
+@@ -1056,16 +1069,32 @@ namespace {
+ 
+     // Getting a join code (the host) or the host's addresses (the joiner),
+     // on a thread of its own: the STUN request (the socket is this thread's
+-    // until `stunned`), then the service. The UI's thread takes the result.
++    // while `stunning`), then the service. The UI's thread takes the result.
+     struct Getting {
+         std::mutex mutex;
+-        bool stunned = false;
++        bool stunning = false;  // the thread is using the socket
++        bool cancelled = false; // the socket may be gone
+         bool done = false;
+         bool ok = false;
+         std::string body;  // the service's answer
+         std::string error; // why not, for the player
+     };
+ 
++    // The service's answer to a host: "CODE TOKEN".
++    bool parse_code(const std::string& body, std::string& got_code, std::string& token) {
++        const size_t space = body.find(' ');
++        if (space == std::string::npos) {
++            return false;
++        }
++        got_code = body.substr(0, space);
++        token = body.substr(space + 1);
++        while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) {
++            token.pop_back();
++        }
++        return mgnet::looks_like_code(got_code) && !token.empty() && token.size() <= 32 &&
++            std::all_of(token.begin(), token.end(), [](char c) { return std::isalnum((unsigned char)c) != 0; });
++    }
++
+     void start_getting(bool hosting, const std::string& joining_code) {
+         auto job = std::make_shared<Getting>();
+         getting = job;
+@@ -1075,18 +1104,37 @@ namespace {
+         std::string listed = hosting && host_public ? "&public=1&name=" + mgnet::http::escape(host_name) : "";
+         std::string label = version_label;
+         std::thread([job, s, base, version, hosting, joining_code, listed, label] {
+-            std::string addr = stun_address(s);
++            const std::vector<sockaddr_storage> servers = stun_servers(); // can take long: not with the socket
++            {
++                std::lock_guard lock{ job->mutex };
++                if (job->cancelled) {
++                    return;
++                }
++                job->stunning = true;
++            }
++            std::string addr = stun_address(s, servers);
+             std::string local = local_address(s);
+             {
+                 std::lock_guard lock{ job->mutex };
+-                job->stunned = true;
++                job->stunning = false;
++                if (job->cancelled) {
++                    return;
++                }
+             }
+             std::string url = base + (hosting ? "/host?" : "/join?code=" + mgnet::http::escape(joining_code) + "&") +
+                 "addr=" + mgnet::http::escape(addr) + "&local=" + mgnet::http::escape(local) + "&v=" + version + "&vn=" +
+                 mgnet::http::escape(label) + listed;
+             std::string body;
+             bool ok = mgnet::http::get(url, body);
+-            std::lock_guard lock{ job->mutex };
++            std::unique_lock lock{ job->mutex };
++            if (job->cancelled) { // started or stopped meanwhile: nobody needs the code
++                lock.unlock();
++                std::string unused_code, token;
++                if (hosting && ok && parse_code(body, unused_code, token)) {
++                    mgnet::http::get(base + "/close?code=" + unused_code + "&token=" + token, body);
++                }
++                return;
++            }
+             job->done = true;
+             job->ok = ok;
+             job->body = body;
+@@ -1096,7 +1144,7 @@ namespace {
+                                                  : "The host has a different version of the game. Everyone needs the same one.";
+                 }
+                 else if (body.rfind("no game", 0) == 0) {
+-                    job->error = "No game with that join code. Check it with the host (codes last 15 minutes).";
++                    job->error = "No game with that join code. Check it with the host.";
+                 }
+                 else if (body.rfind("full", 0) == 0) {
+                     job->error = "That game is full.";
+@@ -1105,17 +1153,33 @@ namespace {
+                     job->error = "Couldn't reach the join code service. Check your internet connection, or join by address.";
+                 }
+             }
+-            net_log("join code service: %s (%s, us %s / %s)", ok ? "answered" : "no", hosting ? "hosting" : "joining", addr.c_str(), local.c_str());
++            net_log("join code service: %s (%s, our address %s, on the home network %s)", ok ? "answered" : "no",
++                hosting ? "hosting" : "joining", addr == "-" ? "unknown" : "found", local == "-" ? "unknown" : "found");
+         }).detach();
+     }
+ 
++    // Not waiting for the code any more: the thread leaves the socket alone from
++    // here on (it can be a second and a half) and closes a code it still gets.
++    void stop_getting() {
++        if (getting != nullptr) {
++            std::unique_lock lock{ getting->mutex };
++            getting->cancelled = true;
++            while (getting->stunning) {
++                lock.unlock();
++                std::this_thread::sleep_for(std::chrono::milliseconds(10));
++                lock.lock();
++            }
++        }
++        getting = nullptr;
++    }
++
+     // The thread is still using the socket.
+     bool stunning() {
+         if (getting == nullptr) {
+             return false;
+         }
+         std::lock_guard lock{ getting->mutex };
+-        return !getting->stunned;
++        return getting->stunning;
+     }
+ 
+     // A request whose answer doesn't matter much (has anyone joined; close
+@@ -1140,10 +1204,12 @@ namespace {
+         return job;
+     }
+ 
++    std::shared_ptr<Asking> closing; // the last close_code's
++
+     // The host's code is no longer needed (someone joined, or it stopped).
+     void close_code() {
+         if (!code.empty()) {
+-            ask(matchmaker() + "/close?code=" + code + "&token=" + mgnet::http::escape(code_token));
++            closing = ask(matchmaker() + "/close?code=" + code + "&token=" + mgnet::http::escape(code_token));
+         }
+         code.clear();
+         code_token.clear();
+@@ -1165,10 +1231,10 @@ namespace {
+         return 0;
+     }
+ 
+-    // A player is gone (quit, or nothing came for kTimeout): from the sweep
+-    // after the newest of their reads the host has (none of theirs can have
+-    // reached anyone after that, as only the host passes them on), every game
+-    // gives their port no input. The host says so in each packet.
++    // A player is gone (quit, or nothing came for kTimeout): from the first
++    // sweep the host has no read of theirs for, every game gives their port no
++    // input. (Nobody can be past it: only the host passes their reads on.) The
++    // host says so in each packet.
+     void drop_port(int port, bool quit) {
+         if (dropped[port] != UINT32_MAX) {
+             return;
+@@ -1176,8 +1242,14 @@ namespace {
+         Peer& peer = peers[port];
+         peer.lost = true;
+         peer.left = quit;
+-        dropped[port] = std::max(newest_read[port], sweep);
++        dropped[port] = first_missing(port);
+         net_log("player %d %s: no input for them from read sweep %u", port + 1, quit ? "left the game" : "was lost", dropped[port]);
++        if (!quit) {
++            Packet packet = input_packet(); // if they're still there, they play on alone
++            for (int i = 0; i < 3; i++) {
++                send_to(packet, peer);
++            }
++        }
+         bool others = false;
+         for (int p = 1; p < player_count; p++) {
+             others |= dropped[p] == UINT32_MAX;
+@@ -1234,7 +1306,6 @@ namespace {
+             uint64_t at = (uint64_t)packet.first + i;
+             if (at >= sweep && at < (uint64_t)sweep + kReadsAhead) {
+                 remote_reads[port].emplace((uint32_t)at, sane_read(packet.reads[i]));
+-                newest_read[port] = std::max(newest_read[port], (uint32_t)at + 1);
+             }
+         }
+         if (packet.hash_sweep != UINT32_MAX && packet.hash_sweep % kHashEvery == 0 &&
+@@ -1313,6 +1384,7 @@ namespace {
+                 peer.len = from_len;
+                 peer.nickname = clean_nickname(reinterpret_cast<const char*>(packet.reads), 16);
+                 net_log("player %d connected", port + 1);
++                mgnet::set_muted(port, false); // (it may have been the last one's here)
+                 mgnet::chat_note(mgnet::player_name(port) + " joined.");
+             }
+             peers[port].last_heard = std::chrono::steady_clock::now();
+@@ -1382,12 +1454,7 @@ namespace {
+             // Straight on to the others.
+             for (int to = 1; to < player_count; to++) {
+                 if (to != port && peers[to].used && !peers[to].lost) {
+-                    Packet passed = packet;
+-                    passed.sender = 0;
+-                    for (int p = 0; p < kMaxPlayers; p++) {
+-                        passed.dropped[p] = dropped[p];
+-                    }
+-                    send_to(passed, peers[to]);
++                    pass_on(port, peers[to]);
+                 }
+             }
+             return;
+@@ -1396,6 +1463,35 @@ namespace {
+         }
+     }
+ 
++    // Start gives the ports out again, without those who weren't ready. `from`:
++    // the port each player had before (-1: nobody). Who was muted stays muted.
++    void move_mutes(const std::array<int, kMaxPlayers>& from) {
++        std::array<bool, kMaxPlayers> muted{};
++        for (int port = 0; port < kMaxPlayers; port++) {
++            muted[port] = mgnet::is_muted(port);
++        }
++        for (int port = 0; port < kMaxPlayers; port++) {
++            mgnet::set_muted(port, from[port] >= 0 && muted[from[port]]);
++        }
++    }
++
++    // A joiner's view of the same: the ready players keep their order. If the
++    // last roster doesn't add up, nobody stays muted rather than the wrong one.
++    std::array<int, kMaxPlayers> ports_before_start(int own_port) {
++        std::array<int, kMaxPlayers> from;
++        from.fill(-1);
++        int next = 0;
++        for (int port = 0; port < kMaxPlayers; port++) {
++            if (port == 0 || port == own_port || (roster.used[port] && roster.ready[port])) {
++                from[next++] = port;
++            }
++        }
++        if (next != player_count) {
++            from.fill(-1);
++        }
++        return from;
++    }
++
+     void receive_as_joiner(Packet& packet, const sockaddr_storage& from, socklen_t from_len) {
+         Peer& host = peers[0];
+         bool from_host = host.used && (same_address(host.addr, from) || (welcomed && is_candidate(from)));
+@@ -1406,7 +1502,7 @@ namespace {
+             std::memcpy(&host.addr, &from, from_len);
+             host.len = from_len;
+             from_host = true;
+-            net_log("reached the host at %s", address_text(reinterpret_cast<const sockaddr_in&>(from)).c_str());
++            net_log("reached the host");
+         }
+         if (!from_host || (packet.port == (uint32_t)local && packet.type == Input)) {
+             return;
+@@ -1444,7 +1540,6 @@ namespace {
+                 host_token = packet.sender;
+                 local = (int)packet.assigned;
+                 welcome_settings = mgnet::sane_settings(packet.settings);
+-                welcome_delay = packet.first;
+                 welcomed = true;
+                 save_bytes.assign(welcome_settings.save_size, 0);
+                 save_chunks.assign((welcome_settings.save_size + kSaveChunk - 1) / kSaveChunk, false);
+@@ -1487,6 +1582,7 @@ namespace {
+                     lobby_error = "The host's settings changed after you joined. Join again to see the new ones.";
+                     return;
+                 }
++                const int own_port = local;
+                 local = (int)packet.assigned;
+                 player_count = (int)packet.players;
+                 delay = std::clamp(packet.first, 1u, kMaxDelay);
+@@ -1495,6 +1591,7 @@ namespace {
+                 for (int port = 0; port < kMaxPlayers; port++) {
+                     port_names[port] = port < player_count ? clean_nickname(names.names[port], 16) : "";
+                 }
++                move_mutes(ports_before_start(own_port));
+                 lobby = mgnet::Lobby::Go;
+             }
+             return;
+@@ -1533,6 +1630,7 @@ namespace {
+                     if (port == local || got.used[port] == before.used[port]) {
+                         continue;
+                     }
++                    mgnet::set_muted(port, false);
+                     const std::string who = clean_nickname((got.used[port] ? got : before).names[port], 16);
+                     mgnet::chat_note((who.empty() ? "Player " + std::to_string(port + 1) : who) +
+                         (got.used[port] ? " joined." : " left."));
+@@ -1555,6 +1653,7 @@ namespace {
+             receive_chat_ack(packet, 0);
+             return;
+         case Input:
++            host.started |= packet.port == 0; // (the host passes the others' on before its own)
+             take_reads((int)packet.port, packet);
+             // The host gave up on this player: they're on their own now.
+             if (packet.dropped[local] != UINT32_MAX && enabled) {
+@@ -1629,12 +1728,9 @@ namespace {
+             "entirely. Quit and start a new online session.", 30);
+     }
+ 
+-    // Every so often each game's hash and place, compared with the others'.
+-    // A difference is reported once (a desync: what players see can differ
+-    // from then on, and they choose whether to go on). After one, a player
+-    // whose game is somewhere else entirely (another mode or arena) for
+-    // kApartChecks checks in a row is reported again, more plainly; nothing
+-    // is ended either way.
++    // Compares the games' hashes. A difference is reported once; a player whose
++    // game is in another mode or arena for kApartChecks checks is reported again,
++    // more plainly. Neither ends the session.
+     void check_hashes() {
+         for (int port = 0; port < kMaxPlayers; port++) {
+             for (auto it = remote_hashes[port].begin(); it != remote_hashes[port].end();) {
+@@ -1692,6 +1788,9 @@ namespace {
+     }
+ 
+     void start_joiners() {
++        std::array<int, kMaxPlayers> from;
++        from.fill(-1);
++        from[0] = 0;
+         Peer kept[kMaxPlayers];
+         kept[0] = peers[0];
+         int next = 1;
+@@ -1701,6 +1800,7 @@ namespace {
+                 continue;
+             }
+             if (peer_ready(peer)) {
++                from[next] = port;
+                 kept[next++] = peer;
+             }
+             else {
+@@ -1712,6 +1812,7 @@ namespace {
+         }
+         player_count = next;
+         set_port_names();
++        move_mutes(from);
+     }
+ }
+ 
+@@ -1848,7 +1949,7 @@ bool mgnet::join(const std::string& address, uint16_t port, std::string& error)
+     last_hello = lobby_started - std::chrono::seconds(1);
+     typed_address = true;
+     joiner_id = new_joiner_id();
+-    net_log("joining %s, UDP port %u", address.c_str(), (unsigned)port);
++    net_log("joining by address, UDP port %u", (unsigned)port);
+     return true;
+ }
+ 
+@@ -1979,16 +2080,8 @@ namespace {
+                 lock.unlock();
+                 getting = nullptr;
+                 if (local == 0) {
+-                    // "CODE TOKEN"
+-                    size_t space = body.find(' ');
+-                    std::string got_code = ok && space != std::string::npos ? body.substr(0, space) : "";
+-                    std::string token = ok && space != std::string::npos ? body.substr(space + 1) : "";
+-                    while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) {
+-                        token.pop_back();
+-                    }
+-                    bool token_ok = !token.empty() && token.size() <= 32 &&
+-                        std::all_of(token.begin(), token.end(), [](char c) { return std::isalnum((unsigned char)c) != 0; });
+-                    if (mgnet::looks_like_code(got_code) && token_ok) {
++                    std::string got_code, token;
++                    if (ok && parse_code(body, got_code, token)) {
+                         code = got_code;
+                         code_token = token;
+                         code_note.clear();
+@@ -1997,6 +2090,7 @@ namespace {
+                     else {
+                         code_note = (error.empty() ? std::string("The join code service gave an answer that isn't a code.") : error) +
+                             " Players can still join by address.";
++                        next_code_try = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                     }
+                 }
+                 else if (!ok) {
+@@ -2007,11 +2101,7 @@ namespace {
+                 else {
+                     candidates = parse_candidates(body);
+                     lobby_started = std::chrono::steady_clock::now(); // the 30 s from here
+-                    std::string list;
+-                    for (const sockaddr_in& a : candidates) {
+-                        list += " " + address_text(a);
+-                    }
+-                    net_log("the host's addresses:%s", list.c_str());
++                    net_log("the host: %u addresses to try", (unsigned)candidates.size());
+                     if (candidates.empty()) {
+                         lobby = mgnet::Lobby::Failed;
+                         lobby_error = "The host's game has no address to reach it by.";
+@@ -2030,18 +2120,42 @@ namespace {
+     void poll_host_lobby(std::chrono::steady_clock::time_point now) {
+         // By join code: who has joined (a line each), and a way in for them;
+         // timing each joiner.
++        if (code.empty() && getting == nullptr && !code_note.empty() && now >= next_code_try) {
++            start_getting(true, "");
++        }
+         if (!code.empty()) {
+             if (asking != nullptr) {
+                 std::unique_lock lock{ asking->mutex };
+                 if (asking->done) {
+-                    if (asking->ok && asking->body.rfind("waiting", 0) != 0) {
+-                        candidates = parse_candidates(asking->body);
+-                    }
++                    const bool ok = asking->ok;
++                    const std::string body = asking->body;
+                     lock.unlock();
+                     asking = nullptr;
++                    if (ok && body.rfind("waiting", 0) != 0) {
++                        for (const sockaddr_in& a : parse_candidates(body)) {
++                            const auto same = [&](const Punching& b) {
++                                return b.to.sin_port == a.sin_port && b.to.sin_addr.s_addr == a.sin_addr.s_addr;
++                            };
++                            if (punching.size() < 256 && std::none_of(punching.begin(), punching.end(), same)) {
++                                punching.push_back({ a, now + std::chrono::seconds(60) });
++                            }
++                        }
++                    }
++                    else if (!ok && body.rfind("no game", 0) == 0) {
++                        // Too long without a poll (the app was in the background): another code.
++                        net_log("the join code ran out: getting another");
++                        code.clear();
++                        code_token.clear();
++                        code_note = "Getting another join code...";
++                        start_getting(true, "");
++                        return;
++                    }
+                 }
+             }
+-            if (asking == nullptr && now - last_code_poll >= std::chrono::milliseconds(1000)) {
++            // Less often after ten minutes (the service's free
++            // plan counts the requests).
++            const auto every = std::chrono::seconds(now - lobby_started > std::chrono::minutes(10) ? 5 : 2);
++            if (asking == nullptr && now - last_code_poll >= every) {
+                 int players = 1;
+                 for (int port = 1; port < kMaxPlayers; port++) {
+                     players += peers[port].used ? 1 : 0;
+@@ -2050,9 +2164,11 @@ namespace {
+                     "&players=" + std::to_string(players));
+                 last_code_poll = now;
+             }
+-            if (!candidates.empty() && now - last_punch >= std::chrono::milliseconds(100)) {
+-                for (const sockaddr_in& a : candidates) {
+-                    send_control(Punch, reinterpret_cast<const sockaddr_storage*>(&a), sizeof(a));
++            if (now - last_punch >= std::chrono::milliseconds(100)) {
++                for (const Punching& p : punching) {
++                    if (now < p.until) {
++                        send_control(Punch, reinterpret_cast<const sockaddr_storage*>(&p.to), sizeof(p.to));
++                    }
+                 }
+                 last_punch = now;
+             }
+@@ -2140,10 +2256,10 @@ namespace {
+                 send_control(Ready, peers[0]);
+                 last_ready = now;
+             }
+-            if (now - peers[0].last_heard > std::chrono::seconds(20)) {
+-                lobby = mgnet::Lobby::Failed;
+-                lobby_error = "The host stopped answering.";
+-            }
++        }
++        if (welcomed && lobby != mgnet::Lobby::Failed && now - peers[0].last_heard > std::chrono::seconds(20)) {
++            lobby = mgnet::Lobby::Failed;
++            lobby_error = "The host stopped answering.";
+         }
+     }
+ }
+@@ -2218,10 +2334,6 @@ bool mgnet::kick(int port) {
+     return true;
+ }
+ 
+-bool mgnet::was_kicked() {
+-    return kicked;
+-}
+-
+ void mgnet::request_leave() {
+     leave_request = true;
+ }
+@@ -2279,12 +2391,7 @@ void mgnet::cancel() {
+     if (enabled) {
+         return; // the game is playing online
+     }
+-    // Not while the join code thread is still using the socket (about a
+-    // second and a half at most).
+-    while (stunning()) {
+-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+-    }
+-    getting = nullptr;
++    stop_getting();
+     if (sock != kNoSocket && lobby != Lobby::Idle) {
+         for (int port = 0; port < kMaxPlayers; port++) {
+             if (peers[port].used && port != local) {
+@@ -2295,6 +2402,7 @@ void mgnet::cancel() {
+     close_code();
+     code_note.clear();
+     candidates.clear();
++    punching.clear();
+     if (local == 0) {
+         mgnet::upnp::close();
+     }
+@@ -2308,7 +2416,6 @@ void mgnet::cancel() {
+         save_chunks.clear();
+         save_done = false;
+     }
+-    welcome_delay = 0;
+     version_note.clear();
+     roster = RosterData{};
+     newcomer_times.clear();
+@@ -2330,6 +2437,7 @@ void mgnet::begin() {
+     mgnet::use_settings(local == 0 ? session_settings() : welcome_settings);
+     lobby = Lobby::Idle;
+     enabled = true;
++    stop_getting();
+     close_code();
+     net_log("player %d of %d, input delay %u", local + 1, player_count, delay);
+     if (local != 0) {
+@@ -2447,10 +2555,6 @@ uint32_t mgnet::input_delay() {
+     return delay;
+ }
+ 
+-uint32_t mgnet::host_delay_choice() {
+-    return welcome_delay;
+-}
+-
+ void mgnet::set_delay_choice(uint32_t sweeps) {
+     delay_choice = std::min(sweeps, kMaxDelay);
+     if (delay_choice != 0) {
+@@ -2473,14 +2577,6 @@ int mgnet::ping_ms() {
+     return worst;
+ }
+ 
+-float mgnet::sweep_ms() {
+-    return (float)kSweepMs;
+-}
+-
+-bool mgnet::screen_held() {
+-    return holding_screen.load();
+-}
+-
+ void mgnet::shutdown() {
+     if (!enabled || sock == kNoSocket) {
+         return;
+@@ -2492,6 +2588,27 @@ void mgnet::shutdown() {
+             }
+         }
+     }
++    if (local == 0) {
++        mgnet::upnp::close();
++    }
++    finish_closing();
++}
++
++// The program may end next: a moment for the code and the router's port to go.
++void mgnet::finish_closing() {
++    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
++    const auto busy = [] {
++        if (closing != nullptr) {
++            std::lock_guard lock{ closing->mutex };
++            if (!closing->done) {
++                return true;
++            }
++        }
++        return mgnet::upnp::closing();
++    };
++    while (busy() && std::chrono::steady_clock::now() < until) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    }
+ }
+ 
+ bool mgnet::active() {
+@@ -2516,10 +2633,6 @@ bool mgnet::send_chat(const std::string& text) {
+     return true;
+ }
+ 
+-bool mgnet::host_gone() {
+-    return enabled && local != 0 && alone;
+-}
+-
+ int mgnet::local_port() {
+     check();
+     return local;
+@@ -2647,9 +2760,10 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+                 missing = port;
+             }
+         }
+-        // (A joiner's game that hasn't been heard from yet may still be
+-        // starting up: three times as long for them.)
+-        auto limit = local == 0 && missing > 0 && !peers[missing].started ? 3 * kTimeout : kTimeout;
++        // (A game that hasn't been heard from yet may still be starting up:
++        // three times as long for it.)
++        const int slow = local == 0 ? missing : 0;
++        auto limit = slow >= 0 && !peers[slow].started ? 3 * kTimeout : kTimeout;
+         static auto last_status = started;
+         if (now - started > std::chrono::milliseconds(500) && now - last_status >= std::chrono::milliseconds(250)) {
+             publish_status(missing, std::chrono::duration<double>(now - started).count(),
+@@ -2663,10 +2777,11 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+                 started = now;
+                 continue;
+             }
+-            if (missing == 0 || now - peers[0].last_heard > kTimeout || now - started > 2 * kTimeout) {
++            // Another joiner's reads are missing: the host gives up on them in
++            // its own time (two whose games never start take it twice 60 s).
++            if (missing == 0 || now - peers[0].last_heard > kTimeout || now - started > 7 * kTimeout) {
+                 lose_host(false);
+                 waiting_shown = false;
+-                holding_screen = false;
+                 break;
+             }
+         }
+@@ -2678,7 +2793,6 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+         // connection): the overlay does, from the status.
+         if (!waiting_shown && now - started > std::chrono::seconds(1)) {
+             waiting_shown = true;
+-            holding_screen = true;
+         }
+         // The game's frames stop while it waits; the screen is shown again
+         // so the message is seen, and the menu can be used.
+@@ -2694,14 +2808,12 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+     }
+     if (waiting_shown) {
+         waiting_shown = false;
+-        holding_screen = false;
+         publish_status(-1, 0, 0);
+     }
+     else if (sweep % 30 == 0) {
+         publish_status(-1, 0, 0);
+     }
+-    mgnet::message_tick();
+-    mgnet::chat_tick();
++    mgnet::overlay_tick();
+ 
+     // Ports with nobody on them don't answer; a player who's gone answers
+     // with nothing pressed.
+diff --git a/tools/netplay/session.h b/tools/netplay/session.h
+index a95a9f1..e416cbe 100644
+--- a/tools/netplay/session.h
++++ b/tools/netplay/session.h
+@@ -31,8 +31,6 @@ namespace mgnet {
+     bool active();
+     // This PC's player's controller port (0 hosting).
+     int local_port();
+-    // A joiner whose host is gone (left or lost): it plays on alone.
+-    bool host_gone();
+     // One sweep of the game's controller reads: hands over this player's read
+     // and fills `out` with every port's for this sweep, waiting for the
+     // others' if they haven't come.
+@@ -83,8 +81,6 @@ namespace mgnet {
+     // The host: removes a player (in the lobby, or dropped in the game) and
+     // keeps them out for this session. False if there's nobody there.
+     bool kick(int port);
+-    // The joiner: the host removed it.
+-    bool was_kicked();
+     // This player is quitting (any thread): the others are told at once.
+     void request_leave();
+     std::string lobby_error_text();
+@@ -95,11 +91,11 @@ namespace mgnet {
+     bool joiner_accepted();
+     void cancel();
+     void begin();
+-    // The game is waiting for another player's input: the screen is shown
+-    // again as it was, with the message over it.
+-    bool screen_held();
+     // Quitting: tells the others, who play on without this player.
+     void shutdown();
++    // Before the program ends: waits (2 s at most) for the join code and the
++    // router's port to be closed.
++    void finish_closing();
+     struct Player {
+         int port;
+         std::string name;
+@@ -141,9 +137,7 @@ namespace mgnet {
+     uint32_t input_delay();
+     // The host's input delay, in controller reads; 0 Auto. Before hosting.
+     void set_delay_choice(uint32_t sweeps);
+-    uint32_t host_delay_choice();
+     int ping_ms();
+-    float sweep_ms();
+     // Chat: a message to every player, through the host; false if there's
+     // nobody to send it to.
+     bool send_chat(const std::string& text);
+diff --git a/tools/netplay/settings.cpp b/tools/netplay/settings.cpp
+index dae763b..3f3a1c8 100644
+--- a/tools/netplay/settings.cpp
++++ b/tools/netplay/settings.cpp
+@@ -2,11 +2,9 @@
+ #include "settings.h"
+ 
+ #include <algorithm>
+-#include <atomic>
+ #include <cstdio>
+ 
+ namespace {
+-    std::atomic<bool> in_use{ false };
+     mgnet::SharedSettings own{};
+     mgnet::SharedSettings session{};
+ }
+@@ -36,7 +34,6 @@ mgnet::SharedSettings mgnet::sane_settings(const SharedSettings& in) {
+ 
+ void mgnet::use_settings(const SharedSettings& settings) {
+     session = sane_settings(settings);
+-    in_use = true;
+ }
+ 
+ bool mgnet::same_settings(const SharedSettings& a, const SharedSettings& b) {
+@@ -61,10 +58,6 @@ std::string mgnet::describe_settings(const SharedSettings& s) {
+     return text;
+ }
+ 
+-bool mgnet::settings_in_use() {
+-    return in_use;
+-}
+-
+ const mgnet::SharedSettings& mgnet::session_settings_in_use() {
+     return session;
+ }
+diff --git a/tools/netplay/settings.h b/tools/netplay/settings.h
+index e40984f..b01b96f 100644
+--- a/tools/netplay/settings.h
++++ b/tools/netplay/settings.h
+@@ -4,13 +4,9 @@
+ #include <cstdint>
+ #include <string>
+ 
+-// The settings that change what the game does, so every PC in a session must
+-// have the same (settings.cpp): the host's, sent in its Welcome and Start.
+-// For Geometry Wars: Galaxies that's the game's 16:9 mode (the Wii's
+-// widescreen setting) and how wide the playfield's lens is, and the save every
+-// game starts from (sent after the Welcome). Hacks and the intro skip are off
+-// for everyone in a session; everything else (the picture, sound, controls)
+-// stays each player's.
++// The host's settings that everyone needs the same: the game's 16:9 mode, the
++// playfield's width and the save. Picture, sound and controls stay each
++// player's own. Hacks are off for everyone.
+ namespace mgnet {
+     struct SharedSettings {
+         uint32_t widescreen = 1;     // the game's 16:9 mode
+@@ -30,7 +26,6 @@ namespace mgnet {
+     bool same_settings(const SharedSettings& a, const SharedSettings& b);
+     // For the joiner's prompt and the log.
+     std::string describe_settings(const SharedSettings& settings);
+-    bool settings_in_use();
+     const SharedSettings& session_settings_in_use();
+ }
+ 
+diff --git a/tools/netplay/upnp.cpp b/tools/netplay/upnp.cpp
+index b3f0116..9e48659 100644
+--- a/tools/netplay/upnp.cpp
++++ b/tools/netplay/upnp.cpp
+@@ -6,6 +6,7 @@
+ #include "upnp.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cctype>
+ #include <chrono>
+ #include <cstdio>
+@@ -22,6 +23,7 @@
+ #include <ws2tcpip.h>
+ using socket_t = SOCKET;
+ static constexpr socket_t kNoSocket = INVALID_SOCKET;
++static constexpr int kSendFlags = 0;
+ #else
+ #include <arpa/inet.h>
+ #include <netdb.h>
+@@ -31,6 +33,11 @@ static constexpr socket_t kNoSocket = INVALID_SOCKET;
+ #include <unistd.h>
+ using socket_t = int;
+ static constexpr socket_t kNoSocket = -1;
++#ifdef MSG_NOSIGNAL
++static constexpr int kSendFlags = MSG_NOSIGNAL; // a router hanging up is no reason to die
++#else
++static constexpr int kSendFlags = 0;
++#endif
+ #endif
+ 
+ namespace {
+@@ -40,6 +47,10 @@ namespace {
+     bool mapped = false;
+     uint16_t mapped_port = 0;
+     std::string control_url, service_type;
++    std::atomic<int> working = 0; // threads talking to the router
++    struct Working { // (counted from before the thread starts)
++        ~Working() { --working; }
++    };
+     int generation = 0; // a newer open() or close() makes an older answer moot
+ 
+     void close_socket(socket_t s) {
+@@ -135,7 +146,7 @@ namespace {
+         }
+         std::string request = method + " " + u.path + " HTTP/1.0\r\nHost: " + u.host + ":" + u.port + "\r\n" + extra_headers +
+             "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+-        if (send(s, request.data(), (int)request.size(), 0) != (int)request.size()) {
++        if (send(s, request.data(), (int)request.size(), kSendFlags) != (int)request.size()) {
+             close_socket(s);
+             return false;
+         }
+@@ -311,7 +322,9 @@ void mgnet::upnp::open(uint16_t port, const std::string& local_ip) {
+         job = ++generation;
+         status_text.clear();
+     }
++    ++working;
+     std::thread([job, port, local_ip] {
++        Working until_done;
+         std::vector<std::string> routers;
+         const char* test = std::getenv("BTGA_UPNP");
+         if (test != nullptr && test[0] != '\0') {
+@@ -330,12 +343,12 @@ void mgnet::upnp::open(uint16_t port, const std::string& local_ip) {
+                 return soap(control, type, "AddPortMapping",
+                     "<NewRemoteHost></NewRemoteHost><NewExternalPort>" + p + "</NewExternalPort><NewProtocol>UDP</NewProtocol>"
+                     "<NewInternalPort>" + p + "</NewInternalPort><NewInternalClient>" + local_ip + "</NewInternalClient>"
+-                    "<NewEnabled>1</NewEnabled><NewPortMappingDescription>BattleTanx GA netplay</NewPortMappingDescription>"
++                    "<NewEnabled>1</NewEnabled><NewPortMappingDescription>Geometry Wars netplay</NewPortMappingDescription>"
+                     "<NewLeaseDuration>" + lease + "</NewLeaseDuration>", answer);
+             };
+             // Some routers only take mappings that don't expire.
+             if (!add("7200") && !add("0")) {
+-                std::fprintf(stderr, "[NET] UPnP: the router (%s) wouldn't forward UDP port %u\n", router.c_str(), (unsigned)port);
++                std::fprintf(stderr, "[NET] UPnP: the router wouldn't forward UDP port %u\n", (unsigned)port);
+                 continue;
+             }
+             std::string external;
+@@ -363,8 +376,7 @@ void mgnet::upnp::open(uint16_t port, const std::string& local_ip) {
+                     "<NewRemoteHost></NewRemoteHost><NewExternalPort>" + p + "</NewExternalPort><NewProtocol>UDP</NewProtocol>", answer);
+                 return;
+             }
+-            std::fprintf(stderr, "[NET] UPnP: UDP port %u forwarded by %s (outside address %s)\n", (unsigned)port, router.c_str(),
+-                external.empty() ? "unknown" : external.c_str());
++            std::fprintf(stderr, "[NET] UPnP: UDP port %u forwarded by the router\n", (unsigned)port);
+             if (!external.empty() && private_address(external)) {
+                 set_status(job, "Your router opened UDP port " + p + " for this game (UPnP), but it's behind another router or your "
+                     "internet provider's (its outside address is " + external + "): players over the internet may still not get through.");
+@@ -393,7 +405,9 @@ void mgnet::upnp::close() {
+         type = service_type;
+         port = mapped_port;
+     }
++    ++working;
+     std::thread([control, type, port] {
++        Working until_done;
+         std::string answer;
+         soap(control, type, "DeletePortMapping",
+             "<NewRemoteHost></NewRemoteHost><NewExternalPort>" + std::to_string(port) + "</NewExternalPort><NewProtocol>UDP</NewProtocol>",
+@@ -401,6 +415,10 @@ void mgnet::upnp::close() {
+     }).detach();
+ }
+ 
++bool mgnet::upnp::closing() {
++    return working != 0;
++}
++
+ std::string mgnet::upnp::status() {
+     std::lock_guard lock{ mutex };
+     return status_text;
+diff --git a/tools/netplay/upnp.h b/tools/netplay/upnp.h
+index 10669ce..4a8f8ff 100644
+--- a/tools/netplay/upnp.h
++++ b/tools/netplay/upnp.h
+@@ -13,6 +13,8 @@ namespace mgnet::upnp {
+     void open(uint16_t port, const std::string& local_ip);
+     // Takes the mapping away again (if there is one), also off the UI's thread.
+     void close();
++    // That request is still on its way.
++    bool closing();
+     // How it went, for the host's screen: "" while asking or if not tried.
+     std::string status();
+ }
+diff --git a/tools/netplay_compatibility.cpp b/tools/netplay_compatibility.cpp
+index e337b4c..8669f81 100644
+--- a/tools/netplay_compatibility.cpp
++++ b/tools/netplay_compatibility.cpp
+@@ -78,7 +78,7 @@ std::vector<std::unique_ptr<ModuleLibrary>> &PinnedModuleLibraries() {
+ Compatibility CheckCompatibility(const RuntimeConfig &config,
+                                  const GameMetadata &game) {
+   // The same game (its code's hash is below), whether translated ahead (a
+-  // module) or on the device while it runs: the two stay in step (PLAN.md).
++  // module) or on the device while it runs: the two stay in step.
+   std::string module = "game code";
+   if (config.module.kind != ModuleSource::Kind::None) {
+     const ModernGekkoModuleRequirements requirements = {
+diff --git a/tools/netplay_compatibility.hpp b/tools/netplay_compatibility.hpp
+index 9185427..c31b0f9 100644
+--- a/tools/netplay_compatibility.hpp
++++ b/tools/netplay_compatibility.hpp
+@@ -8,7 +8,7 @@
+ namespace moderngekko::frontend {
+ // Part of the version players see ("0.1.0 (online-11)"). Up by one when an
+ // older build can't play with this one.
+-inline constexpr int kNetplayFormat = 11;
++inline constexpr int kNetplayFormat = 12;
+ 
+ // What every player in a session needs the same, apart so that a player can be
+ // told which of them differs.
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index f61ee46..997c42e 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -378,6 +378,9 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+         ImGui::SetWindowFontScale(1.0f);
+         ImGui::TextDisabled("Give it to the other players: they type it under Join. "
+                             "Nobody sees anyone's address.");
++#ifdef __ANDROID__
++        ImGui::TextDisabled("Send it, then come back here: the lobby waits while the app is away.");
++#endif
+       }
+       if (options.listed)
+         ImGui::TextDisabled("Listed in the public games.");
+@@ -687,7 +690,7 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+     mgnet::set_host_save(ReadHostSave(own_wii));
+     std::uint32_t delay = 0;
+     if (options.buffer != "auto")
+-      delay = static_cast<std::uint32_t>(std::clamp(std::atoi(options.buffer.c_str()), 1, 8));
++      delay = static_cast<std::uint32_t>(std::clamp(std::atoi(options.buffer.c_str()), 1, 7));
+     mgnet::set_delay_choice(delay);
+     mgnet::set_public(options.listed, options.lobby_name.empty() ? options.nickname + "'s game"
+                                                                  : options.lobby_name);
+@@ -702,7 +705,7 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+     const bool ok = mgnet::looks_like_code(options.address)
+                         ? mgnet::join_by_code(options.address, error)
+                         : mgnet::join(options.address, options.port, error);
+-    std::cerr << "netplay: joining " << options.address << '\n';
++    std::cerr << "netplay: joining\n";
+     if (!ok) {
+       std::cerr << "netplay: " << error << '\n';
+       return finish(static_cast<int>(NetplayExitCode::HostUnavailable));
+@@ -714,6 +717,7 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
+     *played = false;
+   if (!RunLobbyWindow(runtime_config, options, &error)) {
+     mgnet::cancel();
++    mgnet::finish_closing();
+     return finish(error.empty() ? 0 : static_cast<int>(NetplayExitCode::Failed));
+   }
+   mgnet::begin();
+diff --git a/tools/settings_ui.cpp b/tools/settings_ui.cpp
+index 2f4c469..1c2d9a7 100644
+--- a/tools/settings_ui.cpp
++++ b/tools/settings_ui.cpp
+@@ -1121,7 +1121,7 @@ NetplayAction DrawNetplay(SettingsState &state, ConfigResult &config, const fs::
+     if (!automatic) {
+       Row("Buffer frames");
+       int frames = std::atoi(config.netplay_buffer.c_str());
+-      if (ImGui::SliderInt("##buffer", &frames, 1, 8, "%d", ImGuiSliderFlags_AlwaysClamp))
++      if (ImGui::SliderInt("##buffer", &frames, 1, 7, "%d", ImGuiSliderFlags_AlwaysClamp))
+         config.netplay_buffer = std::to_string(frames);
+       changed |= ImGui::IsItemDeactivatedAfterEdit();
+       RowHelp("More is smoother on a slow connection, with more delay.");
+diff --git a/tools/settings_ui.hpp b/tools/settings_ui.hpp
+index ffca1f4..f6a00cb 100644
+--- a/tools/settings_ui.hpp
++++ b/tools/settings_ui.hpp
+@@ -73,12 +73,9 @@ enum class NetplayAction { None, Host, Join, Browse };
+ // Sys/Resources/OSD_Font.ttf); Dear ImGui's own is used without one.
+ void ApplyStyle(float scale, const std::filesystem::path &font_file);
+ 
+-// Each frame, before the window: sizes for the window's height (bigger on a
+-// TV across the room, never smaller than the display's own scale), the
+-// game's grid behind, and the content's place (a centred column, so an
+-// ultrawide window doesn't stretch lines across it; the whole width on 4:3
+-// and phones). Returns the scale to size buttons with this frame; give the
+-// window pos and size to SetNextWindowPos / SetNextWindowSize.
++// Each frame, before the window: sizes text for the window's height, draws the
++// grid behind, and gives the content's place (a centred column on wide screens).
++// Returns the scale to size buttons with.
+ float BeginFrame(ImVec2 *pos, ImVec2 *size);
+ 
+ // The top of the window: the title, large, and the open page after it.
+diff --git a/tools/steam_shortcut.cpp b/tools/steam_shortcut.cpp
+index 5d4a1f8..72f78f9 100644
+--- a/tools/steam_shortcut.cpp
++++ b/tools/steam_shortcut.cpp
+@@ -1,12 +1,9 @@
+-// Add to Steam (the launcher's button; from our Worms Armageddon port): adds
+-// this copy of the game to the player's Steam library as a non-Steam game.
++// Add to Steam (from our Worms Armageddon port): adds the game to the player's
++// library as a non-Steam game, in userdata/<account>/config/shortcuts.vdf.
+ //
+-// Steam keeps non-Steam games in userdata/<account>/config/shortcuts.vdf, a
+-// binary VDF file: nested maps of typed key/value pairs. Steam reads it when
+-// it starts and writes its own copy back when it exits, so it's only changed
+-// while Steam is closed. The shortcut's app ID (which names its artwork in
+-// config/grid/) is the CRC-32 of its Exe and AppName fields with the top bit
+-// set, as Steam computes it for shortcuts added through its own menu.
++// Steam writes its own copy of that file when it exits, so it's only changed
++// while Steam is closed. The app ID, which names the artwork in config/grid/, is
++// the CRC-32 of the Exe and AppName fields with the top bit set, as Steam does.
+ #include "steam_shortcut.hpp"
+ 
+ #include <algorithm>

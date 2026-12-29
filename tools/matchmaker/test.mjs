@@ -68,7 +68,7 @@ function server() {
 }
 
 const HOST = "1.2.3.4", JOINER = "5.6.7.8";
-const eight = [0, 1, 2, 3, 4, 5, 6, 7];
+const ten = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 const tests = {
   "host, list, poll, join and close": async () => {
@@ -110,6 +110,19 @@ const tests = {
     assert.deepEqual(await s.join("5.6.7.4", code, { addr: "5.6.7.4:50000" }), { status: 409, body: "full" });
     assert.equal((await s.join("5.6.7.1", code, { addr: "5.6.7.1:50000" })).status, 200);
   },
+  "someone who left can come back, and slots of joiners long gone are reused": async () => {
+    const s = server();
+    const { code, token } = await s.host(HOST);
+    for (const port of [50000, 50001, 50002, 50003, 50004]) {
+      assert.equal((await s.join(JOINER, code, { addr: `${JOINER}:${port}`, local: "10.0.0.5:2626" })).status, 200);
+    }
+    assert.equal((await s.call(HOST, "/poll", { code, token })).body, "5.6.7.8:50004 10.0.0.5:2626 5.6.7.8:2626");
+    for (const n of [1, 2]) assert.equal((await s.join("5.6.7." + n, code, { addr: `5.6.7.${n}:50000` })).status, 200);
+    assert.equal((await s.join("5.6.7.4", code, { addr: "5.6.7.4:50000" })).status, 409);
+    wait(61);
+    assert.equal((await s.join("5.6.7.4", code, { addr: "5.6.7.4:50000" })).status, 200);
+    assert.equal((await s.call(HOST, "/poll", { code, token })).body.split("\n").length, 3);
+  },
   "old codes and unrefreshed listings go": async () => {
     const s = server();
     const { code, token } = await s.host(HOST, { public: "1" });
@@ -119,7 +132,12 @@ const tests = {
     assert.equal((await s.list()).length, 1);
     wait(31);
     assert.equal((await s.list()).length, 0);
-    wait(15 * 60);
+    for (let i = 0; i < 40; i++) { // a host still polling keeps its code
+      wait(60);
+      assert.equal((await s.call(HOST, "/poll", { code, token, players: "1" })).status, 200);
+    }
+    assert.equal((await s.join(JOINER, code)).status, 200);
+    wait(16 * 60);
     assert.equal((await s.join(JOINER, code)).status, 404);
   },
   "IPv4: a claimed address that isn't the caller's is dropped": async () => {
@@ -128,23 +146,24 @@ const tests = {
     assert.equal((await s.join(JOINER, code, { addr: "5.5.5.5:40000" })).body, "- - 1.2.3.4:2626");
     assert.equal((await s.call(HOST, "/poll", { code, token })).body, "- - -");
   },
-  "5 public games from one IPv4 address: 3 listed, more after 10 minutes": async () => {
+  "10 public games from one IPv4 address: 8 listed, more after 10 minutes": async () => {
     const s = server();
-    assert.equal(await s.listed(Array(5).fill(HOST)), 3);
-    assert.equal(await s.listed([JOINER]), 4);
+    assert.equal(await s.listed(Array(10).fill(HOST)), 8);
+    assert.equal(await s.listed([JOINER]), 9);
     wait(10 * 60 + 1);
     assert.equal(await s.listed([HOST]), 1);
   },
-  "8 public games from 8 IPv6 networks: all listed": async () => {
-    assert.equal(await server().listed(eight.map((n) => `2001:db8:0:${n}::1`)), 8);
+  "10 public games from 10 IPv6 networks: all listed": async () => {
+    assert.equal(await server().listed(ten.map((n) => `2001:db8:0:${n}::1`)), 10);
   },
-  "8 public games from one IPv6 network: 3 listed": async () => {
-    assert.equal(await server().listed(eight.map((n) => `2001:db8:1:2:aaaa::${n}`)), 3);
+  "10 public games from one IPv6 network: 8 listed": async () => {
+    assert.equal(await server().listed(ten.map((n) => `2001:db8:1:2:aaaa::${n}`)), 8);
   },
-  "one IPv6 network, however it is written: 3 listed": async () => {
+  "one IPv6 network, however it is written: 8 listed": async () => {
     assert.equal(await server().listed([
       "2001:db8::1", "2001:0DB8:0000:0000:1:2:3:4", "2001:db8:0:0:5::", "2001:db8::6:0:0:7", "2001:db8:0:0:1:2:3:9",
-    ]), 3);
+      ...ten.map((n) => "2001:db8::" + n),
+    ]), 8);
   },
   "IPv6: only addresses a player could have are passed on": async () => {
     const s = server();

@@ -1,13 +1,6 @@
-// The game's high score tables, by index. The save keeps 102 of them from
-// file offset 0x78 (RAM 0x8027ABE0), 0x30 bytes apart: ten scores divided by
-// 25, then two flag words. Tables 2-75 are the planets in the order of the
-// galaxy data (system by system, each system's planets in its own order):
-// the game finds a planet's table as 2 + the planets of the systems before
-// it + its place in its system (code at 0x8005E4E4). Names are the game's
-// own text. Every other mode (Retro Evolved is mode 0) uses table 1; the
-// multiplayer modes keep one score outside the tables, which isn't sent.
-// Table 0 is the total of a profile's best on every planet (0x80061220 adds
-// them up again after each game). Tables 76-101 are not written by the game as far as is known.
+// The game's high score tables, by index (RAM 0x8027ABE0, 0x30 bytes apart).
+// Table 0 is the total of the bests on every planet, 1 is Retro Evolved, 2-75 are
+// the planets, in the order of the game's own data. 76-101 look unused.
 export const BOARD_COUNT = 102;
 
 // board: [planet, system]

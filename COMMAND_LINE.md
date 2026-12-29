@@ -83,7 +83,7 @@ typo doesn't go unnoticed.
 | `--netplay-private` | `listed=0` | host: not listed (join code or address only) |
 | `--netplay-port <port>` | `port` | default 2626 |
 | `--nickname <name>` | `nickname` | |
-| `--buffer <auto or 1-20>` | `buffer` | frames of input delay |
+| `--buffer <auto or 1-7>` | `buffer` | frames of input delay |
 | `--controller <device>` (once per local player) | `controller1`..`controller4` | the controllers this computer plays with |
 
 ## Files and folders

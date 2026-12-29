@@ -18,11 +18,8 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
- * Installs a custom Vulkan driver the player picked in the launcher (ModernGekko's
- * tools/gpu_driver.hpp) into the drivers folder, in Dolphin's layout: NAME/Extracted/ holds the
- * driver's files and NAME/library.txt names the library to load. Takes the zips Turnip and other
- * Adreno driver builds come in (meta.json gives the library's name, as AdrenoTools-style
- * releases have it) or a lone .so. From ortarecomp's, which keeps one folder per driver too.
+ * Unpacks a GPU driver the player picked (ModernGekko's tools/gpu_driver.hpp has the folder's
+ * layout): a zip as Turnip and other Adreno builds come in, or a lone .so. From ortarecomp.
  */
 public final class GpuDriverInstaller {
     private GpuDriverInstaller() {

@@ -49,4 +49,10 @@ android/.kotlin/
 android/app/.cxx/
 *.keystore
 *.jks
+*.p12
+
+# Cloudflare and local secrets
+.dev.vars
+.env
+node_modules/
 .wrangler/
