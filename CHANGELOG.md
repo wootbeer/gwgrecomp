@@ -2,7 +2,8 @@
 
 ## [0.1.0 Beta] - 2026-12-29
 
-The first release. Changes are listed against the original Wii game.
+The first release, a beta that is well tested on Windows and Android. Changes are
+listed against the original Wii game.
 
 ### Added
 - Runs on Windows, Linux and Android. Steam Deck should work but is untested,

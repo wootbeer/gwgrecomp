@@ -12,7 +12,7 @@ A sister project of
 Unofficial, and not affiliated with the rights holders. **No game data is
 included.** You need your own dump of the game to build or play this.
 
-**Beta:** it plays, but expect bugs. If you find one, open an issue and attach
+**Beta:** well tested on Windows and Android, and online play between the two. If you still find a bug, open an issue and attach
 `log.txt`, and `crash_log.txt` if the game made one.
 
 ## Features
