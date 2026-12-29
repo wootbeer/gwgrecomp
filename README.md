@@ -12,8 +12,9 @@ A sister project of
 Unofficial, and not affiliated with the rights holders. **No game data is
 included.** You need your own dump of the game to build or play this.
 
-**Beta:** well tested on Windows and Android, and online play between the two. If you still find a bug, open an issue and attach
-`log.txt`, and `crash_log.txt` if the game made one.
+**Beta:** well tested on Windows and Android, online play between them too. If
+you still find a bug, open an issue and attach `log.txt`, and `crash_log.txt` if
+the game made one.
 
 ## Features
 - Runs on Windows, Linux, Steam Deck (untested, let me know) and Android.
