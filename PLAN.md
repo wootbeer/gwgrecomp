@@ -402,6 +402,15 @@ To do (Android unless noted):
      `wrangler dev`: host listed under a cleaned name ("Jösé's Lobby %s 🙂"
      shows as "Jose's Lobby s"), joined from the list, the host's Remove
      button removed the joiner.
+   - **Who left, and text one can read (2026-12-29, ModernGekko/0096).** The
+     overlay's text was one fixed size: now 3.2% of the screen's height, 4.2%
+     on Android (chat in the middle there, clear of the touch sticks). "X left
+     the game" / "lost the connection" / waiting is a large notice at the top
+     as well as a chat line, and no longer wiped when a wait ends. While the
+     game waits for a player its last picture is drawn again
+     (menu::RedrawWhileWaiting), so the countdown shows and the menu works;
+     quitting during a wait tells the others. The lobby notes who joins and
+     leaves, and on wide screens has the chat beside the players at full height.
    - **Version, update check, About (2026-12-16).** `VERSION` (0.1.0) is
      built in (MODERNGEKKO_APP_VERSION; the APK's versionName too), shown
      on the Netplay page, the About page and the lobby window's title, and

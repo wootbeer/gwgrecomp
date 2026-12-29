@@ -1,0 +1,546 @@
+diff --git a/include/moderngekko/menu.hpp b/include/moderngekko/menu.hpp
+index 50fcded..c33924f 100644
+--- a/include/moderngekko/menu.hpp
++++ b/include/moderngekko/menu.hpp
+@@ -96,4 +96,10 @@ enum class HostRequest { None, TouchSettings, Chat };
+ HostRequest TakeHostRequest();
+ // The touch controls' settings were saved (`apply`): asks for the first.
+ void TouchSettingsChanged();
++
++// Online the game can wait for another player, and draws nothing meanwhile:
++// from its thread, often, the last picture again with what is over it. The
++// menu reads the gamepad itself until WaitOver.
++void RedrawWhileWaiting();
++void WaitOver();
+ }  // namespace moderngekko::menu
+diff --git a/src/runtime/ingame_menu.cpp b/src/runtime/ingame_menu.cpp
+index e8b8774..b354c81 100644
+--- a/src/runtime/ingame_menu.cpp
++++ b/src/runtime/ingame_menu.cpp
+@@ -176,6 +176,7 @@ std::atomic<bool> g_hint_due{false}, g_hint{false}, g_hint_off{false};
+ // Alone, the menu holds the game: its thread waits in FrameHold().
+ std::atomic<bool> g_hold{false};
+ std::atomic<bool> g_holding{false};
++std::atomic<bool> g_online_wait{false};
+ std::jthread g_thread;
+ std::atomic<Background> g_background{Background::Play};
+ std::atomic<bool> g_show_fps{false};
+@@ -602,7 +603,7 @@ void Poll(std::stop_token stop)
+     std::this_thread::sleep_for(std::chrono::milliseconds(16));
+     auto& system = Core::System::GetInstance();
+     // Held (or paused), nothing else reads the devices.
+-    if (g_holding.load() || Core::GetState(system) == Core::State::Paused)
++    if (g_holding.load() || g_online_wait.load() || Core::GetState(system) == Core::State::Paused)
+       g_controller_interface.UpdateInput();
+     int port;
+     {
+@@ -1180,6 +1181,29 @@ void ShowNotice(std::string text)
+   g_notice_left = 4.5f;
+ }
+ 
++// The last picture again, with the menu and the overlay over it (the game's
++// thread; on the video thread, unless the one before is still to be drawn).
++static void Redraw()
++{
++  if (g_redraw_pending.exchange(true))
++    return;
++  AsyncRequests::GetInstance()->PushEvent([] {
++    ::CheckForConfigChanges();
++    if (g_presenter)
++      g_presenter->Present();
++    g_redraw_pending = false;
++  });
++}
++
++void WaitingOnline(bool waiting)
++{
++  if (waiting && !g_installed.load())
++    return;
++  g_online_wait = waiting;
++  if (waiting)
++    Redraw();
++}
++
+ void FrameHold()
+ {
+   if (g_hint_due.load(std::memory_order_relaxed) && g_hint_due.exchange(false))
+@@ -1198,15 +1222,7 @@ void FrameHold()
+   {
+     // The menu's changes show behind it, as they do between frames.
+     CPUThreadConfigCallback::CheckForConfigChanges();
+-    if (!g_redraw_pending.exchange(true))
+-    {
+-      AsyncRequests::GetInstance()->PushEvent([] {
+-        ::CheckForConfigChanges();
+-        if (g_presenter)
+-          g_presenter->Present();
+-        g_redraw_pending = false;
+-      });
+-    }
++    Redraw();
+     next = std::max(next + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(
+                                1.0 / std::max(60.0, SmoothMotion::Rate()))),
+                     clock::now());
+@@ -1242,6 +1258,16 @@ namespace moderngekko::menu
+ {
+ namespace impl = moderngekko::runtime::ingame_menu;
+ 
++void RedrawWhileWaiting()
++{
++  impl::WaitingOnline(true);
++}
++
++void WaitOver()
++{
++  impl::WaitingOnline(false);
++}
++
+ void SetTouch(bool touch)
+ {
+   impl::g_touch = touch;
+diff --git a/src/runtime/ingame_menu.hpp b/src/runtime/ingame_menu.hpp
+index f502786..7c40065 100644
+--- a/src/runtime/ingame_menu.hpp
++++ b/src/runtime/ingame_menu.hpp
+@@ -20,6 +20,7 @@ void FrameHold();
+ // A line over the game for a few seconds, at the bottom right (the song that
+ // starts). From any thread.
+ void ShowNotice(std::string text);
++void WaitingOnline(bool waiting);
+ // What happens while another window is in front (RuntimeConfig's background).
+ // Any time.
+ enum class Background { Play, Mute, Pause };
+diff --git a/tools/netplay/chat_overlay.cpp b/tools/netplay/chat_overlay.cpp
+index 5e8acb0..a9307a8 100644
+--- a/tools/netplay/chat_overlay.cpp
++++ b/tools/netplay/chat_overlay.cpp
+@@ -24,6 +24,12 @@
+ namespace {
+     using clock = std::chrono::steady_clock;
+ 
++#ifdef __ANDROID__
++    // A phone's screen is small in the hand: about 18 sp, what its own apps use.
++    constexpr float kTextHeight = 0.042f; // of the screen's height
++#else
++    constexpr float kTextHeight = 0.032f; // readable on a TV across the room
++#endif
+     constexpr size_t kShownLines = 6;   // while not typing, the newest, for kLineTime
+     constexpr size_t kTypingLines = 10; // while typing
+     constexpr auto kLineTime = std::chrono::seconds(12);
+@@ -166,7 +172,7 @@ namespace {
+ 
+     void draw_players(const mgnet::Status& status, const ImVec2& display, float pad) {
+         ImGui::SetNextWindowPos(ImVec2(display.x - pad, pad), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+-        ImGui::SetNextWindowBgAlpha(0.55f);
++        ImGui::SetNextWindowBgAlpha(0.75f);
+         if (ImGui::Begin("##netplay_players", nullptr, kPanel)) {
+             for (const mgnet::StatusPlayer& player : status.players) {
+                 char ping[24] = "";
+@@ -187,6 +193,30 @@ namespace {
+         ImGui::End();
+     }
+ 
++    // Someone left, was lost...: large, at the top, for a while.
++    void draw_messages(const ImVec2& display, float pad) {
++        const std::vector<std::string> messages = mgnet::messages_now();
++        if (messages.empty()) {
++            return;
++        }
++        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.14f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
++        ImGui::SetNextWindowBgAlpha(0.75f);
++        if (ImGui::Begin("##netplay_messages", nullptr, kPanel)) {
++            ImGui::SetWindowFontScale(1.25f);
++            for (const std::string& message : messages) {
++                // Each line in the middle.
++                for (size_t at = 0; at <= message.size();) {
++                    const size_t end = std::min(message.find('\n', at), message.size());
++                    const std::string line = message.substr(at, end - at);
++                    ImGui::SetCursorPosX(std::max(pad, (ImGui::GetWindowWidth() - ImGui::CalcTextSize(line.c_str()).x) * 0.5f));
++                    ImGui::TextColored(at == 0 ? ImVec4(1.0f, 0.85f, 0.3f, 1.0f) : ImVec4(0.85f, 0.9f, 1.0f, 1.0f), "%s", line.c_str());
++                    at = end + 1;
++                }
++            }
++        }
++        ImGui::End();
++    }
++
+     void draw_waiting(const mgnet::Status& status, const ImVec2& display) {
+         std::string who = mgnet::player_name(status.waiting_port);
+         char text[160];
+@@ -198,11 +228,16 @@ namespace {
+             std::snprintf(text, sizeof(text), "Waiting for %s...", who.c_str());
+         }
+         ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.35f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+-        ImGui::SetNextWindowBgAlpha(0.7f);
++        ImGui::SetNextWindowBgAlpha(0.8f);
+         if (ImGui::Begin("##netplay_waiting", nullptr, kPanel)) {
+             ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s", text);
+             if (status.hosting && status.waiting_port > 0) {
+-                std::string hint = "T, then /kick " + std::to_string(status.waiting_port + 1) + ", plays on without them.";
++#ifdef __ANDROID__
++                std::string hint = "In the menu's chat, /kick " +
++#else
++                std::string hint = "T, then /kick " +
++#endif
++                    std::to_string(status.waiting_port + 1) + ", plays on without them.";
+                 ImGui::TextDisabled("%s", hint.c_str());
+             }
+         }
+@@ -217,14 +252,19 @@ namespace {
+         if (display.x <= 0 || display.y <= 0) {
+             return;
+         }
++        // Sized by the screen, whatever its resolution.
++        ImGui::PushFont(nullptr, std::max(ImGui::GetStyle().FontSizeBase,
++            display.y * kTextHeight / std::max(ImGui::GetStyle().FontScaleMain * ImGui::GetStyle().FontScaleDpi, 0.1f)));
+         // The launcher's look over the game: neon cyan outlines.
+         ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.20f, 0.90f, 1.00f, 0.85f));
+         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.5f);
+         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f);
++        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ImGui::GetFontSize() * 0.6f, ImGui::GetFontSize() * 0.4f));
+         struct PopStyle {
+             ~PopStyle() {
+-                ImGui::PopStyleVar(2);
++                ImGui::PopStyleVar(3);
+                 ImGui::PopStyleColor();
++                ImGui::PopFont();
+             }
+         } pop_style;
+         const float pad = ImGui::GetFontSize() * 0.75f;
+@@ -260,6 +300,7 @@ namespace {
+         if (status.waiting_port >= 0) {
+             draw_waiting(status, display);
+         }
++        draw_messages(display, pad);
+ 
+         // The chat: its newest lines, more while typing.
+         std::vector<mgnet::ChatLine> lines = mgnet::chat_recent(typing ? kTypingLines : kShownLines);
+@@ -270,9 +311,14 @@ namespace {
+             return;
+         }
+         const float width = std::min(display.x * 0.45f, ImGui::GetFontSize() * 32.0f);
+-        ImGui::SetNextWindowPos(ImVec2(pad, display.y - pad * 6.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
++#ifdef __ANDROID__
++        // In the middle: the touch sticks are in the corners.
++        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y - pad), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
++#else
++        ImGui::SetNextWindowPos(ImVec2(pad, display.y - pad * 4.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
++#endif
+         ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, display.y * 0.6f));
+-        ImGui::SetNextWindowBgAlpha(typing ? 0.65f : 0.35f);
++        ImGui::SetNextWindowBgAlpha(typing ? 0.8f : 0.65f);
+         if (ImGui::Begin("##netplay_chat", nullptr, kPanel)) {
+             ImGui::PushTextWrapPos(0.0f);
+             for (const mgnet::ChatLine& line : lines) {
+diff --git a/tools/netplay/messages.cpp b/tools/netplay/messages.cpp
+index 1d948ca..2223f90 100644
+--- a/tools/netplay/messages.cpp
++++ b/tools/netplay/messages.cpp
+@@ -1,4 +1,4 @@
+-// Netplay's messages and chat (messages.h): Dolphin's on-screen messages.
++// Netplay's messages and chat (messages.h); chat_overlay.cpp draws them.
+ #include "messages.h"
+ 
+ #include <cstdint>
+@@ -8,19 +8,41 @@
+ #include <deque>
+ #include <mutex>
+ 
+-#include "VideoCommon/OnScreenDisplay.h"
++#include "moderngekko/menu.hpp"
+ #include "chat_overlay.h"
+ #include "session.h"
+ 
+ namespace {
+     std::mutex chat_mutex;
+     constexpr size_t kKeep = 200;
++
++    struct Notice {
++        std::string text;
++        std::chrono::steady_clock::time_point until;
++    };
++    std::deque<Notice> notices;
+ }
+ 
+ void mgnet::show_message(const std::string& text, int seconds) {
+-    // One at a time, each replacing the last (seconds 0: a long while).
+-    const u32 ms = text.empty() ? 1 : seconds > 0 ? (u32)seconds * 1000 : 600000;
+-    OSD::AddTypedMessage(OSD::MessageType::NetPlayBuffer, text, ms, OSD::Color::CYAN);
++    if (text.empty()) {
++        return;
++    }
++    std::lock_guard lock{ chat_mutex };
++    notices.push_back({ text, std::chrono::steady_clock::now() + std::chrono::seconds(seconds) });
++    if (notices.size() > 3) {
++        notices.pop_front();
++    }
++}
++
++std::vector<std::string> mgnet::messages_now() {
++    std::lock_guard lock{ chat_mutex };
++    const auto now = std::chrono::steady_clock::now();
++    std::erase_if(notices, [&](const Notice& notice) { return now >= notice.until; });
++    std::vector<std::string> out;
++    for (const Notice& notice : notices) {
++        out.push_back(notice.text);
++    }
++    return out;
+ }
+ 
+ void mgnet::message_tick() {}
+@@ -155,6 +177,11 @@ std::string mgnet::chat_send(std::string_view typed) {
+ }
+ 
+ void mgnet::present_while_waiting() {
+-    // The game's frames stop while it waits; Dolphin's window shows the last
+-    // one, and the title says Net wait.
++    // The game's frames stop while it waits: its last picture again, with who
++    // it's waiting for and the menu over it.
++    moderngekko::menu::RedrawWhileWaiting();
++}
++
++void mgnet::wait_over() {
++    moderngekko::menu::WaitOver();
+ }
+diff --git a/tools/netplay/messages.h b/tools/netplay/messages.h
+index 94060a2..eab82cd 100644
+--- a/tools/netplay/messages.h
++++ b/tools/netplay/messages.h
+@@ -11,8 +11,10 @@
+ // while (Dolphin's on-screen messages), and the chat (shown over the game and
+ // kept for the lobby's window).
+ namespace mgnet {
+-    // A message for `seconds` (0 until the next one; "" clears it).
++    // A message over the game for `seconds`, large (chat_overlay.cpp).
+     void show_message(const std::string& text, int seconds);
++    // Those still to be shown, oldest first, three at most (any thread).
++    std::vector<std::string> messages_now();
+     // Each frame (the session calls them; nothing to do here).
+     void message_tick();
+     void chat_tick();
+diff --git a/tools/netplay/session.cpp b/tools/netplay/session.cpp
+index 1fa0c88..42eb1fd 100644
+--- a/tools/netplay/session.cpp
++++ b/tools/netplay/session.cpp
+@@ -1178,8 +1178,12 @@ namespace {
+         peer.left = quit;
+         dropped[port] = std::max(newest_read[port], sweep);
+         net_log("player %d %s: no input for them from read sweep %u", port + 1, quit ? "left the game" : "was lost", dropped[port]);
++        bool others = false;
++        for (int p = 1; p < player_count; p++) {
++            others |= dropped[p] == UINT32_MAX;
++        }
+         mgnet::show_message(mgnet::player_name(port) + (quit ? " left the game." : " lost the connection.") +
+-            "\nThe others play on.", 10);
++            (others ? "\nThe others play on." : "\nYou're playing on without them."), 10);
+         mgnet::chat_note(mgnet::player_name(port) + (quit ? " left the game." : " lost the connection."));
+     }
+ 
+@@ -1309,6 +1313,7 @@ namespace {
+                 peer.len = from_len;
+                 peer.nickname = clean_nickname(reinterpret_cast<const char*>(packet.reads), 16);
+                 net_log("player %d connected", port + 1);
++                mgnet::chat_note(mgnet::player_name(port) + " joined.");
+             }
+             peers[port].last_heard = std::chrono::steady_clock::now();
+             send_control(Welcome, peers[port], (uint32_t)port);
+@@ -1355,7 +1360,9 @@ namespace {
+         case Leave:
+             if (lobby == mgnet::Lobby::Waiting && !enabled) {
+                 net_log("player %d left", port + 1);
++                const std::string who = mgnet::player_name(port);
+                 peer = Peer{};
++                mgnet::chat_note(who + " left.");
+             }
+             else if (port < player_count) {
+                 drop_port(port, true);
+@@ -1518,7 +1525,18 @@ namespace {
+                     got.ready[port] = got.ready[port] != 0 ? 1 : 0;
+                     got.ping[port] = (int16_t)std::clamp<int>(got.ping[port], -1, 9999);
+                 }
++                // Who came and went since the last one (not this player, nor those here first).
++                const RosterData before = roster;
++                const bool first = before.used[0] == 0;
+                 roster = got;
++                for (int port = 1; port < kMaxPlayers && !first; port++) {
++                    if (port == local || got.used[port] == before.used[port]) {
++                        continue;
++                    }
++                    const std::string who = clean_nickname((got.used[port] ? got : before).names[port], 16);
++                    mgnet::chat_note((who.empty() ? "Player " + std::to_string(port + 1) : who) +
++                        (got.used[port] ? " joined." : " left."));
++                }
+             }
+             return;
+         case Ping:
+@@ -2528,8 +2546,12 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+     };
+     take_kick();
+     // This player quits: the others are told now (the game may take a while
+-    // to close), and this game stops waiting for anyone.
+-    if (leave_request.load() && !left_session) {
++    // to close), and this game stops waiting for anyone, also in the middle of
++    // a wait.
++    auto take_leave = [&]() {
++        if (!leave_request.load() || left_session) {
++            return;
++        }
+         left_session = true;
+         for (int i = 0; i < 3; i++) {
+             for (int port = 0; port < kMaxPlayers; port++) {
+@@ -2539,7 +2561,8 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+             }
+         }
+         net_log("leaving the session");
+-    }
++    };
++    take_leave();
+     // Our read now goes with the sweep `delay` on; the first sweeps take none.
+     local_reads[sweep + delay] = sane_read(local_read);
+ 
+@@ -2579,6 +2602,7 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+     auto last_send = started - std::chrono::seconds(1);
+     bool waited = false;
+     auto last_present = started;
++    const auto entered = started;
+     static bool waiting_shown = false; // "Waiting for player N" on screen
+     static auto last_start_sent = started;
+     while (true) {
+@@ -2612,6 +2636,7 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+             started = now;
+             continue;
+         }
++        take_leave();
+         if (have_all()) {
+             break;
+         }
+@@ -2650,23 +2675,24 @@ void mgnet::exchange(const PortRead& local_read, PortRead out[4], uint64_t state
+             waited = true;
+         }
+         // Said on screen after a second (a game starting up, or a slow
+-        // connection).
++        // connection): the overlay does, from the status.
+         if (!waiting_shown && now - started > std::chrono::seconds(1)) {
+-            mgnet::show_message("Waiting for player " + std::to_string(missing + 1) + "...", 0);
+             waiting_shown = true;
+             holding_screen = true;
+         }
+         // The game's frames stop while it waits; the screen is shown again
+-        // so the message is seen.
+-        if (waiting_shown && now - last_present >= std::chrono::milliseconds(100)) {
++        // so the message is seen, and the menu can be used.
++        if (waiting_shown && now - last_present >= std::chrono::milliseconds(16)) {
+             mgnet::present_while_waiting();
+             last_present = now;
+         }
+         std::this_thread::sleep_for(std::chrono::microseconds(250));
+     }
+     check_hashes();
++    if (last_present != entered) {
++        mgnet::wait_over();
++    }
+     if (waiting_shown) {
+-        mgnet::show_message("", 0);
+         waiting_shown = false;
+         holding_screen = false;
+         publish_status(-1, 0, 0);
+diff --git a/tools/netplay/session.h b/tools/netplay/session.h
+index ed3a940..a95a9f1 100644
+--- a/tools/netplay/session.h
++++ b/tools/netplay/session.h
+@@ -41,6 +41,7 @@ namespace mgnet {
+     // While waiting for another player: the picture again with the message
+     // (session_glue.cpp).
+     void present_while_waiting();
++    void wait_over();
+     // The host, before hosting: its save, which every game starts from.
+     void set_host_save(std::vector<uint8_t> bytes);
+     // The session's save (the host's own, or the joiner's copy of it).
+diff --git a/tools/netplay_session.cpp b/tools/netplay_session.cpp
+index c94d49d..f61ee46 100644
+--- a/tools/netplay_session.cpp
++++ b/tools/netplay_session.cpp
+@@ -364,6 +364,12 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+         break;
+       continue;
+     }
++    // A wide, short screen (a phone, a handheld, a full screen window): the chat
++    // beside the rest, as tall as the screen, instead of what's left below it.
++    const ImVec2 room = ImGui::GetContentRegionAvail();
++    const bool beside = room.x > 1100 * scale;
++    if (beside)
++      ImGui::BeginChild("lobby", ImVec2(room.x * 0.52f, room.y));
+     if (hosting) {
+       const std::string code = mgnet::join_code();
+       if (!code.empty()) {
+@@ -484,12 +490,40 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+     leave = ImGui::Button("Leave", button);
+ 
+     // The chat, while everyone waits.
+-    ImGui::Separator();
+-    const float input_height = ImGui::GetFrameHeightWithSpacing() * 2.0f;
++    if (beside) {
++#ifdef __ANDROID__
++      ui::TouchScroll();
++#endif
++      ImGui::EndChild();
++      ImGui::SameLine();
++      ImGui::BeginChild("chat_side", ImVec2(0, room.y));
++    } else {
++      ImGui::Separator();
++    }
++    const auto draw_input = [&] {
++      ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 110 * scale);
++      bool send = ImGui::InputTextWithHint("##say", "Say something (/help for commands)", chat_draft.data(),
++                                           chat_draft.size(), ImGuiInputTextFlags_EnterReturnsTrue);
++      ImGui::SameLine();
++      send |= ImGui::Button("Send", ImVec2(100 * scale, 0));
++      if (send && chat_draft[0] != '\0') {
++        chat_problem = mgnet::chat_send(chat_draft.data());
++        chat_draft.fill('\0');
++      }
++      if (!chat_problem.empty())
++        TextColoredWrapped(ImVec4(1.0f, 0.6f, 0.4f, 1.0f), "%s", chat_problem.c_str());
++    };
++    // Beside: the line to type on is at the top, clear of a phone's keyboard.
++    if (beside)
++      draw_input();
++    const float input_height = beside ? 0.0f : ImGui::GetFrameHeightWithSpacing() * 2.0f;
+     const float log_height = std::max(ImGui::GetContentRegionAvail().y - input_height, 80.0f * scale);
+     if (ImGui::BeginChild("chat", ImVec2(0, log_height), ImGuiChildFlags_Borders)) {
++      ImGui::SetWindowFontScale(1.2f); // read from further away than the rest
+       const std::vector<std::string> lines = mgnet::chat_lines();
+       ImGui::PushTextWrapPos(0.0f);
++      if (lines.empty())
++        ImGui::TextDisabled("Chat, and who comes and goes, shows here.");
+       for (const std::string &line : lines)
+         ImGui::TextUnformatted(line.c_str());
+       ImGui::PopTextWrapPos();
+@@ -497,19 +531,16 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config, const NetplayOptions &options
+         ImGui::SetScrollHereY(1.0f);
+         chat_seen = lines.size();
+       }
++#ifdef __ANDROID__
++      if (beside)
++        ui::TouchScroll();
++#endif
+     }
+     ImGui::EndChild();
+-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 110 * scale);
+-    bool send = ImGui::InputTextWithHint("##say", "Say something (/help for commands)", chat_draft.data(),
+-                                         chat_draft.size(), ImGuiInputTextFlags_EnterReturnsTrue);
+-    ImGui::SameLine();
+-    send |= ImGui::Button("Send", ImVec2(100 * scale, 0));
+-    if (send && chat_draft[0] != '\0') {
+-      chat_problem = mgnet::chat_send(chat_draft.data());
+-      chat_draft.fill('\0');
+-    }
+-    if (!chat_problem.empty())
+-      TextColoredWrapped(ImVec4(1.0f, 0.6f, 0.4f, 1.0f), "%s", chat_problem.c_str());
++    if (beside)
++      ImGui::EndChild();
++    else
++      draw_input();
+ #ifdef __ANDROID__
+     ui::TouchScroll();
+ #endif
