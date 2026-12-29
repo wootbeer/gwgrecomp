@@ -11,4 +11,5 @@ found = re.search(rf"^## \[{re.escape(sys.argv[1])}\b[^\n]*\n(.*?)(?=^## \[|\Z)"
 if not found:
     sys.exit(f"error: CHANGELOG.md has nothing for {sys.argv[1]}")
 sys.stdout.reconfigure(encoding="utf-8")
-print(found.group(1).strip())
+# GitHub keeps line breaks in release notes: join the wrapped lines.
+print(re.sub(r'(?<=\S)\n(?![\n#-]) *', ' ', found.group(1).strip()))
