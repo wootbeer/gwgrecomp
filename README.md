@@ -2,12 +2,7 @@
 
 You will need a disc image of your own copy of the game in order to play it.
 
-A native Windows, Linux and Android port of Geometry Wars: Galaxies for the
-Wii, on [ModernGekko](https://github.com/ExpansionPak/ModernGekko) and
-[Dolphin](https://dolphin-emu.org)'s graphics and sound. The game's code is
-translated from your own disc as you play, so there is nothing to compile.
-A sister project of
-[BattleTanx: Global Assault Recompiled](https://github.com/wootbeer/btgarecomp).
+A native Windows, Linux and Android port of Geometry Wars: Galaxies for the Wii.
 
 Unofficial, and not affiliated with the rights holders. **No game data is
 included.** You need your own dump of the game to build or play this.
