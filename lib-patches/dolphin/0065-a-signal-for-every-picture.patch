@@ -1,0 +1,85 @@
+diff --git a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
+index 797ca6d..0e5ee27 100644
+--- a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
++++ b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.cpp
+@@ -47,6 +47,30 @@ bool CommandBufferManager::Initialize(size_t swapchain_image_count)
+   return true;
+ }
+ 
++bool CommandBufferManager::EnsurePresentSemaphores(size_t swapchain_image_count)
++{
++  if (m_present_semaphores.size() >= swapchain_image_count)
++    return true;
++  // The submit thread uses them.
++  if (!m_present_semaphores.empty())
++    WaitForWorkerThreadIdle();
++  while (m_present_semaphores.size() < swapchain_image_count)
++  {
++    static constexpr VkSemaphoreCreateInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr,
++                                                   0};
++    VkSemaphore semaphore;
++    const VkResult res =
++        vkCreateSemaphore(g_vulkan_context->GetDevice(), &info, nullptr, &semaphore);
++    if (res != VK_SUCCESS)
++    {
++      LOG_VULKAN_ERROR(res, "vkCreateSemaphore failed: ");
++      return false;
++    }
++    m_present_semaphores.push_back(semaphore);
++  }
++  return true;
++}
++
+ bool CommandBufferManager::CreateCommandBuffers(size_t swapchain_image_count)
+ {
+   static constexpr VkSemaphoreCreateInfo semaphore_create_info = {
+@@ -99,18 +123,8 @@ bool CommandBufferManager::CreateCommandBuffers(size_t swapchain_image_count)
+     }
+   }
+ 
+-  m_present_semaphores.reserve(swapchain_image_count);
+-  for (uint32_t i = 0; i < swapchain_image_count; i++)
+-  {
+-    VkSemaphore present_semaphore;
+-    res = vkCreateSemaphore(device, &semaphore_create_info, nullptr, &present_semaphore);
+-    if (res != VK_SUCCESS)
+-    {
+-      LOG_VULKAN_ERROR(res, "vkCreateSemaphore failed: ");
+-      return false;
+-    }
+-    m_present_semaphores.push_back(present_semaphore);
+-  }
++  if (!EnsurePresentSemaphores(swapchain_image_count))
++    return false;
+ 
+   const u32 time_bits = g_vulkan_context->GetGraphicsQueueProperties().timestampValidBits;
+   if (time_bits != 0)
+diff --git a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
+index 402a135..94c7505 100644
+--- a/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
++++ b/Source/Core/VideoBackends/Vulkan/CommandBufferManager.h
+@@ -24,6 +24,9 @@ public:
+ 
+   bool Initialize(size_t swapchain_image_count);
+ 
++  // One for each of the swap chain's images. A new swap chain can have more than the one before.
++  bool EnsurePresentSemaphores(size_t swapchain_image_count);
++
+   // These command buffers are allocated per-frame. They are valid until the command buffer
+   // is submitted, after that you should call these functions again.
+   VkCommandBuffer GetCurrentInitCommandBuffer()
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+index 11fab66..266b652 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+@@ -479,6 +479,10 @@ bool SwapChain::SetupSwapChainImages()
+                                 images.data());
+   ASSERT(res == VK_SUCCESS);
+ 
++  // (None at the start: it makes them when it is itself made.)
++  if (g_command_buffer_mgr && !g_command_buffer_mgr->EnsurePresentSemaphores(image_count))
++    return false;
++
+   const TextureConfig texture_config(
+       TextureConfig(m_width, m_height, 1, m_layers, 1, m_texture_format,
+                     AbstractTextureFlag_RenderTarget, AbstractTextureType::Texture_2DArray));
