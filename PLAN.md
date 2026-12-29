@@ -306,8 +306,12 @@ To do (Android unless noted):
      each table that isn't one of the made-up ones. Tested end to end
      against `wrangler dev`: a table changed in RAM reached the server, a
      post while it was down was retried, and the bests sent are kept in
-     `user/leaderboard.ini`. Not yet seen: a real game-over insert into a
-     table (no run here scored over 10,000).
+     `user/leaderboard.ini`. **Fixed 2026-12-29** (ModernGekko/0097): the
+     first real scores on the server read 26,846,263,825. A table's word is
+     profile << 30 | score / 25 (0x800862B8, 0x80085DEC), and the profile was
+     read as score. Table 0 is the total of a profile's planet bests
+     (0x80061220). The server takes the profile out of what older builds send,
+     and schema.sql puts right what is there.
 6. **Netplay**: btgarecomp's session layer (`tools/netplay/`, namespace
    `mgnet`): lockstep UDP through the host, join codes and public games
    through the matchmaker Worker (`tools/matchmaker/`), UPnP, chat. Dolphin's

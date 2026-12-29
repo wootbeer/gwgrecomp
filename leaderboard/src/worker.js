@@ -19,7 +19,9 @@ import { BOARD_COUNT, boardName } from "./boards.js";
 import { page } from "./page.js";
 
 const MAX_BOARD = 255; // room for more tables than the game's BOARD_COUNT
-const MAX_SCORE = 4294967295 * 25; // the save keeps score / 25 in 32 bits
+const SCORE_UNITS = 2 ** 30; // the save keeps score / 25 in 30 bits
+const MAX_SCORE = (SCORE_UNITS - 1) * 25;
+const MAX_WITH_PROFILE = 4294967295 * 25;
 const MAX_SCORES_PER_POST = 128;
 const MAX_NAME = 16;
 const DEFAULT_LIMIT = 10;
@@ -77,6 +79,13 @@ function validScore(score) {
   return Number.isInteger(score) && score > 0 && score <= MAX_SCORE;
 }
 
+// Builds before 2026-12-29 sent the word as the save has it, with the player's
+// profile (1-3) in the two bits above the score.
+export function withoutProfile(score) {
+  if (!Number.isInteger(score) || score <= MAX_SCORE || score > MAX_WITH_PROFILE) return score;
+  return (Math.floor(score / 25) % SCORE_UNITS) * 25;
+}
+
 function intParam(url, name, fallback, min, max) {
   const raw = url.searchParams.get(name);
   if (raw === null || raw === "") return fallback;
@@ -124,6 +133,7 @@ async function submit(request, env) {
   if (!Array.isArray(scores) || scores.length === 0) return fail(400, "scores must be a non-empty list");
   if (scores.length > MAX_SCORES_PER_POST) return fail(400, `at most ${MAX_SCORES_PER_POST} scores per request`);
   for (const entry of scores) {
+    if (entry) entry.score = withoutProfile(entry.score);
     if (!entry || !validBoard(entry.board)) return fail(400, `board must be 0-${MAX_BOARD}`);
     if (!validScore(entry.score)) return fail(400, "score must be a positive whole number the game can hold");
   }

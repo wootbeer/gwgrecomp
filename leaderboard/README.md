@@ -124,10 +124,10 @@ names up to 16 characters, 128 scores per post.
 ## Boards
 
 The game keeps ten high scores for each of 102 tables in its save (from file
-offset 0x78, 0x30 bytes apart, each score divided by 25). A board is a
-table's index. The port reads the tables from RAM once a second and sends a
-table's best that isn't one of the game's made-up entries (100,000 down to
-10,000) when it beats what was sent before.
+offset 0x78, 0x30 bytes apart). Each is a word: the score divided by 25 in
+the low 30 bits, and above it the save's profile that made it (1-3, or 0 for
+the game's made-up entries). A board is a table's index. The port reads the tables from RAM once a second and sends a
+table's best that is a profile's when it beats what was sent before.
 
 Table 1 is Retro Evolved. Tables 2-75 are the planets, system by system in
 the order of the game's galaxy data (Alpha's CLAEIS, TRAINER DUO and TRAINER
@@ -135,4 +135,5 @@ EIS are 2-4; the co-op system is 66-75): the game picks a planet's table as
 2 + the planets of the systems before it + the planet's place in its system
 (code at 0x8005E4E4). The names in `src/boards.js` are the game's own. The
 multiplayer modes keep a single score outside the tables, so they have no
-board, and tables 0 and 76-101 aren't known to be written.
+board. Table 0 is the total of a profile's best on every planet. Tables
+76-101 aren't known to be written.

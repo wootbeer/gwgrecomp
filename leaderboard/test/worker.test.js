@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import worker, { cleanName, playerIdForKey } from "../src/worker.js";
 import { D1 } from "./d1.js";
@@ -160,4 +161,20 @@ test("the web page and health check", async () => {
   assert.deepEqual((await call(e, "GET", "/v1/health")).json, { ok: true });
   assert.equal((await call(e, "GET", "/v1/nope")).status, 404);
   assert.equal((await call(e, "GET", "/v1/boards/999")).status, 404);
+});
+
+test("a profile's bits above a score are taken out", async () => {
+  const e = env();
+  const flagged = (0x40000000 + 108729) * 25; // as sent on 2026-12-29
+  await call(e, "POST", "/v1/scores", { key: KEY_A, name: "Ana", scores: [{ board: 4, score: flagged }] });
+  await call(e, "POST", "/v1/scores", { key: KEY_B, name: "Bo", scores: [{ board: 4, score: 0xc0000000 * 25 + 25 }] });
+  let top = await call(e, "GET", "/v1/boards/4");
+  assert.deepEqual(top.json.entries.map((x) => x.score), [2718225, 25]);
+  const none = await call(e, "POST", "/v1/scores", { key: KEY_A, name: "Ana", scores: [{ board: 4, score: 0x40000000 * 25 }] });
+  assert.equal(none.status, 400);
+  // Rows from before: schema.sql run again puts them right, and only them.
+  e.DB.db.exec(`UPDATE scores SET score = ${flagged} WHERE score = 2718225`);
+  for (let i = 0; i < 2; i++) e.DB.db.exec(readFileSync(schema, "utf8"));
+  top = await call(e, "GET", "/v1/boards/4");
+  assert.deepEqual(top.json.entries.map((x) => x.score), [2718225, 25]);
 });

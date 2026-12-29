@@ -22,7 +22,7 @@ Status: early work. Plays on Windows and Linux (built from source); the Android 
 - Gamepad twin-stick, keyboard and mouse, Wii Remote pointer, touch controls on Android
 - In-game menu (Start + Select or Guide on the controller, F10 or Android's Back; gamepad, keyboard, mouse or touch) with the launcher's settings: display, picture, 3D, sound, hacks and more, changed while the game runs where they can be; Play online to host or find a game, and online a Netplay page with the players, their ping, the input delay and the chat
 - Netplay for up to 4 players: lockstep input exchange at the game's controller update, join by address or code, UPnP, the host's save shared, join codes and a public game browser (no IP addresses on screen), a version check so everyone runs the same build, chat and a player list in the lobby and in game (T / F2), kick and mute, leave and drop handling, hardened against forged packets and bad names, chat or saves ([tools/matchmaker/](tools/matchmaker/README.md) for codes; deploy with `tools/deploy-cloudflare.ps1`)
-- Online leaderboards on a free Cloudflare Worker, shown in the launcher, opt-in, never with hacks on or after a save state ([leaderboard/](leaderboard/README.md); code done, server not deployed yet)
+- Online leaderboards on a free Cloudflare Worker, shown in the launcher, opt-in, never with hacks on or after a save state ([leaderboard/](leaderboard/README.md); on our server since 2026-12-15)
 - Lambda unlocked without a DS (done)
 - True widescreen and ultrawide (more of the playfield, nothing stretched), and 4:3 (done)
 - Skip the safety and logo screens with a button press, or automatically (done)

@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS scores (
   updated INTEGER NOT NULL,
   PRIMARY KEY (board, player)
 );
+-- Builds before 2026-12-29 sent scores with the player's profile in the two bits
+-- above them: take it out of any that are here. (Nothing to do the next time.)
+UPDATE scores SET score = ((score / 25) & 1073741823) * 25 WHERE score > 26843545575;
 CREATE INDEX IF NOT EXISTS scores_by_rank ON scores (board, score DESC, updated ASC);
 
 -- Requests per client address per minute, for a simple rate limit.

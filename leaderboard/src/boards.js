@@ -6,7 +6,8 @@
 // it + its place in its system (code at 0x8005E4E4). Names are the game's
 // own text. Every other mode (Retro Evolved is mode 0) uses table 1; the
 // multiplayer modes keep one score outside the tables, which isn't sent.
-// Tables 0 and 76-101 are not written by the game as far as is known.
+// Table 0 is the total of a profile's best on every planet (0x80061220 adds
+// them up again after each game). Tables 76-101 are not written by the game as far as is known.
 export const BOARD_COUNT = 102;
 
 // board: [planet, system]
@@ -89,6 +90,7 @@ export const PLANETS = {
 
 // Boards that aren't planets, each shown under its own heading.
 export const MODES = {
+  0: "All planets (total)",
   1: "Retro Evolved",
 };
 
