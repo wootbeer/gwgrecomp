@@ -2,11 +2,13 @@
 #
 #   make tools                    build ModernGekko (runtime, recompiler, dolphin-tool)
 #   make extract ROM=<disc>       extract your disc (ISO, RVZ, WBFS...) into game/RGLE7D
-#   make recompile                recompile main.dol into a native module
 #   make run                      run the game
 #   make launch                   open the launcher (settings, Hacks page, netplay)
 #
-# BACKEND=c|llvm (default c), TOOLCHAIN=auto|gcc|clang, RUN_ARGS="--graphics Vulkan"
+# RUN_ARGS="--graphics Vulkan". The game's code is translated from your disc as
+# it runs. `make recompile` still compiles it ahead into a module, which is
+# slower to play (BUILDING.md, "A module compiled ahead"); USE_MODULE=1 plays with it.
+# For recompile: BACKEND=c|llvm (default c), TOOLCHAIN=auto|gcc|clang.
 
 GAME_ID      := RGLE7D
 # main.dol of the only version the recompiled code is made from.
@@ -18,6 +20,7 @@ BACKEND      ?= c
 TOOLCHAIN    ?= auto
 JOBS         ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 RUN_ARGS     ?=
+USE_MODULE   ?= 0
 # The online leaderboard server built in (leaderboard/README.md); empty:
 # players enter one under Settings > Online.
 LEADERBOARD_URL ?= https://gwg-leaderboard.wootbeer.workers.dev
@@ -44,7 +47,7 @@ USER_DIR     ?= user
 .PHONY: help submodules android-submodules patches tools extract verify recompile user-settings run launch package clean-modules clean
 
 help:
-	@sed -n '2,10p' Makefile | sed 's/^# \{0,1\}//'
+	@sed -n '2,13p' Makefile | sed 's/^# \{0,1\}//'
 
 submodules:
 	git submodule update --init --depth 1 $(MG_DIR) external/SPIRV-Headers
@@ -90,7 +93,7 @@ tools: patches
 	@# Its pictures in Steam (the launcher's Add to Steam).
 	mkdir -p $(MG_BUILD)/steam && cp icons/steam/*.png $(MG_BUILD)/steam/
 	@# The game's settings, put in the user folder at the first start.
-	mkdir -p $(MG_BUILD)/defaults && cp -r config/GameSettings config/Hacks $(MG_BUILD)/defaults/
+	mkdir -p $(MG_BUILD)/defaults && cp -r config/GameSettings config/Hacks config/CodeAddresses $(MG_BUILD)/defaults/
 
 extract: | $(DISC_TOOL)
 	@if [ -z "$(ROM)" ]; then echo "error: pass ROM=/path/to/your/disc (ISO, RVZ, WBFS...)" >&2; exit 1; fi
@@ -123,18 +126,21 @@ user-settings:
 	@[ -f $(USER_DIR)/GameSettings/$(GAME_ID).ini ] || cp config/GameSettings/$(GAME_ID).ini $(USER_DIR)/GameSettings/
 	@[ -f $(USER_DIR)/Hacks/$(GAME_ID).txt ] || cp config/Hacks/$(GAME_ID).txt $(USER_DIR)/Hacks/
 
+# The module to play with: "none" translates the code as it runs.
+FIND_MODULE = module=none; if [ "$(USE_MODULE)" = 1 ]; then \
+	module=$$(head -1 $(MODULES_DIR)/$(GAME_ID)/active-module.txt 2>/dev/null); \
+	[ -f "$$module" ] || { echo "error: no module yet; run make recompile" >&2; exit 1; }; \
+	module=$$(realpath "$$module"); fi
+
 run: verify user-settings
-	$(PORT_BIN) run $(GAME_DIR) $(PROFILE_ARGS) --backend $(BACKEND) --toolchain $(TOOLCHAIN) --output $(MODULES_DIR) \
-		-- --user-dir $(USER_DIR) $(RUN_ARGS)
+	@$(FIND_MODULE); $(MG_BUILD)/moderngekko-run --game $(GAME_DIR) --module "$$module" --user-dir $(USER_DIR) $(RUN_ARGS)
 
 # The launcher keeps its settings in user/ beside it (portable mode), so it
-# gets the game, the default settings and the recompiled module there.
+# gets the game and the default settings there.
 launch: verify user-settings
 	@$(MAKE) --no-print-directory user-settings USER_DIR=$(MG_BUILD)/user
 	@[ -f $(MG_BUILD)/user/default-game.txt ] || echo "$(abspath $(GAME_DIR))" > $(MG_BUILD)/user/default-game.txt
-	@module=$$(ls $(MODULES_DIR)/$(GAME_ID)/*/g$(GAME_ID)_recomp.so 2>/dev/null | head -1); \
-	 if [ -z "$$module" ]; then echo "error: no module yet; run make recompile" >&2; exit 1; fi; \
-	 STATICRECOMP_MODULE="$$(realpath $$module)" $(MG_BUILD)/ModernGekko
+	@$(FIND_MODULE); STATICRECOMP_MODULE="$$module" $(MG_BUILD)/ModernGekko
 
 clean-modules:
 	rm -rf $(MODULES_DIR)
@@ -142,7 +148,7 @@ clean-modules:
 clean: clean-modules
 	rm -rf build
 
-# A release for players: the translated game included, nothing to compile.
+# A release for players: nothing of the game in it, nothing to compile.
 # See tools/package.py for what is in it.
 package: tools
 	python3 tools/package.py

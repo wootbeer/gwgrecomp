@@ -3,14 +3,15 @@
     python3 tools/package.py            (or: make package,
                                          tools\\build-windows.ps1 package)
 
-Run the recompile step first. It writes dist/gwgrecomp-v<version>-windows-x64.zip
-or dist/gwgrecomp-v<version>-linux-x86_64.tar.gz with the launcher, the game
-program, the translated game code (the module the recompile built), Dolphin's
-Sys data, our default settings and the licenses.
+Run the tools step first (both of the above do). It writes
+dist/gwgrecomp-v<version>-windows-x64.zip or
+dist/gwgrecomp-v<version>-linux-x86_64.tar.gz with the launcher, the game
+program, Dolphin's Sys data, our default settings and the licenses.
 
-The player unpacks it, starts gwgrecomp and picks their own disc image once.
-The disc's files are never packed: anything that looks like one, and settings,
-saves, logs and Lossless.dll, stop the packing.
+The player unpacks it, starts gwgrecomp and picks their own disc image once; the
+game's code is translated from it as it runs. Nothing of the game is packed:
+anything that looks like one of the disc's files or like its translated code, and
+settings, saves, logs and Lossless.dll, stop the packing.
 """
 import os
 import platform
@@ -32,6 +33,7 @@ WINDOWS = platform.system() == "Windows"
 # Never in a release: game files, the player's own things, other people's.
 FORBIDDEN = re.compile(
     r"(\.(iso|rvz|wbfs|wia|gcz|ciso|dol|rel|tpl|brsar|kraw|sav|pdb|dmp|log)$"
+    r"|(^|/)(g[a-z0-9]{6}_recomp\.|main\.dol|boot\.bin|fst\.bin|apploader)"
     r"|(^|/)(lossless[^/]*|portable\.txt|config\.ini|default-game\.txt|leaderboard\.ini)$"
     r"|^(user|game|games|modules|music)/)", re.IGNORECASE)
 
@@ -44,7 +46,8 @@ README = """Geometry Wars: Galaxies Recompiled {version}
 
 {needs}
 
-No game files are included: you need your own dump of the disc.
+Nothing of the game is included: you need your own dump of the disc. The
+game's code is translated from it on your PC as you play.
 Settings, saves and logs go in the "user" folder here.
 Start + Select on the controller, or F10, opens the menu in the game.
 
@@ -60,17 +63,6 @@ NEEDS_WINDOWS = """Nothing else needs installing: the C++ runtime is in this fol
 NEEDS_LINUX = """Nothing else needs installing on a desktop Linux from 2024 on, or an up-to-date Steam Deck.
 It needs glibc {glibc} or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later)
 and a Vulkan driver, which comes with the graphics driver."""
-
-
-def newest_module():
-    active = ROOT / "modules" / GAME_ID / "active-module.txt"
-    if not active.is_file():
-        sys.exit("error: no recompiled game yet; run the recompile step first")
-    module = Path(active.read_text(encoding="utf-8-sig").splitlines()[0].strip())
-    module = module if module.is_absolute() else ROOT / module
-    if not module.is_file():
-        sys.exit(f"error: {module} is gone; run the recompile step again")
-    return module
 
 
 def runtime_dlls():
@@ -183,7 +175,6 @@ def check_glibc(paths):
 
 def main():
     version = (ROOT / "VERSION").read_text().strip()
-    module = newest_module()
     dolphin = ROOT / "lib/ModernGekko/vendor/dolphin"
     DIST.mkdir(exist_ok=True)
     work = DIST / "work"
@@ -192,14 +183,12 @@ def main():
 
     if WINDOWS:
         launcher = "gwgrecomp.exe"
-        programs = [(BUILD / launcher, launcher), (BUILD / "gwgrecomp-game.exe", "gwgrecomp-game.exe"),
-                    (module, f"g{GAME_ID}_recomp.dll")]
+        programs = [(BUILD / launcher, launcher), (BUILD / "gwgrecomp-game.exe", "gwgrecomp-game.exe")]
         programs += [(p, p.name) for p in runtime_dlls()]
         programs += [(p, p.name) for p in sorted(BUILD.glob("*.dll"))]
     else:
         launcher = "gwgrecomp"
-        programs = [(BUILD / "ModernGekko", launcher), (BUILD / "moderngekko-run", "moderngekko-run"),
-                    (module, f"g{GAME_ID}_recomp.so")]
+        programs = [(BUILD / "ModernGekko", launcher), (BUILD / "moderngekko-run", "moderngekko-run")]
     for src, _ in programs:
         if not src.is_file():
             sys.exit(f"error: {src} is missing; run the tools step first")
@@ -221,6 +210,8 @@ def main():
     files += tree(BUILD / "Sys", "Sys")
     files += tree(ROOT / "config" / "GameSettings", "defaults/GameSettings")
     files += tree(ROOT / "config" / "Hacks", "defaults/Hacks")
+    # Where the game's code has its pieces (addresses only): translated before they are needed.
+    files += tree(ROOT / "config" / "CodeAddresses", "defaults/CodeAddresses")
     files += [(ROOT / "lib/ModernGekko/LICENSE", "licenses/ModernGekko.txt"),
               (dolphin / "COPYING", "licenses/Dolphin.txt"),
               (ROOT / "lib/lsfg/LICENSE-dxvk.txt", "licenses/dxvk.txt"),

@@ -91,7 +91,7 @@ typo doesn't go unnoticed.
 | Option | |
 |-|-|
 | `--game <folder>` | the extracted game (with `sys/main.dol`); without it, the folder in `<user>/default-game.txt` |
-| `--module <file>` | the recompiled module (`make recompile` builds it into `modules/`) |
+| `--module <file>` | play with a module compiled ahead (`make recompile` builds one into `modules/`); without it, or with `none`, the game's code is translated as it runs |
 | `--portable` | keep settings and saves in `user/` beside the program (the default; see below) |
 | `--user-dir <folder>` | keep settings and saves in this folder |
 | `--load-state <file>` | start from a save state |
@@ -115,4 +115,4 @@ the program's folder can't be written to, the profile folder is used.
 | `--wayland`, `-X11` | Linux window system (X11 by default) |
 | `--headless` | no window and no sound (for automated tests) |
 | `--cache-affinity`, `--no-cache-affinity` | pin the emulation thread to cores sharing a cache |
-| `--allow-interpreter` | allow running code the recompiler didn't cover |
+| `--allow-interpreter` | with `--module`: translate as it runs if that module is for another version |

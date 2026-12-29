@@ -1087,3 +1087,23 @@ desktop; Android does it by itself when the app has no module.
   empty, the disc was laid out differently, and a save state made on x86 read music where
   it wanted a level: it looked like an ARM desync. Plain ASCII names now skip iconv
   (dolphin/0055), which also covers Linux systems that ship that table separately.
+
+## The PC versions without the game's code (2026-12-29)
+
+As on Android, the desktop programs now translate the game's code from the player's disc
+as it runs, and the packages for players hold nothing of the game. A module compiled
+ahead is only used when asked for (`--module`, `USE_MODULE=1`, `-UseModule`).
+
+- **Speed**, the game's thread per frame, x86, Null graphics, seven scenes: 1.9-2.8 ms
+  against 4.0-6.2 for the module.
+- **Checks here**: 106 cold starts, none hung; a minute of random play at full speed; two
+  players online without modules in step; hacks and save states; the Linux package from
+  unpacking to playing, in a folder with accents, Chinese letters and spaces in its name.
+- **Crash reports**: a jump to a bad address left none at all, with a module either
+  (backtrace() reads the code there, and crashed in turn), and the game's thread had 8 KB
+  of stack for the handler. Fixed (dolphin/0064). On Windows a crash in or below
+  generated code can't be unwound to the usual handler: a vectored one takes it. Reports
+  have the game's registers and call stack without a module too.
+- **CI** runs a tiny program of our own through the translator on Windows and Linux
+  (tests/translate_test.py: sums, floating point, calls, a hardware read that has to
+  fault first), and a crash below generated code, which has to leave a report.

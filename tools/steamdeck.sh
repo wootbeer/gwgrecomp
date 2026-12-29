@@ -6,7 +6,7 @@
 #   tools/steamdeck.sh "/path/to/Geometry Wars - Galaxies (USA).rvz"
 #
 # It builds everything inside an Ubuntu 24.04 distrobox (SteamOS's own
-# system stays untouched), extracts and recompiles your game, then adds
+# system stays untouched), extracts your game, then adds
 # "Geometry Wars: Galaxies" (the game, fullscreen) and "Geometry Wars:
 # Galaxies Launcher" (settings, Hacks page, netplay) to Steam. Run it again
 # to update after a git pull; the ROM is only needed the first time.
@@ -76,8 +76,7 @@ if [ -n "$ROM" ]; then
   inbox make extract ROM="$ROM"
 fi
 
-say "Recompiling the game"
-inbox make recompile
+say "Setting it up"
 inbox make user-settings USER_DIR="$USER_DIR"
 [ -f "$USER_DIR/default-game.txt" ] || echo "$ROOT/game/$GAME_ID" > "$USER_DIR/default-game.txt"
 
@@ -91,11 +90,6 @@ for kind in game launcher; do
 # or in the $BOX distrobox if this SteamOS is too old for the build.
 ROOT="$ROOT"
 BUILD="\$ROOT/build/moderngekko"
-MODULE=\$(head -1 "\$ROOT/modules/$GAME_ID/active-module.txt" 2>/dev/null)
-case "\$MODULE" in ""|/*) ;; *) MODULE="\$ROOT/\$MODULE" ;; esac
-[ -f "\$MODULE" ] || MODULE=\$(ls -t "\$ROOT"/modules/$GAME_ID/*/g${GAME_ID}_recomp.so 2>/dev/null | head -1)
-[ -n "\$MODULE" ] || { echo "no recompiled module; run tools/steamdeck.sh" >&2; exit 1; }
-export STATICRECOMP_MODULE="\$MODULE"
 WRAP=()
 if ldd "\$BUILD/moderngekko-run" 2>&1 | grep -q "not found"; then
   WRAP=(distrobox enter "$BOX" --)
@@ -104,7 +98,7 @@ EOF
   if [ "$kind" = game ]; then
     cat >> "$script" <<'EOF'
 exec "${WRAP[@]}" "$BUILD/moderngekko-run" --game "$ROOT/game/RGLE7D" \
-  --module "$MODULE" --user-dir "$BUILD/user" --fullscreen "$@"
+  --user-dir "$BUILD/user" --fullscreen "$@"
 EOF
   else
     cat >> "$script" <<'EOF'

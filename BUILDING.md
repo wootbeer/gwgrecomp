@@ -35,11 +35,22 @@ make run
   takes a while: it is most of Dolphin.
 - `make extract` copies the game partition into `game/RGLE7D` and checks
   `main.dol`'s SHA-1.
-- `make recompile` turns `main.dol` into a native module in `modules/`;
-  `make run` does it too if needed, then starts the game. Settings and
-  saves go in `user/`.
-- Options: `BACKEND=llvm` (needs LLVM 19/20), `TOOLCHAIN=gcc|clang`,
+- `make run` starts the game. Settings and saves go in `user/`. Options go in
   `RUN_ARGS="--graphics OGL"`.
+
+The game's code is translated to your processor's as it runs (Dolphin's JIT, with our
+hooks). `config/CodeAddresses/RGLE7D.bin` lists where its pieces begin
+(addresses, no code): they are translated a little each frame during the first
+screens, so play doesn't wait for it.
+
+### A module compiled ahead
+
+`make recompile` (`tools\build-windows.ps1 recompile`) turns `main.dol` into a
+native module in `modules/` with DolRecomp, as this port first worked.
+`make run USE_MODULE=1`, or `run -UseModule` on Windows, plays with it. It gives the
+same results (the two can play each other online), but uses about twice the
+processor time, so nothing uses it by itself any more. Options:
+`BACKEND=llvm` (needs LLVM 19/20), `TOOLCHAIN=gcc|clang`.
 
 ### The module's profile
 
@@ -67,7 +78,7 @@ cd gwgrecomp && tools/steamdeck.sh "/path/to/Geometry Wars - Galaxies (USA).rvz"
 ```
 
 The script builds everything in an Ubuntu 24.04 distrobox (SteamOS itself is
-not changed), extracts and recompiles your disc, and adds two entries to
+not changed), extracts your disc, and adds two entries to
 Steam: **Geometry Wars: Galaxies** (the game, fullscreen) and **Geometry
 Wars: Galaxies Launcher** (settings, Hacks page, netplay; works with the
 Deck's controls). Keep Steam open while it runs; it asks to add each one.
@@ -92,11 +103,7 @@ in Android Studio or with Gradle: see [android/README.md](android/README.md).
 ## Windows
 
 Install Visual Studio 2022 (or its Build Tools) with "Desktop development
-with C++", plus Git, CMake and Ninja. Also add **"C++ Clang Compiler for
-Windows"** (Visual Studio Installer, Modify, Individual components): the game
-module then builds in minutes with clang; with MSVC alone it takes an hour or
-more (its compiler is very slow on the game's huge functions). Then, in a
-PowerShell window:
+with C++", plus Git, CMake and Ninja. Then, in a PowerShell window:
 
 ```powershell
 git clone https://github.com/wootbeer/gwgrecomp
@@ -115,9 +122,10 @@ tools\build-windows.ps1 run
 ```
 
 The steps are the same as the Makefile's; `-RunArgs "--graphics D3D12"`
-picks another renderer, and `-Toolchain msvc` builds the module with MSVC
-even when clang is installed. `recompile` and `run` rebuild the programs
-first, so after a `git pull` one of them is enough.
+picks another renderer. `run` rebuilds the programs first, so after a `git pull`
+it is enough; for the launcher, `tools` and then `launch`. (`recompile`, for a module
+compiled ahead, takes minutes with Visual Studio's "C++ Clang Compiler for
+Windows" and an hour or more with MSVC: `-Toolchain clang|msvc`.)
 
 ## Controls
 
@@ -528,8 +536,8 @@ are added to the end of your list. To add more, put them in
 right format: a title line such as `Name [author]`, the code lines, then
 any notes; `0 = label` notes become the value menu). Codes run natively
 every frame. RAM writes, conditionals and pointer codes work; codes that
-run PowerPC code (C0/C2) can't work in a recompiled game and are shown
-greyed out. In netplay every player needs the same hacks.
+run PowerPC code (C0/C2) can't work and are shown greyed out. Online,
+hacks are off for everyone.
 
 The launcher keeps its own settings in `build/moderngekko/user` (beside
 the program). With no gamepad connected, Play starts with keyboard and
@@ -554,8 +562,7 @@ along (to find your place) while the leaderboards are on.
 
 ## Packing a release for players
 
-Players don't build anything. After the recompile step, this packs the
-launcher, the game program and the translated game code:
+Players don't build anything. This packs the launcher and the game program:
 
 ```powershell
 .\tools\build-windows.ps1 package
@@ -564,16 +571,16 @@ launcher, the game program and the translated game code:
 or `make package` on Linux. It writes `dist/gwgrecomp-v<version>-windows-x64.zip`
 (or `-linux-x86_64.tar.gz`). The player unpacks it, starts `gwgrecomp` and
 picks their own disc image; its files are unpacked once, then Play starts the
-game. The disc's files are never packed, but the game's program code is in
-there in translated form, as in other recompilations' releases.
+game, whose code is translated from them as it runs. Nothing of the game is in
+the package: the packing stops at anything that looks like the disc's files or
+a compiled module.
 
 Everything the programs need goes along: on Windows Microsoft's C++ runtime, on
 Linux libbluetooth. The packing stops if a program needs a library that is
 neither packed nor part of every desktop system. A Linux package needs at least
 the glibc of the system that built it: 2.38 when built on Ubuntu 24.04.
 
-The standard Android app has nothing of the game in it; it translates the
-code on the device: see [android/README.md](android/README.md).
+The standard Android app works the same way: see [android/README.md](android/README.md).
 
 `VERSION` names the release; the launcher's update check expects the GitHub
 release's tag to be `v<VERSION>`.

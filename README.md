@@ -11,7 +11,7 @@ included.** You need your own dump of the game to build or play this.
 Status: early work. Plays on Windows and Linux (built from source); the Android app plays on a Retroid Pocket 6 and has seen no other device yet. See [PLAN.md](PLAN.md).
 
 ## Planned features
-- Windows, Linux and Steam Deck (one-script setup, adds itself to Steam); Android in testing (an app with nothing of the game in it: the code is translated on the device, from your disc)
+- Windows, Linux and Steam Deck (one-script setup, adds itself to Steam); Android in testing. Nothing of the game is in any of them: its code is translated on your device as you play, from your own disc
 - Bloom/glow and anti-aliasing matching the console, plus higher resolutions and widescreen
 - Picture options: MSAA/SSAA, FXAA, anisotropic and forced texture filtering, upscaling filters, VSync, a smooth neon glow, sharpening, scanlines, a curved screen, an LCD grid, color correction and a CRT look, with one-press looks (done)
 - More than 60 fps, our own way: the scene drawn again in between the game's frames, at 90, 120, 144, 240 or whatever the screen shows, on every platform; the game's speed, scores and netplay unchanged (done)
@@ -46,7 +46,8 @@ You need your own disc image of Geometry Wars: Galaxies (USA), RGLE7D
 
 ## Installing a release
 Unpack it, start `gwgrecomp` and pick your disc image. Its files are unpacked
-once, then Play starts the game. There is nothing to compile. Nothing else
+once, then Play starts the game: its code is translated as you play, so there
+is nothing to compile. Nothing else
 needs installing: Windows' C++ runtime comes with it, and on Linux and the
 Steam Deck it uses what a desktop system has (glibc 2.38 or newer: Ubuntu
 24.04, Debian 13, Fedora 39 and later). The graphics card's own driver, with

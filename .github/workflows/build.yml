@@ -95,21 +95,34 @@ jobs:
           echo "--- log.txt"; cat "$folder/log.txt"
           [ $code -eq 42 ]
 
-      # The players' download, with a stand-in for the translated game (which
-      # needs the disc): it packs, unpacks and starts with nothing installed, in a
-      # folder with a name that isn't plain.
+      # The game's code is translated as it runs: a tiny program of our own in its
+      # place, and a crash below such code, which has to leave a report.
+      - name: Translating code
+        shell: bash
+        timeout-minutes: 5
+        env:
+          GWG_NO_CRASH_MESSAGE: 1
+          PYTHONIOENCODING: utf-8
+        run: |
+          runner=build/moderngekko/moderngekko-run
+          [ "$RUNNER_OS" = Windows ] && runner=$runner.exe
+          python lib/ModernGekko/tests/translate_test.py $runner "$RUNNER_TEMP/translate é 中文"
+          mkdir -p "$RUNNER_TEMP/crash"
+          ! build/moderngekko/moderngekko-self-test "$RUNNER_TEMP/crash" --crash
+          cat "$RUNNER_TEMP/crash/crash_log.txt"
+          grep -E "access violation|segmentation fault" "$RUNNER_TEMP/crash/crash_log.txt"
+
+      # The players' download: it packs, unpacks and starts with nothing installed,
+      # in a folder with a name that isn't plain.
       - name: Packing
         shell: bash
         timeout-minutes: 5
         run: |
-          mkdir -p modules/RGLE7D && cd build/moderngekko
           if [ "$RUNNER_OS" = Windows ]; then
+            cd build/moderngekko
             cp moderngekko-run.exe gwgrecomp-game.exe; cp ModernGekko.exe gwgrecomp.exe
-            module=stand-in.dll; cp gwgrecomp.exe ../../modules/RGLE7D/$module
-          else
-            module=stand-in.so; cp moderngekko-run ../../modules/RGLE7D/$module
+            cd ../..
           fi
-          cd ../..; echo "modules/RGLE7D/$module" > modules/RGLE7D/active-module.txt
           python tools/package.py 2>&1 | tee packing.txt
           ! grep WARNING packing.txt
           mkdir "unpacked é 中文" && cd "unpacked é 中文"

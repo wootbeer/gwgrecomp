@@ -1,0 +1,706 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index bf78bca..dc8b16a 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -1503,6 +1503,8 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+           {},
+           RuntimeError{RuntimeErrorCode::ModuleRejected, std::move(message)}};
+     }
++    std::cerr << "game code: the module " << config.module.path.string()
++              << " is not for this version; translating the game's code instead\n";
+     config.module = {};
+   }
+   validation_library.Close();
+diff --git a/tests/port_self_test.cpp b/tests/port_self_test.cpp
+index cdb6857..74d5f7b 100644
+--- a/tests/port_self_test.cpp
++++ b/tests/port_self_test.cpp
+@@ -1,11 +1,13 @@
+ // What can be checked of the port on a machine without the game (CI): starting
+ // itself again with its log kept, and the player's own music.
+ //   moderngekko-self-test <empty folder>
++//   moderngekko-self-test <empty folder> --crash    (it has to leave a crash_log.txt)
+ #include "crash_report.hpp"
+ #include "moderngekko/menu.hpp"
+ #include "run_again.hpp"
+ #include "runtime/custom_music.hpp"
+ 
++#include "Common/MemoryUtil.h"
+ #include "DiscIO/DirectoryBlob.h"
+ 
+ #include <SDL3/SDL_main.h>
+@@ -121,6 +123,31 @@ void TestMusic(const fs::path &folder) {
+   custom_music::Stop();
+ }
+ 
++#if defined(_M_X86_64) || defined(_M_X64) || defined(__x86_64__)
++#define HAVE_GENERATED_CRASH 1
++int *volatile g_nowhere = nullptr;
++#ifdef _MSC_VER
++__declspec(noinline)
++#else
++__attribute__((noinline))
++#endif
++void CrashHere() { *g_nowhere = 1; }
++
++// A crash below code made while running, as the game's is: it has to leave a report too.
++void CrashUnderGeneratedCode() {
++  auto *code = static_cast<unsigned char *>(Common::AllocateExecutableMemory(4096));
++  const Common::ScopedJITPageWriteAndNoExecute writable;
++  std::vector<unsigned char> bytes = {0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8}; // sub rsp,28h; mov rax,
++  const auto target = reinterpret_cast<std::uintptr_t>(&CrashHere);
++  for (int i = 0; i < 8; ++i)
++    bytes.push_back(static_cast<unsigned char>(target >> (8 * i)));
++  // call rax; add rsp,28h; ret
++  bytes.insert(bytes.end(), {0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3});
++  std::copy(bytes.begin(), bytes.end(), code);
++  std::thread([code] { reinterpret_cast<void (*)()>(code)(); }).join();
++}
++#endif
++
+ std::string ReadFile(const fs::path &path) {
+   std::ifstream in(path, std::ios::binary);
+   return {std::istreambuf_iterator<char>(in), {}};
+@@ -137,6 +164,13 @@ int main(int argc, char **argv) {
+   const fs::path folder(std::u8string(arguments[1].begin(), arguments[1].end()));
+   frontend::crash_report::SetUserDirectory(folder);
+ 
++#ifdef HAVE_GENERATED_CRASH
++  if (arguments.size() == 3 && arguments[2] == "--crash") {
++    CrashUnderGeneratedCode();
++    return 0;
++  }
++#endif
++
+   if (arguments.size() == 2) {
+     // Text and paths mean the same everywhere, whatever the PC's language (tools/windows.manifest).
+     const fs::path plain(arguments[1]);
+diff --git a/tests/translate_test.py b/tests/translate_test.py
+new file mode 100644
+index 0000000..da5c084
+--- /dev/null
++++ b/tests/translate_test.py
+@@ -0,0 +1,192 @@
++"""The game's code translated as it runs, tried without a game (CI): a tiny
++program of our own, on a disc of our own, does sums in memory, in floating point
++and in a called function, and reads a hardware register through the same
++instruction that read memory (which the translated code only finds out by a fault).
++
++    python3 tests/translate_test.py <moderngekko-run> <empty folder>
++"""
++import re
++import struct
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++BASE = 0x81200000    # where the apploader goes, and our program with it
++TABLE = 0x80100000
++COUNTER = 0x80003800
++ROUNDS = 1000
++
++
++class Program:
++    def __init__(self):
++        self.words, self.labels, self.fixes = [], {}, []
++
++    def label(self, name):
++        self.labels[name] = len(self.words) * 4
++
++    def op(self, word):
++        self.words.append(word & 0xFFFFFFFF)
++
++    def d(self, opcode, rt, ra, imm):
++        self.op(opcode << 26 | rt << 21 | ra << 16 | (imm & 0xFFFF))
++
++    def x(self, opcode, rt, ra, rb, xo):
++        self.op(opcode << 26 | rt << 21 | ra << 16 | rb << 11 | xo << 1)
++
++    def branch(self, name, word=18 << 26, bits=26):
++        self.fixes.append((len(self.words), name, bits))
++        self.op(word)
++
++    def li32(self, rt, value):
++        self.d(15, rt, 0, value >> 16)
++        self.d(24, rt, rt, value)
++
++    def finish(self):
++        for at, name, bits in self.fixes:
++            self.words[at] |= (self.labels[name] - at * 4) & ((1 << bits) - 4)
++        return struct.pack(f">{len(self.words)}I", *self.words)
++
++
++BLR = 0x4E800020
++BL = 18 << 26 | 1
++BDNZ = 16 << 26 | 16 << 21
++
++
++def program():
++    p = Program()
++    p.label("entry")  # r3-r5: where the three functions' addresses go
++    for reg, name in ((3, 0x100), (4, 0x104), (5, 0x10C)):
++        p.li32(6, BASE + name)
++        p.d(36, 6, reg, 0)
++    p.op(BLR)
++    while len(p.words) * 4 < 0x100:
++        p.op(0x60000000)
++    p.op(BLR)                                 # init
++    p.d(14, 3, 0, 0); p.op(BLR)               # main: nothing more to read
++    p.li32(3, BASE + 0x200); p.op(BLR)        # close: where the game starts
++    while len(p.words) * 4 < 0x200:
++        p.op(0x60000000)
++
++    p.li32(20, TABLE); p.li32(21, COUNTER); p.d(14, 22, 0, 0)
++    p.li32(23, 0x3F800000); p.d(36, 23, 21, 12)
++    p.label("again")
++    p.d(14, 5, 0, ROUNDS); p.op(0x7CA903A6)   # mtctr
++    p.d(14, 6, 20, -4); p.d(14, 7, 0, 0)
++    p.label("fill")
++    p.d(7, 8, 7, 31153)                       # mulli
++    p.x(31, 8, 8, 7, 316)                     # xor r8,r8,r7
++    p.d(37, 8, 6, 4)                          # stwu
++    p.d(14, 7, 7, 1)
++    p.branch("fill", BDNZ, 16)
++    p.d(14, 5, 0, ROUNDS); p.op(0x7CA903A6)
++    p.d(14, 6, 20, -4); p.d(14, 9, 0, 0)
++    p.d(48, 1, 21, 12)                        # lfs f1 (1.0)
++    p.op(63 << 26 | 2 << 21 | 1 << 11 | 72 << 1)  # fmr f2,f1
++    p.label("sum")
++    p.d(33, 8, 6, 4)                          # lwzu
++    p.x(31, 9, 9, 8, 266)                     # add
++    p.op(59 << 26 | 2 << 21 | 2 << 16 | 1 << 11 | 21 << 1)  # fadds f2,f2,f1
++    p.branch("sum", BDNZ, 16)
++    p.d(14, 3, 20, 0); p.branch("load", BL); p.x(31, 9, 9, 3, 266)
++    p.li32(3, 0xCC00206C); p.branch("load", BL)    # the video hardware, by the same load
++    p.d(36, 9, 21, 4); p.d(52, 2, 21, 8)      # the sums
++    p.d(14, 22, 22, 1); p.d(36, 22, 21, 0)    # rounds done
++    p.branch("again")
++    p.label("load")
++    p.d(40, 3, 3, 0)                          # lhz
++    p.op(BLR)
++    return p.finish()
++
++
++def expected():
++    table = [((i * 31153) ^ i) & 0xFFFFFFFF for i in range(ROUNDS)]
++    return (sum(table) + (table[0] >> 16)) & 0xFFFFFFFF, struct.unpack(">I", struct.pack(">f", ROUNDS + 1.0))[0]
++
++
++def write_disc(root):
++    (root / "sys").mkdir(parents=True)
++    (root / "files").mkdir()
++    (root / "files" / "nothing.txt").write_text("nothing")
++    boot = bytearray(0x440)
++    boot[0:6] = b"GTSE01"
++    boot[0x1C:0x20] = bytes.fromhex("c2339f3d")
++    boot[0x20:0x2E] = b"Translate test"
++    (root / "sys" / "boot.bin").write_bytes(boot)
++    (root / "sys" / "bi2.bin").write_bytes(struct.pack(">8I", 0, 0, 0, 0, 0, 0, 1, 1).ljust(0x2000, b"\0"))
++    code = program()
++    code += bytes(-len(code) % 32)
++    (root / "sys" / "apploader.img").write_bytes(
++        b"2026/12/29".ljust(16, b"\0") + struct.pack(">4I", BASE, len(code), 0, 0) + code)
++    dol = bytearray(0x120)
++    for at, value in ((0x00, 0x100), (0x48, 0x80003100), (0x90, 0x20), (0xE0, 0x80003100)):
++        struct.pack_into(">I", dol, at, value)
++    (root / "sys" / "main.dol").write_bytes(dol)
++
++
++def main():
++    runner, folder = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
++    write_disc(folder / "disc")
++    automation = folder / "automation"
++    (automation / "commands").mkdir(parents=True)
++    log = folder / "game.txt"
++    number = 0
++
++    def command(text):
++        nonlocal number
++        number += 1
++        pending = automation / "pending"
++        pending.write_text(text)
++        pending.rename(automation / "commands" / f"{number:06}.txt")
++
++    def read(name):
++        out = folder / name
++        command(f"command=read_memory\naddress={COUNTER:#x}\nsize=12\npath={out.as_posix()}\n")
++        for _ in range(100):
++            if out.is_file() and out.stat().st_size == 12:
++                return struct.unpack(">3I", out.read_bytes())
++            time.sleep(0.1)
++        return None
++
++    with open(log, "wb") as out:
++        game = subprocess.Popen([str(runner), "--game", str(folder / "disc"), "--user-dir", str(folder / "user"),
++                                 "--headless", "--graphics", "Null", "--automation-dir", str(automation)],
++                                stdout=out, stderr=subprocess.STDOUT)
++    failed = []
++    try:
++        for _ in range(300):
++            status = automation / "status.txt"
++            if game.poll() is not None or status.is_file() and "booted=1" in status.read_text():
++                break
++            time.sleep(0.1)
++        time.sleep(1)
++        first = read("first.bin")
++        time.sleep(11)  # the log's lines come every ten seconds
++        second = read("second.bin")
++        print("rounds and sums:", first, second, "expected sums:", expected())
++        if not first or not second:
++            failed.append("the memory couldn't be read")
++        elif second[0] <= first[0] or first[0] == 0:
++            failed.append("the program doesn't go on")
++        elif first[1:] != expected() or second[1:] != expected():
++            failed.append("wrong sums")
++        command("command=stop\n")
++        try:
++            if code := game.wait(20):
++                failed.append(f"it ended with {code}")
++        except subprocess.TimeoutExpired:
++            failed.append("it doesn't stop")
++    finally:
++        if game.poll() is None:
++            game.kill()
++            game.wait()
++    text = log.read_text(encoding="utf-8", errors="replace")
++    print(text)
++    if not re.search(r"game code: \d+ pieces translated", text):
++        failed.append("no line about translated code in the log")
++    print("translate test:", "FAILED: " + "; ".join(failed) if failed else "ok")
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/crash_report.cpp b/tools/crash_report.cpp
+index 12ead97..e1c103d 100644
+--- a/tools/crash_report.cpp
++++ b/tools/crash_report.cpp
+@@ -18,6 +18,7 @@
+ #include <mutex>
+ #include <string>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ #if defined(_WIN32)
+@@ -217,6 +218,25 @@ const CPUState* FindGuestState()
+   return nullptr;
+ }
+ 
++GameState (*game_state)() = nullptr;
++
++// The game's CPU when it crashed: a module's own state, else what the runner
++// says of the code translated as it runs (the pc is then where its piece began).
++bool FindGameState(GameState* state)
++{
++  if (const CPUState* s = FindGuestState())
++  {
++    *state = {s->pc,  s->lr,       s->ctr,   s->cr,         s->msr, {},
++              s->ram, s->ram_size, s->exram, s->exram_size, nullptr};
++    memcpy(state->gpr, s->gpr, sizeof(state->gpr));
++    return true;
++  }
++  if (game_state == nullptr)
++    return false;
++  *state = game_state();
++  return state->ram != nullptr && GuestAddress(state->gpr[1]);
++}
++
+ const char* FileName(const char* path)
+ {
+   const char* name = path;
+@@ -361,7 +381,8 @@ void Report(FILE* out, const Fault& fault)
+     DescribeHostAddress(fault.pc, where, sizeof(where));
+     fprintf(out, "Fault address: %s\n", where);
+   }
+-  const CPUState* guest = FindGuestState();
++  GameState game{};
++  const GameState* guest = FindGameState(&game) ? &game : nullptr;
+   if (fault.has_access)
+   {
+     const uintptr_t a = fault.access;
+@@ -372,6 +393,10 @@ void Report(FILE* out, const Fault& fault)
+              a - (uintptr_t)guest->exram < guest->exram_size)
+       fprintf(out, "%s game address 0x%08X (MEM2)\n", fault.write ? "Writing" : "Reading",
+               (uint32_t)(a - (uintptr_t)guest->exram) + 0x90000000u);
++    else if (guest != nullptr && guest->address_space != nullptr && a >= (uintptr_t)guest->address_space &&
++             a - (uintptr_t)guest->address_space <= 0xFFFFFFFFu)
++      fprintf(out, "%s game address 0x%08X\n", fault.write ? "Writing" : "Reading",
++              (uint32_t)(a - (uintptr_t)guest->address_space));
+     else
+       fprintf(out, "%s host address 0x%" PRIxPTR "\n", fault.write ? "Writing" : "Reading", a);
+   }
+@@ -389,7 +414,7 @@ void Report(FILE* out, const Fault& fault)
+   }
+   if (guest != nullptr)
+   {
+-    fprintf(out, "Game CPU (recompiled code): pc %08X  lr %08X  ctr %08X  cr %08X  msr %08X\n",
++    fprintf(out, "Game CPU: pc %08X  lr %08X  ctr %08X  cr %08X  msr %08X\n",
+             guest->pc, guest->lr, guest->ctr, guest->cr, guest->msr);
+     for (int i = 0; i < 32; i++)
+       fprintf(out, "  r%-2d %08X%s", i, guest->gpr[i], (i % 4 == 3) ? "\n" : "");
+@@ -470,6 +495,8 @@ void WriteReports(const Fault& fault, EXCEPTION_POINTERS* info)
+ 
+ void ShowMessage()
+ {
++  if (std::getenv("GWG_NO_CRASH_MESSAGE") != nullptr)  // tests: nobody to close it
++    return;
+   wchar_t text[MAX_PATH + 256];
+   _snwprintf_s(text, sizeof(text) / sizeof(text[0]), _TRUNCATE,
+                L"The game crashed. A report was saved to crash_log.txt in\n%s\n\n"
+@@ -549,6 +576,46 @@ void CaptureThreadName()
+   }
+ }
+ 
++// Code that no program or DLL holds: the game's, translated as it runs.
++bool IsGeneratedCode(uintptr_t pc)
++{
++  MEMORY_BASIC_INFORMATION page{};
++  constexpr DWORD executable =
++      PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++  return VirtualQuery((LPCVOID)pc, &page, sizeof(page)) != 0 && page.State == MEM_COMMIT &&
++         page.Type != MEM_IMAGE && (page.Protect & executable) != 0;
++}
++
++// The call stack by the x64 unwind data (every compiled function has it).
++// Generated code has none: the stack ends there, and the result is true.
++bool CaptureStack(CONTEXT ctx)
++{
++  for (host_frame_count = 0; host_frame_count < kMaxFrames && ctx.Rip != 0;)
++  {
++    host_frames[host_frame_count++] = (uintptr_t)ctx.Rip;
++    DWORD64 image_base = 0;
++    PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
++    if (fn != nullptr)
++    {
++      PVOID handler_data = nullptr;
++      DWORD64 frame = 0;
++      RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &frame, nullptr);
++    }
++    else
++    {
++      if (IsGeneratedCode((uintptr_t)ctx.Rip))
++        return true;
++      if (!Readable((uintptr_t)ctx.Rsp, sizeof(DWORD64)))
++        break;
++      ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
++      ctx.Rsp += sizeof(DWORD64);
++    }
++    if (!Readable((uintptr_t)ctx.Rsp, sizeof(DWORD64)))
++      break;
++  }
++  return false;
++}
++
+ LONG WINAPI UnhandledFilter(EXCEPTION_POINTERS* info)
+ {
+   static volatile LONG entered = 0;
+@@ -564,34 +631,7 @@ LONG WINAPI UnhandledFilter(EXCEPTION_POINTERS* info)
+     host_regs[i] = (uintptr_t)regs[i];
+   host_reg_count = 16;
+   CaptureThreadName();
+-  {
+-    // The call stack by the x64 unwind data (every function has it).
+-    CONTEXT ctx = *c;
+-    for (host_frame_count = 0; host_frame_count < kMaxFrames && ctx.Rip != 0; host_frame_count++)
+-    {
+-      host_frames[host_frame_count] = (uintptr_t)ctx.Rip;
+-      DWORD64 image_base = 0;
+-      PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
+-      if (fn != nullptr)
+-      {
+-        PVOID handler_data = nullptr;
+-        DWORD64 frame = 0;
+-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &frame, nullptr);
+-      }
+-      else
+-      {
+-        if (!Readable((uintptr_t)ctx.Rsp, sizeof(DWORD64)))
+-          break;
+-        ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
+-        ctx.Rsp += sizeof(DWORD64);
+-      }
+-      if (!Readable((uintptr_t)ctx.Rsp, sizeof(DWORD64)))
+-      {
+-        host_frame_count++;
+-        break;
+-      }
+-    }
+-  }
++  CaptureStack(*c);
+   char detail[512];
+   CppExceptionDetail(rec, detail, sizeof(detail));
+   const bool has_access = (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
+@@ -609,6 +649,37 @@ LONG WINAPI UnhandledFilter(EXCEPTION_POINTERS* info)
+   return EXCEPTION_CONTINUE_SEARCH;
+ }
+ 
++// Windows finds the filter above by unwinding the stack, which it can't do past
++// generated code: a crash in or below it would end the program without a
++// word. Asked after Dolphin's own handler, which answers the faults it causes
++// on purpose (fast memory).
++LONG CALLBACK GeneratedCodeHandler(EXCEPTION_POINTERS* info)
++{
++  switch (info->ExceptionRecord->ExceptionCode)
++  {
++  case EXCEPTION_ACCESS_VIOLATION:
++  case EXCEPTION_ILLEGAL_INSTRUCTION:
++  case EXCEPTION_PRIV_INSTRUCTION:
++  case EXCEPTION_INT_DIVIDE_BY_ZERO:
++  case EXCEPTION_DATATYPE_MISALIGNMENT:
++  case EXCEPTION_IN_PAGE_ERROR:
++    break;
++  default:
++    return EXCEPTION_CONTINUE_SEARCH;
++  }
++  static thread_local bool looking = false;
++  if (looking)
++    return EXCEPTION_CONTINUE_SEARCH;
++  looking = true;
++  const bool generated = CaptureStack(*info->ContextRecord);
++  looking = false;
++  if (!generated)
++    return EXCEPTION_CONTINUE_SEARCH;
++  UnhandledFilter(info);
++  TerminateProcess(GetCurrentProcess(), info->ExceptionRecord->ExceptionCode);
++  return EXCEPTION_CONTINUE_SEARCH;
++}
++
+ void ReportWithoutException(const char* what, uint32_t code, const char* detail)
+ {
+   static volatile LONG entered = 0;
+@@ -676,6 +747,18 @@ void CaptureStack(uintptr_t pc, [[maybe_unused]] uintptr_t start_fp = 0)
+ #if !defined(__ANDROID__)
+   // From the handler: its own frames and the signal trampoline come first,
+   // then the faulting frame (the pc) and its callers.
++  if (pc != 0 && !Readable(pc, 16))
++  {
++    // A jump to a bad address: backtrace() would read the code there. The top of the
++    // stack still says who jumped.
++    host_frames[host_frame_count++] = pc;
++#if defined(__x86_64__)
++    const uintptr_t sp = host_regs[4];
++    if (host_reg_count > 4 && Readable(sp, sizeof(uintptr_t)))
++      host_frames[host_frame_count++] = *reinterpret_cast<const uintptr_t*>(sp);
++#endif
++    return;
++  }
+   void* frames[kMaxFrames + 8];
+   const int n = backtrace(frames, kMaxFrames + 8);
+   int first = 0;
+@@ -714,15 +797,27 @@ void CaptureStack(uintptr_t pc, [[maybe_unused]] uintptr_t start_fp = 0)
+ }
+ 
+ std::atomic_flag entered = ATOMIC_FLAG_INIT;
++std::atomic<pid_t> reporting{0};
++bool reported_again = false;
+ 
+ void SignalHandler(int sig, siginfo_t* info, void* uctx_void)
+ {
+-  // One report: another thread faulting meanwhile waits here.
+   if (entered.test_and_set())
+   {
++    if (reporting == gettid())
++    {
++      // Writing the report crashed: once more without the call stack, or end here.
++      if (std::exchange(reported_again, true))
++        _exit(128 + sig);
++      host_frame_count = std::min(host_frame_count, 1);
++      WriteReports({"crash (its report crashed too)", (uint32_t)sig, "", 0, false, 0, false});
++      _exit(128 + sig);
++    }
++    // One report: another thread faulting meanwhile waits here.
+     for (;;)
+       pause();
+   }
++  reporting = gettid();
+   ucontext_t* uctx = static_cast<ucontext_t*>(uctx_void);
+   uintptr_t pc = 0, fp = 0;
+ #if defined(__x86_64__)
+@@ -830,6 +925,7 @@ void Install()
+   std::set_terminate(OnTerminate);
+ #if defined(_WIN32)
+   SetUnhandledExceptionFilter(UnhandledFilter);
++  AddVectoredExceptionHandler(FALSE, GeneratedCodeHandler);
+   signal(SIGABRT, OnAbort);
+   _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+   _set_invalid_parameter_handler(OnInvalidParameter);
+@@ -846,13 +942,18 @@ void Install()
+   sigaltstack(&ss, nullptr);
+   struct sigaction sa{};
+   sa.sa_sigaction = SignalHandler;
+-  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
++  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+   sigemptyset(&sa.sa_mask);
+   for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT})
+     sigaction(sig, &sa, nullptr);
+ #endif
+ }
+ 
++void SetGameState(GameState (*state)())
++{
++  game_state = state;
++}
++
+ void SetUserDirectory(const std::filesystem::path& user_directory)
+ {
+   std::error_code error;
+diff --git a/tools/crash_report.hpp b/tools/crash_report.hpp
+index 7e62d2f..c9094c4 100644
+--- a/tools/crash_report.hpp
++++ b/tools/crash_report.hpp
+@@ -7,8 +7,7 @@
+ // the exception and its offset in the exe (as Windows' Event Viewer reports
+ // it), the faulting thread's name and host call stack as module+offset (and
+ // function names when the exe's .pdb is beside it), the game's PowerPC
+-// state (pc, lr, registers) when a host register still points at the
+-// recompiled CPU state, the guest address of a faulting memory access, and
++// state (pc, lr, registers), the game address of a faulting memory access, and
+ // the last lines the game printed.
+ //
+ // Everything the runner prints also goes to log.txt in the user folder (the
+@@ -17,6 +16,7 @@
+ #pragma once
+ 
+ #include <cstddef>
++#include <cstdint>
+ #include <filesystem>
+ 
+ namespace moderngekko::frontend::crash_report
+@@ -38,6 +38,19 @@ void StopCapture();
+ void Output(const char* data, std::size_t size);
+ #endif
+ 
++// The game's CPU, for the report: asked after a crash, so it only reads.
++struct GameState
++{
++  std::uint32_t pc = 0, lr = 0, ctr = 0, cr = 0, msr = 0;
++  std::uint32_t gpr[32]{};
++  const std::uint8_t* ram = nullptr;  // null: no game is running
++  std::uint32_t ram_size = 0;
++  const std::uint8_t* exram = nullptr;
++  std::uint32_t exram_size = 0;
++  const std::uint8_t* address_space = nullptr;  // where the translated code sees game address 0
++};
++void SetGameState(GameState (*state)());
++
+ // Reports a fatal error that isn't a CPU exception (an exception caught in
+ // main): writes a crash report holding the message.
+ void ReportFatalError(const char* message);
+diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
+index 58a8581..619221f 100644
+--- a/tools/frontend_config.cpp
++++ b/tools/frontend_config.cpp
+@@ -1280,7 +1280,7 @@ void AddNewHacks(const std::filesystem::path &ours, const std::filesystem::path
+ 
+ void InstallDefaults(const std::filesystem::path &executable_directory,
+                      const std::filesystem::path &user_directory) {
+-  for (const char *folder : {"GameSettings", "Hacks"}) {
++  for (const char *folder : {"GameSettings", "Hacks", "CodeAddresses"}) {
+     std::error_code ec;
+     const std::filesystem::path to = user_directory / folder;
+     for (std::filesystem::directory_iterator it(executable_directory / "defaults" / folder, ec), end;
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index a9a280e..101e8a1 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -17,6 +17,9 @@
+ 
+ #include "Common/FileUtil.h"
+ #include "Common/StringUtil.h"
++#include "Core/HW/Memmap.h"
++#include "Core/PowerPC/PowerPC.h"
++#include "Core/System.h"
+ 
+ #include <SDL3/SDL_error.h>
+ #include <SDL3/SDL_init.h>
+@@ -245,16 +248,6 @@ ChooseUserDirectory(const std::filesystem::path &executable_directory,
+       executable_directory, DefaultUserDirectory(), force_portable);
+ }
+ 
+-std::string LibrarySuffix() {
+-#if defined(_WIN32)
+-  return ".dll";
+-#elif defined(__APPLE__)
+-  return ".dylib";
+-#else
+-  return ".so";
+-#endif
+-}
+-
+ std::filesystem::path ExecutableDirectory(const char *argv0) {
+   std::error_code ec;
+ #if defined(__linux__)
+@@ -791,6 +784,17 @@ int RunMain(int argc, char **argv) {
+     config.user_directory =
+         ChooseUserDirectory(executable_directory, force_portable);
+   moderngekko::frontend::crash_report::SetUserDirectory(config.user_directory);
++  moderngekko::frontend::crash_report::SetGameState(+[] {
++    auto &system = Core::System::GetInstance();
++    auto &memory = system.GetMemory();
++    const auto &cpu = system.GetPPCState();
++    moderngekko::frontend::crash_report::GameState state{
++        cpu.pc, cpu.spr[SPR_LR], cpu.spr[SPR_CTR], cpu.cr.Get(), cpu.msr.Hex, {},
++        memory.GetRAM(), memory.GetRamSizeReal(), memory.GetEXRAM(), memory.GetExRamSizeReal(),
++        memory.GetLogicalBase()};
++    std::copy(std::begin(cpu.gpr), std::end(cpu.gpr), state.gpr);
++    return state;
++  });
+   moderngekko::frontend::InstallDefaults(executable_directory, config.user_directory);
+   if (config.game_root.empty())
+     config.game_root =
+@@ -951,22 +955,15 @@ int RunMain(int argc, char **argv) {
+     }
+   }
+ 
+-  // Compatibility discovery belongs to the runner, never the runtime library.
++  // The game's code: translated from the player's own disc as it runs, unless
++  // a module compiled ahead is asked for (one lying about from an older
++  // version isn't taken by itself).
+   if (module_path.empty()) {
+     if (const char *env = std::getenv("STATICRECOMP_MODULE"))
+       module_path = env;
+-    else {
+-      const std::string module_name =
+-          "g" + inspected.metadata->disc_id + "_recomp" + LibrarySuffix();
+-      const auto bundled = executable_directory / module_name;
+-      const auto user_module =
+-          config.user_directory / "StaticRecompModules" / module_name;
+-      if (std::filesystem::is_regular_file(bundled))
+-        module_path = bundled;
+-      else if (std::filesystem::is_regular_file(user_module))
+-        module_path = user_module;
+-    }
+   }
++  if (module_path == "none")
++    module_path.clear();
+   // A module built by MSVC whose compiler failed on some files and built them
+   // again with less optimisation (msvc_retry.py logs it): say so, since that
+   // game code may run slower.
+@@ -988,11 +985,8 @@ int RunMain(int argc, char **argv) {
+                      "and may run slower\n";
+     }
+   }
+-#ifdef __ANDROID__
+-  // The app without the game's code in it.
+   if (module_path.empty())
+     config.allow_interpreter = true;
+-#endif
+   if (!module_path.empty())
+     config.module =
+         moderngekko::ModuleSource::DynamicPath(std::move(module_path));
+diff --git a/tools/netplay_compatibility.cpp b/tools/netplay_compatibility.cpp
+index ac3a6db..e337b4c 100644
+--- a/tools/netplay_compatibility.cpp
++++ b/tools/netplay_compatibility.cpp
+@@ -96,7 +96,7 @@ Compatibility CheckCompatibility(const RuntimeConfig &config,
+       if (config.module.kind == ModuleSource::Kind::DynamicPath)
+         PinnedModuleLibraries().push_back(std::move(library));
+ #endif
+-    } else {
++    } else if (!config.allow_interpreter) { // (else the runtime goes on without it)
+       module = "rejected";
+     }
+   }

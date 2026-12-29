@@ -1,0 +1,47 @@
+diff --git a/Source/Core/Core/MemTools.cpp b/Source/Core/Core/MemTools.cpp
+index f66aca2..b131958 100644
+--- a/Source/Core/Core/MemTools.cpp
++++ b/Source/Core/Core/MemTools.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Core/MemTools.h"
+ 
++#include <algorithm>
+ #include <cstdlib>
+ 
+ #include "Common/CommonFuncs.h"
+@@ -295,7 +296,8 @@ static void sigsegv_handler(int sig, siginfo_t* info, void* raw_context)
+   if (Core::System::GetInstance().GetJitInterface().HandleFault(bad_address, ctx))
+     return;
+ 
+-  // If JIT didn't handle the signal, restore the original handler and invoke it.
++  // If JIT didn't handle the signal, restore the original handler. The instruction runs again
++  // and faults again, for it, with the address it was at (which a raise() would lose).
+   const auto& old_sa =
+ #if defined(__APPLE__)
+       (sig == SIGBUS) ? old_sa_bus :
+@@ -303,7 +305,6 @@ static void sigsegv_handler(int sig, siginfo_t* info, void* raw_context)
+                         old_sa_segv;
+ 
+   sigaction(sig, &old_sa, nullptr);
+-  raise(sig);
+ }
+ 
+ void InstallExceptionHandler()
+@@ -312,9 +313,15 @@ void InstallExceptionHandler()
+ #ifdef __FreeBSD__
+   signal_stack.ss_sp = (char*)malloc(SIGSTKSZ);
+ #else
+-  signal_stack.ss_sp = malloc(SIGSTKSZ);
++  // Room for the crash report's handler, which runs on it too.
++  const size_t stack_size = std::max<size_t>(SIGSTKSZ, 128 * 1024);
++  signal_stack.ss_sp = malloc(stack_size);
+ #endif
++#ifdef __FreeBSD__
+   signal_stack.ss_size = SIGSTKSZ;
++#else
++  signal_stack.ss_size = stack_size;
++#endif
+   signal_stack.ss_flags = 0;
+   if (sigaltstack(&signal_stack, nullptr) != 0)
+     PanicAlertFmt("sigaltstack failed: {}", Common::LastStrerrorString());

@@ -7,10 +7,14 @@
 #   tools\build-windows.ps1 extract -Rom "C:\path\to\Geometry Wars - Galaxies (USA).rvz"
 #   tools\build-windows.ps1 run
 #   tools\build-windows.ps1 launch      (the launcher: settings, Hacks page, netplay)
-#   tools\build-windows.ps1 package     (a zip for players, in dist\; recompile first)
+#   tools\build-windows.ps1 package     (a zip for players, in dist\)
 #
-# -Backend c|llvm (default c), -RunArgs "--graphics D3D12"
-# -Toolchain auto|clang|msvc: the compiler for the game module. auto (the
+# -RunArgs "--graphics D3D12"
+# The game's code is translated from your disc as it runs. `recompile` still
+# compiles it ahead into a module, which is slower to play (BUILDING.md,
+# "A module compiled ahead"); run and launch take it with -UseModule.
+# -Backend c|llvm (default c) and
+# -Toolchain auto|clang|msvc: the compiler for that module. auto (the
 # default) takes clang when it's installed (Visual Studio's "C++ Clang
 # Compiler for Windows" component, or LLVM): minutes, where MSVC takes an hour.
 param(
@@ -21,6 +25,7 @@ param(
     [string]$Backend = 'c',
     [string]$UserDir = 'user',
     [string]$RunArgs = '',
+    [switch]$UseModule,
     [ValidateSet('auto', 'clang', 'msvc')]
     [string]$Toolchain = 'auto',
     # The online leaderboard server built in (leaderboard/README.md).
@@ -169,6 +174,16 @@ function Test-Game {
     Write-Host "main.dol OK ($GameId)"
 }
 
+# The module to play with: the one the last recompile built (older builds keep
+# their folders), or "none", which translates the code as it runs.
+function Find-Module {
+    if (-not $UseModule) { return 'none' }
+    $active = "$Modules/$GameId/active-module.txt"
+    $module = if (Test-Path $active) { Get-Content $active -TotalCount 1 }
+    if (-not $module -or -not (Test-Path $module)) { throw 'No module yet; run: tools\build-windows.ps1 recompile' }
+    return (Resolve-Path $module).Path
+}
+
 # The game module's compiler. Clang builds it in minutes; MSVC's cl.exe takes
 # an hour or more on its huge functions (and crashes on some, rebuilt by
 # msvc_retry.py). Visual Studio's own clang, else LLVM's.
@@ -195,8 +210,8 @@ function Resolve-Toolchain {
 }
 
 # The patched libraries and the programs (the game, the launcher, the module
-# builder). Quick when nothing changed; recompile and run do it first too, so
-# a pull never leaves the programs behind the game module.
+# builder). Quick when nothing changed; recompile, run and package do it first
+# too, so a pull never leaves the programs behind.
 function Build-Tools {
     Install-Patches
     Invoke-Checked cmake @('-S', $MgDir, '-B', $MgBuild, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
@@ -229,7 +244,7 @@ function Build-Tools {
     New-Item -ItemType Directory -Force "$MgBuild/defaults", "$MgBuild/steam" | Out-Null
     # Its pictures in Steam (the launcher's Add to Steam).
     Copy-Item -Force 'icons/steam/*.png' "$MgBuild/steam/"
-    Copy-Item -Recurse -Force 'config/GameSettings', 'config/Hacks' "$MgBuild/defaults/"
+    Copy-Item -Recurse -Force 'config/GameSettings', 'config/Hacks', 'config/CodeAddresses' "$MgBuild/defaults/"
     # The programs under their old names, from builds before the rename.
     Remove-Item -Force -ErrorAction SilentlyContinue "$MgBuild/moderngekko-run.exe", "$MgBuild/moderngekko-run.pdb", "$MgBuild/ModernGekko.exe"
 }
@@ -284,9 +299,9 @@ switch ($Step) {
         Build-Tools
         Test-Game
         Install-UserSettings $UserDir
-        $extra = @('--user-dir', $UserDir)
+        $extra = @('--game', $GameDir, '--module', (Find-Module), '--user-dir', $UserDir)
         if ($RunArgs) { $extra += ($RunArgs -split ' ') }
-        Invoke-Checked $PortBin (@('run', $GameDir, '--module-profile', $ModuleProfile, '--backend', $Backend, '--toolchain', (Resolve-Toolchain), '--output', $Modules, '--') + $extra)
+        Invoke-Checked "$MgBuild/gwgrecomp-game.exe" $extra
     }
     'launch' {
         # The launcher keeps its settings in user\ beside it (portable mode).
@@ -296,11 +311,7 @@ switch ($Step) {
         if (-not (Test-Path "$launcherUser/default-game.txt")) {
             Set-Content "$launcherUser/default-game.txt" (Resolve-Path $GameDir).Path
         }
-        # The one the last recompile built (older builds keep their folders).
-        $active = "$Modules/$GameId/active-module.txt"
-        $module = if (Test-Path $active) { Get-Content $active -TotalCount 1 }
-        if (-not $module -or -not (Test-Path $module)) { throw 'No module yet; run: tools\build-windows.ps1 recompile' }
-        $env:STATICRECOMP_MODULE = (Resolve-Path $module).Path
+        $env:STATICRECOMP_MODULE = Find-Module
         Invoke-Checked "$MgBuild/gwgrecomp.exe" @()
     }
     'package' {
