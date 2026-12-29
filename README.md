@@ -88,5 +88,8 @@ Android. Command line options are in [COMMAND_LINE.md](COMMAND_LINE.md).
   drivers
 - Gecko codes by Corey64
 
+Both ModernGekko and Dolphin are modified for this port (speed, frame timing,
+sound, Android and online play). The changes are in `lib-patches/`.
+
 ## License
 GPL-3.0, see [COPYING](COPYING). `lib/lsfg` keeps its own licenses.
