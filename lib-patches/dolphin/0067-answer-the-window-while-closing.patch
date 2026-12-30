@@ -1,0 +1,108 @@
+diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
+index e58579e..477d7ea 100644
+--- a/Source/Core/Core/Core.cpp
++++ b/Source/Core/Core/Core.cpp
+@@ -833,7 +833,15 @@ void Shutdown(Core::System& system)
+   // For more info read "DirectX Graphics Infrastructure (DXGI): Best Practices"
+   // on MSDN.
+   if (s_emu_thread.joinable())
++  {
++    // (The window is still there: its messages are answered until the emu thread is done.)
++    while (s_state.load() != State::Uninitialized)
++    {
++      Host_YieldToUI();
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
+     s_emu_thread.join();
++  }
+ 
+   // Make sure there's nothing left over in case we're about to exit.
+   HostDispatchJobs(system);
+diff --git a/Source/Core/Core/HW/CPU.cpp b/Source/Core/Core/HW/CPU.cpp
+index 4a95a02..7411dca 100644
+--- a/Source/Core/Core/HW/CPU.cpp
++++ b/Source/Core/Core/HW/CPU.cpp
+@@ -4,6 +4,7 @@
+ #include "Core/HW/CPU.h"
+ 
+ #include <condition_variable>
++#include <chrono>
+ #include <mutex>
+ #include <queue>
+ 
+@@ -241,7 +242,11 @@ void CPUManager::Stop()
+ 
+   while (m_state_cpu_thread_active)
+   {
+-    m_state_cpu_idle_cvar.wait(state_lock);
++    m_state_cpu_idle_cvar.wait_for(state_lock, std::chrono::milliseconds(5));
++    // The CPU thread can be waiting for the video thread, and that for the window's: this one.
++    state_lock.unlock();
++    Host_YieldToUI();
++    state_lock.lock();
+   }
+ 
+   RunAdjacentSystems(false);
+diff --git a/Source/Core/DolphinNoGUI/Platform.h b/Source/Core/DolphinNoGUI/Platform.h
+index 6c1970e..9337a88 100644
+--- a/Source/Core/DolphinNoGUI/Platform.h
++++ b/Source/Core/DolphinNoGUI/Platform.h
+@@ -69,6 +69,9 @@ public:
+   virtual void SetTitle(const std::string& title);
+   virtual void MainLoop() = 0;
+   virtual void SaveWindowGeometry() {}
++  // After MainLoop, while the game shuts down: the graphics driver can need an
++  // answer from the window's thread (Windows).
++  virtual void AnswerMessages() {}
+ 
+   virtual WindowSystemInfo GetWindowSystemInfo() const = 0;
+ 
+diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+index 2faa329..2e7d535 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+@@ -61,6 +61,7 @@ private:
+   bool CreateMenus();
+   void FitWindowToWorkArea(bool keep_position);
+   void OnClosing() override;
++  void AnswerMessages() override;
+   void RefreshMenu(HMENU menu);
+   void ToggleFullscreen() override;
+   void UpdateWindowPosition();
+@@ -74,6 +75,7 @@ private:
+   // Parallel to the Load State menu entries, rebuilt whenever it opens.
+   std::vector<std::string> m_load_state_paths;
+   LONG m_windowed_style = 0;
++  bool m_closing = false;
+   RECT m_windowed_rect{};
+ 
+   int m_window_x = Config::Get(Config::MAIN_RENDER_WINDOW_XPOS);
+@@ -156,6 +158,17 @@ void PlatformWin32::OnClosing()
+     ShowWindow(m_hwnd, SW_HIDE);
+ }
+ 
++void PlatformWin32::AnswerMessages()
++{
++  m_closing = true;
++  MSG msg;
++  while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
++  {
++    TranslateMessage(&msg);
++    DispatchMessage(&msg);
++  }
++}
++
+ bool PlatformWin32::CreateRenderWindow()
+ {
+   // No WS_EX_CLIENTEDGE: its thin light edge stays around the picture in fullscreen.
+@@ -363,6 +376,10 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+   // nothing here may touch the emulator.
+   if (!platform && msg != WM_NCCREATE)
+     return DefWindowProc(hwnd, msg, wParam, lParam);
++  // The emulator is going away: only what Windows itself does with a message,
++  // but the window stays until the video backend is done with it.
++  if (platform && platform->m_closing)
++    return msg == WM_CLOSE ? 0 : DefWindowProc(hwnd, msg, wParam, lParam);
+   switch (msg)
+   {
+   case WM_NCCREATE:

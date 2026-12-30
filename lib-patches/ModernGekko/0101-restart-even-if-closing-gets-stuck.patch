@@ -1,0 +1,102 @@
+diff --git a/include/moderngekko/runtime.hpp b/include/moderngekko/runtime.hpp
+index b5c001a..093963c 100644
+--- a/include/moderngekko/runtime.hpp
++++ b/include/moderngekko/runtime.hpp
+@@ -5,6 +5,7 @@
+ 
+ #include <cstdint>
+ #include <filesystem>
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -184,6 +185,9 @@ struct RuntimeConfig
+   // Boot straight into a savestate instead of from the title screen.
+   std::optional<std::filesystem::path> load_state_path;
+   AutomationSettings automation;
++  // Closing the game got stuck and the process is about to be ended (another
++  // thread's call): what main would have done after Run.
++  std::function<void()> closing_stuck;
+ };
+ 
+ enum class RuntimeErrorCode
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index c05748d..f0f3133 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -216,7 +216,10 @@ bool Host_RendererIsFullscreen() {
+   return s_platform && s_platform->IsWindowFullscreen();
+ }
+ bool Host_TASInputHasFocus() { return false; }
+-void Host_YieldToUI() {}
++void Host_YieldToUI() {
++  if (s_platform)
++    s_platform->AnswerMessages();
++}
+ void Host_TitleChanged() {}
+ void Host_UpdateDiscordClientID(const std::string &) {}
+ bool Host_UpdateDiscordPresenceRaw(const std::string &, const std::string &,
+@@ -2279,7 +2282,7 @@ RuntimeRunResult Runtime::Run() {
+   m_impl->platform->MainLoop();
+ 
+   // Closing: each step that takes a while is logged, and a close stuck for
+-  // 10 s says where and ends the process (the window is already hidden and
++  // 6 s says where and ends the process (the window is already hidden and
+   // the game's saves are written when it makes them).
+   const auto closing_start = std::chrono::steady_clock::now();
+   std::atomic<const char *> closing_step{"stopping the log threads"};
+@@ -2287,10 +2290,20 @@ RuntimeRunResult Runtime::Run() {
+   std::thread closing_watchdog([&] {
+     while (!closing_done.load()) {
+       std::this_thread::sleep_for(std::chrono::milliseconds(100));
+-      if (std::chrono::steady_clock::now() - closing_start > std::chrono::seconds(10) &&
++      if (std::chrono::steady_clock::now() - closing_start > std::chrono::seconds(6) &&
+           !closing_done.load()) {
+-        std::cout << "closing: stuck for 10 s while " << closing_step.load()
++        std::cout << "closing: stuck for 6 s while " << closing_step.load()
+                   << "; ending the process" << std::endl;
++        // Where, for the log. Not waited for if that gets stuck too.
++        std::atomic<bool> told{false};
++        std::thread([&told] {
++          std::cout << runtime::profiler::Run(300) << std::flush;
++          told = true;
++        }).detach();
++        for (int i = 0; i < 20 && !told.load(); ++i)
++          std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        if (m_impl->config.closing_stuck)
++          m_impl->config.closing_stuck();
+         std::fflush(nullptr);
+         std::_Exit(0);
+       }
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index 101e8a1..e7b58bf 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -94,6 +94,9 @@ void HandleStopSignal(int) { s_stop_requested = 1; }
+ // "Restart the game" in the in-game menu, on Android: main asks the app, once
+ // this run has ended.
+ std::atomic<bool> g_restart{false};
++#ifdef __ANDROID__
++void RestartApp();
++#endif
+ 
+ #ifndef __ANDROID__
+ // "Play online" in the in-game menu, and back: this program again with other
+@@ -1157,6 +1160,17 @@ int RunMain(int argc, char **argv) {
+   moderngekko::menu::SetRestart([] { g_restart = true; });
+ #endif
+ 
++  config.closing_stuck = [] {
++#ifndef __ANDROID__
++    if (g_run_again)
++      std::_Exit(moderngekko::frontend::RunAgain(std::move(*g_run_again)));
++    moderngekko::frontend::crash_report::StopCapture();
++#else
++    if (g_restart)
++      RestartApp();
++#endif
++  };
++
+   // Not with nobody there to close a message.
+   const bool tell = !config.headless && config.automation.directory.empty();
+   auto created = moderngekko::Runtime::Create(std::move(config));
