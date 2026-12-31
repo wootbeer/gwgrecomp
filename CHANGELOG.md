@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- Android: the sound could stay off after a phone call or another app
+  ([#1](https://github.com/wootbeer/gwgrecomp/issues/1)).
+
 ## [0.1.0 Beta] - 2026-12-29
 
 The first release, a beta that is well tested on Windows and Android. Changes are

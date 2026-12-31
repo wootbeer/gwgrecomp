@@ -1,0 +1,156 @@
+diff --git a/src/runtime/native_audio.cpp b/src/runtime/native_audio.cpp
+index 39d8c48..ccd4e7b 100644
+--- a/src/runtime/native_audio.cpp
++++ b/src/runtime/native_audio.cpp
+@@ -50,6 +50,10 @@ struct State
+   float ratio = 1;
+   double average_ms = kTargetMs;  // the queue, smoothed
+ 
++  std::mutex device;            // the stream: held while it is opened again
++  Uint64 tried = 0;             // when that was last tried
++  std::atomic<Uint64> pulled{0};  // when the device last asked for sound
++
+   // Shared by the game's thread and the device's.
+   std::mutex lock;
+   std::vector<float> queue;     // interleaved frames, oldest first
+@@ -65,6 +69,7 @@ struct State
+ };
+ 
+ State* g_state = nullptr;
++std::atomic<bool> g_lost{false};  // the device is known to be gone
+ 
+ float Percent(int value)
+ {
+@@ -96,6 +101,7 @@ double QueuedMs(const State& s)
+ void SDLCALL Pull(void* userdata, SDL_AudioStream* stream, int additional, int)
+ {
+   State& s = *static_cast<State*>(userdata);
++  s.pulled = SDL_GetTicks();
+   if (additional <= 0)
+     return;
+   const size_t ch = static_cast<size_t>(s.channels);
+@@ -189,6 +195,7 @@ bool Open(State& s, int rate)
+   const SDL_AudioSpec spec{SDL_AUDIO_F32, s.channels, rate};
+   s.rate = rate;
+   s.last.assign(static_cast<size_t>(s.channels), 0.0f);
++  s.pulled = SDL_GetTicks();
+   s.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, Pull, &s);
+   if (!s.stream)
+     return false;
+@@ -202,6 +209,9 @@ void OnFrame(const float* effects, const float* game_music, int frames, int rate
+   if (!sp || frames <= 0)
+     return;
+   State& s = *sp;
++  std::unique_lock open(s.device, std::try_to_lock);
++  if (!open || !s.stream)
++    return;
+   if (rate != s.rate)
+   {
+     // AX always runs at 32 kHz; follow it anyway rather than play at the wrong speed.
+@@ -306,6 +316,42 @@ void SetVolumes(int volume, int music_volume, int effects_volume)
+   }
+ }
+ 
++void Lost()
++{
++  g_lost = true;
++}
++
++void KeepOpen(bool back)
++{
++  constexpr Uint64 kWait = 2000;  // ms
++  State* s = g_state;
++  if (!s)
++    return;
++  const Uint64 now = SDL_GetTicks(), pulled = s->pulled;
++  const bool gone = !s->stream || g_lost || (now > pulled && now - pulled > kWait);
++  if (!back && (!gone || now - s->tried < kWait))
++    return;
++  s->tried = now;
++  g_lost = false;
++  std::lock_guard open(s->device);
++  // All of SDL's sound starts over: a device it has given up on stays that way until then.
++  SDL_DestroyAudioStream(s->stream);
++  s->stream = nullptr;
++  SDL_QuitSubSystem(SDL_INIT_AUDIO);
++  {
++    std::lock_guard guard(s->lock);
++    s->queue.clear();
++    s->head = 0;
++    s->started = false;
++  }
++  s->average_ms = kTargetMs;
++  s->ratio = 1;
++  const bool opened = SDL_InitSubSystem(SDL_INIT_AUDIO) && Open(*s, s->rate);
++  if (gone || !opened)
++    std::fprintf(stderr, "native audio: the device had stopped; %s%s\n",
++                 opened ? "opened again" : "not opened: ", opened ? "" : SDL_GetError());
++}
++
+ void Stop()
+ {
+   AudioCommon::NativeOutput::g_frame_callback = nullptr;
+diff --git a/src/runtime/native_audio.hpp b/src/runtime/native_audio.hpp
+index dd907b9..6fa7ff6 100644
+--- a/src/runtime/native_audio.hpp
++++ b/src/runtime/native_audio.hpp
+@@ -23,6 +23,11 @@ struct Options
+ bool Start(const Options& options, std::string* driver, std::string* error);
+ // The volumes, in percent, from now on (the in-game menu); nothing when not started.
+ void SetVolumes(int volume, int music_volume, int effects_volume);
++// Opens the device again if it has stopped taking sound, as a phone's can when a call or another
++// app takes it over (its thread is Start's and Stop's; call now and then). `back`: the app was in
++// the background, so in any case. `Lost` (any thread): it is known to be gone.
++void KeepOpen(bool back);
++void Lost();
+ // Stops taking the game's sound and closes the device. Call once emulation has stopped.
+ void Stop();
+ }  // namespace moderngekko::native_audio
+diff --git a/src/runtime/platform_android.cpp b/src/runtime/platform_android.cpp
+index 6e40a1b..085eea2 100644
+--- a/src/runtime/platform_android.cpp
++++ b/src/runtime/platform_android.cpp
+@@ -5,6 +5,8 @@
+ 
+ #ifdef __ANDROID__
+ 
++#include "native_audio.hpp"
++
+ #include "DolphinNoGUI/Platform.h"
+ 
+ #include "Core/Core.h"
+@@ -21,6 +23,7 @@
+ #include <thread>
+ 
+ namespace {
++namespace native_audio = moderngekko::native_audio;
+ 
+ class PlatformAndroid final : public Platform {
+ public:
+@@ -66,6 +69,7 @@ public:
+       }
+       if (m_foreground.exchange(false)) {
+         TakeNewSurface();
++        native_audio::KeepOpen(true);
+         if (m_was_running)
+           Core::SetState(system, Core::State::Running);
+         m_window_focus = true;
+@@ -73,6 +77,7 @@ public:
+       if (m_window_focus) {
+         // Android can also replace the window without a trip to the background.
+         TakeNewSurface();
++        native_audio::KeepOpen(false);
+         // The frame rate setting can change in the in-game menu.
+         if (WantedRate() != m_asked_rate)
+           RequestFrameRate(m_surface);
+@@ -143,6 +148,10 @@ private:
+     case SDL_EVENT_DID_ENTER_FOREGROUND:
+       self->m_foreground = true;
+       break;
++    case SDL_EVENT_AUDIO_DEVICE_REMOVED:
++      if (!event->adevice.recording)
++        native_audio::Lost();
++      break;
+     default:
+       break;
+     }
